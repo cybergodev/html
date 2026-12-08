@@ -502,7 +502,7 @@ var e html.Extractor = processor
 var sp html.StatsProvider = processor
 ```
 
-`Extractor` includes all content extraction, text extraction, formatted output (Markdown/JSON), batch processing, and link extraction methods. `StatsProvider` covers statistics retrieval, cache clearing, and statistics reset.
+`Extractor` includes all content extraction, text extraction, formatted output (Markdown/JSON), batch processing, and link extraction methods, plus `Close` (which has no package-level counterpart). `StatsProvider` covers statistics retrieval, cache clearing, and statistics reset.
 
 Two method families are `Processor` methods outside these interfaces: the reader-mode
 family (`ReadPage*`) and the audit accessors (`GetAuditLog`/`ClearAuditLog`). Code that
@@ -539,7 +539,9 @@ if err != nil {
     } else if errors.Is(err, html.ErrBatchTooLarge) {
         // Batch exceeds 10,000 items
     } else if errors.Is(err, html.ErrTooManyConcurrentOps) {
-        // Too many concurrent one-shot (package-level) operations
+        // Too many concurrently active timeout watchdogs (any timed
+        // extraction path, processor methods included — not just
+        // package-level calls)
     }
 }
 ```

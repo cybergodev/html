@@ -9,14 +9,13 @@ import (
 )
 
 // ExtractToMarkdown extracts content from HTML and returns it in Markdown format.
-// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML bytes and converts it to UTF-8 before processing.
+// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.) from the HTML bytes and converts it to UTF-8 before processing.
 // This method configures the extractor to use markdown format for inline images and links.
 // Thread-safe: creates a config copy to avoid modifying shared state.
 // Returns the same errors as [Processor.Extract].
 func (p *Processor) ExtractToMarkdown(htmlBytes []byte) (string, error) {
 	return recoverPanic(func() (string, error) {
-		result, err := p.extractWithFormats(htmlBytes, "markdown", "markdown")
+		result, err := p.extractWithFormats(htmlBytes, FormatMarkdown, FormatMarkdown)
 		if err != nil {
 			return "", err
 		}
@@ -25,14 +24,13 @@ func (p *Processor) ExtractToMarkdown(htmlBytes []byte) (string, error) {
 }
 
 // ExtractToMarkdownFromFile extracts content from an HTML file and returns it in Markdown format.
-// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML file and converts it to UTF-8 before processing.
+// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.) from the HTML file and converts it to UTF-8 before processing.
 // This method configures the extractor to use markdown format for inline images and links.
 // Thread-safe: creates a config copy to avoid modifying shared state.
 // Returns the same errors as [Processor.ExtractFromFile].
 func (p *Processor) ExtractToMarkdownFromFile(filePath string) (string, error) {
 	return recoverPanic(func() (string, error) {
-		result, err := p.extractFromFileWithFormats(filePath, "markdown", "markdown")
+		result, err := p.extractFromFileWithFormats(filePath, FormatMarkdown, FormatMarkdown)
 		if err != nil {
 			return "", err
 		}
@@ -41,8 +39,7 @@ func (p *Processor) ExtractToMarkdownFromFile(filePath string) (string, error) {
 }
 
 // ExtractToJSON extracts content from HTML and returns it as JSON.
-// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML bytes and converts it to UTF-8 before processing.
+// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.) from the HTML bytes and converts it to UTF-8 before processing.
 // This method uses the processor's configuration (cache, timeout, etc.) for extraction.
 // Returns the same errors as [Processor.Extract].
 func (p *Processor) ExtractToJSON(htmlBytes []byte) ([]byte, error) {
@@ -56,8 +53,7 @@ func (p *Processor) ExtractToJSON(htmlBytes []byte) ([]byte, error) {
 }
 
 // ExtractToJSONFromFile extracts content from an HTML file and returns it as JSON.
-// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML file and converts it to UTF-8 before processing.
+// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.) from the HTML file and converts it to UTF-8 before processing.
 // This method uses the processor's configuration (cache, timeout, etc.) for extraction.
 // Returns the same errors as [Processor.ExtractFromFile].
 func (p *Processor) ExtractToJSONFromFile(filePath string) ([]byte, error) {
@@ -71,13 +67,12 @@ func (p *Processor) ExtractToJSONFromFile(filePath string) ([]byte, error) {
 }
 
 // ExtractToMarkdownWithContext extracts content from HTML and returns it in Markdown format with context support.
-// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML bytes and converts it to UTF-8 before processing.
+// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.) from the HTML bytes and converts it to UTF-8 before processing.
 // Thread-safe: creates a config copy to avoid modifying shared state.
 // Returns the same errors as [Processor.ExtractWithContext].
 func (p *Processor) ExtractToMarkdownWithContext(ctx context.Context, htmlBytes []byte) (string, error) {
 	return recoverPanic(func() (string, error) {
-		result, err := p.extractWithFormatsWithContext(ctx, htmlBytes, "markdown", "markdown")
+		result, err := p.extractWithFormatsWithContext(ctx, htmlBytes, FormatMarkdown, FormatMarkdown)
 		if err != nil {
 			return "", err
 		}
@@ -86,13 +81,12 @@ func (p *Processor) ExtractToMarkdownWithContext(ctx context.Context, htmlBytes 
 }
 
 // ExtractToMarkdownFromFileWithContext extracts content from an HTML file and returns it in Markdown format with context support.
-// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML file and converts it to UTF-8 before processing.
+// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.) from the HTML file and converts it to UTF-8 before processing.
 // Thread-safe: creates a config copy to avoid modifying shared state.
 // Returns the same errors as [Processor.ExtractFromFileWithContext].
 func (p *Processor) ExtractToMarkdownFromFileWithContext(ctx context.Context, filePath string) (string, error) {
 	return recoverPanic(func() (string, error) {
-		result, err := p.extractFromFileWithFormatsWithContext(ctx, filePath, "markdown", "markdown")
+		result, err := p.extractFromFileWithFormatsWithContext(ctx, filePath, FormatMarkdown, FormatMarkdown)
 		if err != nil {
 			return "", err
 		}
@@ -101,8 +95,7 @@ func (p *Processor) ExtractToMarkdownFromFileWithContext(ctx context.Context, fi
 }
 
 // ExtractToJSONWithContext extracts content from HTML and returns it as JSON with context support.
-// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML bytes and converts it to UTF-8 before processing.
+// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.) from the HTML bytes and converts it to UTF-8 before processing.
 // Returns the same errors as [Processor.ExtractWithContext].
 func (p *Processor) ExtractToJSONWithContext(ctx context.Context, htmlBytes []byte) ([]byte, error) {
 	return recoverPanic(func() ([]byte, error) {
@@ -115,8 +108,7 @@ func (p *Processor) ExtractToJSONWithContext(ctx context.Context, htmlBytes []by
 }
 
 // ExtractToJSONFromFileWithContext extracts content from an HTML file and returns it as JSON with context support.
-// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML file and converts it to UTF-8 before processing.
+// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.) from the HTML file and converts it to UTF-8 before processing.
 // Returns the same errors as [Processor.ExtractFromFileWithContext].
 func (p *Processor) ExtractToJSONFromFileWithContext(ctx context.Context, filePath string) ([]byte, error) {
 	return recoverPanic(func() ([]byte, error) {
@@ -132,16 +124,8 @@ func (p *Processor) ExtractToJSONFromFileWithContext(ctx context.Context, filePa
 // Package-level Convenience Functions
 // ============================================================================
 
-// ExtractToMarkdown extracts content from HTML and returns it in Markdown format.
-// This is a convenience function that uses a pooled Processor for efficiency.
-//
-// It automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML bytes and converts it to UTF-8 before processing.
-//
-// An optional Config can be provided to customize extraction behavior.
-// If no config is provided, DefaultConfig() is used.
-//
-// Returns the same errors as [Extract].
+// ExtractToMarkdown extracts content from HTML bytes and returns it in Markdown format.
+// See Processor.ExtractToMarkdown for the output contract and errors.
 func ExtractToMarkdown(htmlBytes []byte, cfg ...Config) (string, error) {
 	return withConfig(cfg, func(p *Processor) (string, error) {
 		return p.ExtractToMarkdown(htmlBytes)
@@ -149,31 +133,15 @@ func ExtractToMarkdown(htmlBytes []byte, cfg ...Config) (string, error) {
 }
 
 // ExtractToMarkdownFromFile extracts content from an HTML file and returns it in Markdown format.
-// This is a convenience function that uses a pooled Processor for efficiency.
-//
-// It automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML file and converts it to UTF-8 before processing.
-//
-// An optional Config can be provided to customize extraction behavior.
-// If no config is provided, DefaultConfig() is used.
-//
-// Returns the same errors as [ExtractFromFile].
+// See Processor.ExtractToMarkdownFromFile for the output contract and errors.
 func ExtractToMarkdownFromFile(filePath string, cfg ...Config) (string, error) {
 	return withConfig(cfg, func(p *Processor) (string, error) {
 		return p.ExtractToMarkdownFromFile(filePath)
 	})
 }
 
-// ExtractToJSON extracts content from HTML and returns it as JSON.
-// This is a convenience function that uses a pooled Processor for efficiency.
-//
-// It automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML bytes and converts it to UTF-8 before processing.
-//
-// An optional Config can be provided to customize extraction behavior.
-// If no config is provided, DefaultConfig() is used.
-//
-// Returns the same errors as [Extract].
+// ExtractToJSON extracts content from HTML bytes and returns it as JSON.
+// See Processor.ExtractToJSON for the output contract and errors.
 func ExtractToJSON(htmlBytes []byte, cfg ...Config) ([]byte, error) {
 	return withConfig(cfg, func(p *Processor) ([]byte, error) {
 		return p.ExtractToJSON(htmlBytes)
@@ -181,79 +149,39 @@ func ExtractToJSON(htmlBytes []byte, cfg ...Config) ([]byte, error) {
 }
 
 // ExtractToJSONFromFile extracts content from an HTML file and returns it as JSON.
-// This is a convenience function that uses a pooled Processor for efficiency.
-//
-// It automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML file and converts it to UTF-8 before processing.
-//
-// An optional Config can be provided to customize extraction behavior.
-// If no config is provided, DefaultConfig() is used.
-//
-// Returns the same errors as [ExtractFromFile].
+// See Processor.ExtractToJSONFromFile for the output contract and errors.
 func ExtractToJSONFromFile(filePath string, cfg ...Config) ([]byte, error) {
 	return withConfig(cfg, func(p *Processor) ([]byte, error) {
 		return p.ExtractToJSONFromFile(filePath)
 	})
 }
 
-// ExtractToMarkdownWithContext extracts content from HTML and returns it in Markdown format with context support.
-// This is a convenience function that uses a pooled Processor for efficiency.
-//
-// It automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML bytes and converts it to UTF-8 before processing.
-//
-// An optional Config can be provided to customize extraction behavior.
-// If no config is provided, DefaultConfig() is used.
-//
-// Returns the same errors as [ExtractWithContext].
+// ExtractToMarkdownWithContext extracts HTML bytes as Markdown, honoring ctx cancellation.
+// See Processor.ExtractToMarkdownWithContext for the output contract and errors.
 func ExtractToMarkdownWithContext(ctx context.Context, htmlBytes []byte, cfg ...Config) (string, error) {
 	return withConfig(cfg, func(p *Processor) (string, error) {
 		return p.ExtractToMarkdownWithContext(ctx, htmlBytes)
 	})
 }
 
-// ExtractToMarkdownFromFileWithContext extracts content from an HTML file and returns it in Markdown format with context support.
-// This is a convenience function that uses a pooled Processor for efficiency.
-//
-// It automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML file and converts it to UTF-8 before processing.
-//
-// An optional Config can be provided to customize extraction behavior.
-// If no config is provided, DefaultConfig() is used.
-//
-// Returns the same errors as [ExtractFromFileWithContext].
+// ExtractToMarkdownFromFileWithContext extracts HTML files as Markdown, honoring ctx cancellation.
+// See Processor.ExtractToMarkdownFromFileWithContext for the output contract and errors.
 func ExtractToMarkdownFromFileWithContext(ctx context.Context, filePath string, cfg ...Config) (string, error) {
 	return withConfig(cfg, func(p *Processor) (string, error) {
 		return p.ExtractToMarkdownFromFileWithContext(ctx, filePath)
 	})
 }
 
-// ExtractToJSONWithContext extracts content from HTML and returns it as JSON with context support.
-// This is a convenience function that uses a pooled Processor for efficiency.
-//
-// It automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML bytes and converts it to UTF-8 before processing.
-//
-// An optional Config can be provided to customize extraction behavior.
-// If no config is provided, DefaultConfig() is used.
-//
-// Returns the same errors as [ExtractWithContext].
+// ExtractToJSONWithContext extracts HTML bytes as JSON, honoring ctx cancellation.
+// See Processor.ExtractToJSONWithContext for the output contract and errors.
 func ExtractToJSONWithContext(ctx context.Context, htmlBytes []byte, cfg ...Config) ([]byte, error) {
 	return withConfig(cfg, func(p *Processor) ([]byte, error) {
 		return p.ExtractToJSONWithContext(ctx, htmlBytes)
 	})
 }
 
-// ExtractToJSONFromFileWithContext extracts content from an HTML file and returns it as JSON with context support.
-// This is a convenience function that uses a pooled Processor for efficiency.
-//
-// It automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML file and converts it to UTF-8 before processing.
-//
-// An optional Config can be provided to customize extraction behavior.
-// If no config is provided, DefaultConfig() is used.
-//
-// Returns the same errors as [ExtractFromFileWithContext].
+// ExtractToJSONFromFileWithContext extracts an HTML file as JSON, honoring ctx cancellation.
+// See Processor.ExtractToJSONFromFileWithContext for the output contract and errors.
 func ExtractToJSONFromFileWithContext(ctx context.Context, filePath string, cfg ...Config) ([]byte, error) {
 	return withConfig(cfg, func(p *Processor) ([]byte, error) {
 		return p.ExtractToJSONFromFileWithContext(ctx, filePath)
@@ -272,8 +200,7 @@ type jsonResult struct {
 	WordCount        int         `json:"word_count"`
 	ReadingTimeMS    int64       `json:"reading_time_ms"`
 	Author           string      `json:"author,omitempty"`
-	// PublishedTime is a pointer so the zero time (unknown) is omitted rather
-	// than serialized as "0001-01-01T00:00:00Z".
+	// PublishedTime is a pointer so the zero time (unknown) is omitted rather than serialized as "0001-01-01T00:00:00Z".
 	PublishedTime    *time.Time `json:"published_time,omitempty"`
 	Description      string     `json:"description,omitempty"`
 	SiteName         string     `json:"site_name,omitempty"`
@@ -284,15 +211,13 @@ type jsonResult struct {
 
 // MarshalJSON implements custom JSON marshaling for Result.
 // It converts time.Duration fields to milliseconds for better JSON interoperability.
-// Note: Result does not implement UnmarshalJSON. Deserializing JSON output back into
-// Result will lose duration fields (ProcessingTime, ReadingTime) because the JSON keys
-// differ from the struct field names. This is intentional — the JSON format is designed
-// for external consumption, not round-tripping.
+// Note: Result does not implement UnmarshalJSON.
+// Deserializing JSON output back into Result will lose duration fields (ProcessingTime, ReadingTime) because the JSON keys differ from the struct field names.
+// This is intentional — the JSON format is designed for external consumption, not round-tripping.
 //
-// A nil receiver marshals to null instead of panicking, matching what
-// encoding/json itself does for a nil *Result. encoding/json short-circuits
-// nil pointers before calling this method, but MarshalJSON is exported and can
-// be called directly (SEC-003: public API must not panic).
+// A nil receiver marshals to null instead of panicking,
+// matching what encoding/json itself does for a nil *Result. encoding/json short-circuits nil pointers before calling this method,
+// but MarshalJSON is exported and can be called directly, so it must not panic.
 func (r *Result) MarshalJSON() ([]byte, error) {
 	if r == nil {
 		return []byte("null"), nil
@@ -321,28 +246,20 @@ func (r *Result) MarshalJSON() ([]byte, error) {
 	return json.Marshal(jr)
 }
 
-// disabledFormatCache is shared by all transient format processors: the
-// disabled cache (maxEntries == 0) makes Set a no-op and Get an empty-map
-// miss, and no lifecycle method is ever invoked on it, so one instance is
-// safe to share across concurrently created transients while sparing each
-// ExtractToMarkdown* call the allocation.
+// disabledFormatCache is shared by all transient format processors: the disabled cache (maxEntries == 0) makes Set a no-op and Get an empty-map miss,
+// and no lifecycle method is ever invoked on it,
+// so one instance is safe to share across concurrently created transients while sparing each ExtractToMarkdown* call the allocation.
 var disabledFormatCache = internal.NewCache[[16]byte](0, 0)
 
-// buildFormatProcessor returns a transient processor that reuses p's scorer but
-// applies the given inline image/link formats. It copies p's immutable config
-// (never mutated after New, so no lock is needed) and overrides only the format
-// fields, and uses a disabled cache to avoid polluting p's cache with
-// format-specific results.
+// buildFormatProcessor returns a transient processor that reuses p's scorer but applies the given inline image/link formats.
+// It copies p's immutable config (never mutated after New, so no lock is needed) and overrides only the format fields,
+// and uses a disabled cache to avoid polluting p's cache with format-specific results.
 //
-// Audit events and statistics are forwarded to the parent: the transient
-// shares p's audit collector, recorder adapter, and stats counters, so
-// ExtractToMarkdown* runs are visible in GetAuditLog/GetStatistics exactly
-// like Extract runs (they used to vanish into a disabled collector, leaving a
-// blind spot precisely when the user enabled auditing). Sharing is safe: the
-// collector is mutex-guarded and nil-safe, its counters are atomics, and a
-// concurrent parent Close() poses the same sink Write-after-Close exposure
-// that already exists for the parent's own in-flight extractions (the
-// built-in sinks treat Write after Close as a no-op).
+// Audit events and statistics are forwarded to the parent: the transient shares p's audit collector,
+// recorder adapter, and stats counters,
+// so ExtractToMarkdown* runs are visible in GetAuditLog/GetStatistics exactly like Extract runs.
+// Sharing is safe: the collector is mutex-guarded and nil-safe, its counters are atomics,
+// and a concurrent parent Close() poses the same sink Write-after-Close exposure that already exists for the parent's own in-flight extractions (the built-in sinks treat Write after Close as a no-op).
 func (p *Processor) buildFormatProcessor(imageFormat, linkFormat string) *Processor {
 	// p.config is immutable after New(), so a plain value copy is safe without a lock.
 	cfg := *p.config
@@ -350,10 +267,8 @@ func (p *Processor) buildFormatProcessor(imageFormat, linkFormat string) *Proces
 	cfg.InlineImageFormat = imageFormat
 	cfg.InlineLinkFormat = linkFormat
 	// The transient processor uses a disabled cache (see disabledFormatCache),
-	// so zero the entry budget too: this short-circuits the cache-key
-	// generation and Get/Set calls in Extract, which would otherwise run as
-	// no-ops while still paying the cost of hashing the input on every format
-	// conversion.
+	// so zero the entry budget too: this short-circuits the cache-key generation and Get/Set calls in Extract,
+	// which would otherwise run as no-ops while still paying the cost of hashing the input on every format conversion.
 	cfg.MaxCacheEntries = 0
 
 	return &Processor{
@@ -401,10 +316,8 @@ func (p *Processor) extractFromFileWithFormatsWithContext(ctx context.Context, f
 	if p == nil || p.closed.Load() {
 		return nil, ErrProcessorClosed
 	}
-	// Early cancellation check, matching ExtractFromFileWithContext: without
-	// it, an already-cancelled ctx still read the whole (uncancellable) file
-	// before failing inside the inner ExtractWithContext — the same input
-	// returned context.Canceled on one path and a *FileError on the other.
+	// Early cancellation check, matching ExtractFromFileWithContext: without it,
+	// an already-cancelled ctx still read the whole (uncancellable) file before failing inside the inner ExtractWithContext — the same input returned context.Canceled on one path and a *FileError on the other.
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()

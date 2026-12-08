@@ -38,7 +38,12 @@ func (a *htmlCellAccessor) GetWidth(node *html.Node) string {
 
 // GetTextContent implements table.CellAccessor.
 func (a *htmlCellAccessor) GetTextContent(node *html.Node) string {
-	return GetTextContent(node)
+	// The visible-text variant applies the full ExtractionSkipTag policy: the
+	// plain table path (inline formats "none") must skip template/svg subtrees
+	// exactly as the token path's writeTokenText and the content collector do,
+	// or inert template markup renders into the cell while its anchors are
+	// absent from Result.Links.
+	return GetVisibleTextContent(node)
 }
 
 // htmlNodeWalker implements table.NodeWalker using the existing WalkNodes function.
@@ -68,11 +73,79 @@ func TableProcessor() *table.Processor {
 	return defaultTableProcessor
 }
 
-// containsWord checks if text contains word with proper boundary detection.
-// This is used for parsing CSS style attributes to ensure we match complete
-// property names (e.g., "text-align:center" not just "align:center").
-func containsWord(text, word string) bool {
-	return hasWordBoundary(text, word, boundaryCSS)
+// isCSSSpace reports whether c is CSS whitespace (the five bytes CSS allows
+// around tokens inside a style attribute).
+func isCSSSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
+}
+
+// isCSSNameByte reports whether c can appear inside a CSS property name
+// (letters, digits, '-', '_' — sufficient for the identifier vocabulary this
+// library matches, all ASCII).
+func isCSSNameByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_'
+}
+
+// cssDeclarationValue finds the value of the named property in a style
+// attribute — the one matcher every style-attribute consumer shares
+// (getCellAlign, getCellWidth, extractPaddingLeft, the sanitizer's dangerous
+// property check). It matches prop ASCII-case-insensitively ("PADDING-LEFT:"
+// matches padding-left), at a name boundary (so "width" is not found inside
+// "border-width" and "behavior" not inside "scroll-behavior"), tolerates CSS
+// whitespace between the name and its colon ("width : 100px"), skips
+// whitespace after the colon, and cuts the value at the next ';', '}', or
+// quote. A trailing "!important" — with or without the preceding space — is
+// stripped: it is a priority marker, not part of the value. ok is false when
+// the property is absent or its value is empty.
+func cssDeclarationValue(style, prop string) (string, bool) {
+	value, _, ok := cssDeclarationValueFrom(style, prop, 0)
+	return value, ok
+}
+
+// cssDeclarationValueFrom is cssDeclarationValue starting at byte offset
+// from, additionally returning the offset just past the matched property
+// NAME so getCellAlign can keep scanning for later duplicate declarations
+// (its CSS-cascade policy: the last recognized declaration wins).
+func cssDeclarationValueFrom(style, prop string, from int) (value string, next int, ok bool) {
+	n := len(prop)
+	for i := from; i+n <= len(style); i++ {
+		if !strings.EqualFold(style[i:i+n], prop) {
+			continue
+		}
+		// Left name boundary: the byte before the match must not continue a
+		// longer property name.
+		if i > 0 && isCSSNameByte(style[i-1]) {
+			continue
+		}
+		j := i + n
+		for j < len(style) && isCSSSpace(style[j]) {
+			j++
+		}
+		if j >= len(style) || style[j] != ':' {
+			continue
+		}
+		j++
+		for j < len(style) && isCSSSpace(style[j]) {
+			j++
+		}
+		end := j
+		for end < len(style) {
+			c := style[end]
+			if c == ';' || c == '}' || c == '"' || c == '\'' {
+				break
+			}
+			end++
+		}
+		value := strings.TrimSpace(style[j:end])
+		if len(value) >= len("!important") && strings.EqualFold(value[len(value)-len("!important"):], "!important") {
+			value = strings.TrimSpace(value[:len(value)-len("!important")])
+		}
+		if value == "" {
+			return "", i + n, false
+		}
+		return value, i + n, true
+	}
+	return "", len(style), false
 }
 
 // getCellAlign extracts the alignment from a table cell node.
@@ -112,32 +185,35 @@ func getCellAlign(n *html.Node) table.CellAlignment {
 		}
 	}
 
-	// Check style attribute for text-align (only if found)
+	// Check style attribute for text-align through the shared declaration
+	// matcher (case-insensitive name, whitespace before the colon,
+	// "!important" stripped — the same rule the sanitizer and the width
+	// extraction apply, so one inline style parses one way everywhere). CSS
+	// cascade: the LAST text-align declaration wins, so duplicate
+	// declarations are walked in order and the last one whose value names a
+	// recognized alignment is kept — an unrecognized value ("inherit") is
+	// skipped rather than shadowing a later "center", and "left;center"
+	// answers center the way the cascade does.
 	if styleAttr != "" {
-		style := strings.ToLower(styleAttr)
-		// Normalize spaces around colons: both "text-align : justify" and
-		// "text-align: justify" collapse to "text-align:justify", so only the
-		// colon-space-free forms below can ever match.
-		normalizedStyle := strings.ReplaceAll(style, " :", ":")
-		normalizedStyle = strings.ReplaceAll(normalizedStyle, ": ", ":")
-		// "!important" (already lowercased together with style above) is a
-		// priority marker, not part of the value — strip it so both
-		// "text-align:center !important" and the spaceless "center!important"
-		// spelling match.
-		normalizedStyle = strings.ReplaceAll(normalizedStyle, "!important", "")
-		// Check for text-align patterns with better boundary detection.
-		if containsWord(normalizedStyle, "text-align:justify") {
-			return table.AlignJustify
+		align := table.AlignDefault
+		for from := 0; ; {
+			v, next, ok := cssDeclarationValueFrom(styleAttr, "text-align", from)
+			if !ok {
+				break
+			}
+			switch strings.ToLower(v) {
+			case "justify":
+				align = table.AlignJustify
+			case "right":
+				align = table.AlignRight
+			case "center":
+				align = table.AlignCenter
+			case "left":
+				align = table.AlignLeft
+			}
+			from = next
 		}
-		if containsWord(normalizedStyle, "text-align:right") {
-			return table.AlignRight
-		}
-		if containsWord(normalizedStyle, "text-align:center") {
-			return table.AlignCenter
-		}
-		if containsWord(normalizedStyle, "text-align:left") {
-			return table.AlignLeft
-		}
+		return align
 	}
 
 	return table.AlignDefault
@@ -154,7 +230,7 @@ const maxCellSpan = 1000
 
 // getCellSpan extracts an integer span attribute (colspan or rowspan) from a
 // table cell. Returns 1 when the attribute is absent or invalid. Values above
-// maxCellSpan are clamped, matching the HTML spec's behavior.
+// maxCellSpan are clamped to that library limit (the spec clamps colspan to 1000 and rowspan to 65534; the uniform 1000 bound here is the library resource limit, not a spec transcription).
 func getCellSpan(n *html.Node, attrKey string) int {
 	if n == nil {
 		return 1
@@ -221,56 +297,16 @@ func getCellWidth(n *html.Node) string {
 			styleAttr = attr.Val
 		}
 	}
-	// Check style attribute for width property
+	// Check style attribute for width property through the shared declaration
+	// matcher: name boundary ("border-width:" does not match), CSS whitespace
+	// before the colon, and a trailing "!important" stripped — previously
+	// "width:100px !important" leaked the marker into the emitted CSS as
+	// "100pximportant" (sanitizeCSSWidth keeps letters) and "width : 100px"
+	// did not match at all.
 	if styleAttr != "" {
-		// Find "width:" case-insensitively, requiring it to start at a CSS
-		// boundary so it is not matched inside "border-width:", "max-width:",
-		// or "min-width:". Searching the original rather than a strings.ToLower
-		// copy keeps the index correct even when lowercasing would change byte
-		// length (some non-ASCII runes fold to a different number of bytes),
-		// and preserves the value's original case.
-		if idx := asciiFoldIndexWord(styleAttr, "width:"); idx >= 0 {
-			start := idx + len("width:")
-			for start < len(styleAttr) && (styleAttr[start] == ' ' || styleAttr[start] == '\t') {
-				start++
-			}
-			end := start
-			for end < len(styleAttr) {
-				c := styleAttr[end]
-				if c == ';' || c == '"' || c == '\'' || c == '}' {
-					break
-				}
-				end++
-			}
-			widthVal := strings.TrimSpace(styleAttr[start:end])
-			if !isZeroWidthValue(widthVal) {
-				return widthVal
-			}
+		if widthVal, ok := cssDeclarationValue(styleAttr, "width"); ok && !isZeroWidthValue(widthVal) {
+			return widthVal
 		}
 	}
 	return ""
-}
-
-// asciiFoldIndexWord returns the index of the first occurrence of substr in s
-// (ASCII case-insensitive) that begins at a CSS word boundary — either at the
-// start of s or immediately after a CSS boundary character. It mirrors the
-// boundary discipline of hasWordBoundary but returns an index. getCellWidth
-// uses it so "width:" is not matched inside "border-width:", "max-width:", or
-// "min-width:" (which a plain substring search would catch), matching the
-// boundary-aware behavior getCellAlign already uses for text-align.
-func asciiFoldIndexWord(s, substr string) int {
-	sl := len(substr)
-	if sl == 0 {
-		return 0
-	}
-	for i := 0; i+sl <= len(s); i++ {
-		if !asciiFoldHasPrefix(s[i:], substr) {
-			continue
-		}
-		if i > 0 && !isBoundaryChar(s[i-1], boundaryCSS) {
-			continue
-		}
-		return i
-	}
-	return -1
 }

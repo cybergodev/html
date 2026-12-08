@@ -43,26 +43,33 @@ func main() {
 	fmt.Println("1. Preset Configurations")
 	fmt.Println("-----------------------")
 
-	// Default: all media preserved
-	fmt.Println("DefaultConfig():  All media preserved")
-
-	// Text-only: simple preset
-	textOnlyProcessor, err := html.New(html.TextOnlyConfig())
-	if err != nil {
-		log.Fatal(err)
+	// Extract the same document under each preset so the differences show in
+	// one place: TextOnly drops every media field, MarkdownConfig renders
+	// images/links inline as markdown (longer Text), DefaultConfig keeps all
+	// media and leaves the text plain.
+	presets := []struct {
+		label string
+		cfg   html.Config
+	}{
+		{"DefaultConfig()", html.DefaultConfig()},
+		{"TextOnlyConfig()", html.TextOnlyConfig()},
+		{"MarkdownConfig()", html.MarkdownConfig()},
 	}
-	defer func() { _ = textOnlyProcessor.Close() }()
-	result, _ := textOnlyProcessor.Extract([]byte(sampleHTML))
-	fmt.Printf("TextOnlyConfig(): %d chars, %d images\n\n", len(result.Text), len(result.Images))
-
-	// Markdown: images as markdown
-	mdProcessor, err := html.New(html.MarkdownConfig())
-	if err != nil {
-		log.Fatal(err)
+	for _, preset := range presets {
+		presetProcessor, err := html.New(preset.cfg)
+		if err != nil {
+			log.Fatal(err)
+		}
+		result, err := presetProcessor.Extract([]byte(sampleHTML))
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("%-18s text=%3d chars, images=%d, links=%d, videos=%d, audios=%d\n",
+			preset.label, len(result.Text), len(result.Images), len(result.Links),
+			len(result.Videos), len(result.Audios))
+		_ = presetProcessor.Close() // best-effort cleanup
 	}
-	defer func() { _ = mdProcessor.Close() }()
-	mdResult, _ := mdProcessor.Extract([]byte(sampleHTML))
-	fmt.Printf("MarkdownConfig(): %d chars, images inline as markdown\n\n", len(mdResult.Text))
+	fmt.Println()
 
 	// ============================================================
 	// 2. Custom Configuration
@@ -82,7 +89,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer func() { _ = customProcessor.Close() }()
-	result, _ = customProcessor.Extract([]byte(sampleHTML))
+	result, _ := customProcessor.Extract([]byte(sampleHTML))
 	fmt.Printf("Images: %d, Links: %d\n\n", len(result.Images), len(result.Links))
 
 	// ============================================================

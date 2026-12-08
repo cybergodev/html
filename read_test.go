@@ -1553,3 +1553,40 @@ func TestReadContentCooperativeCancellationStages(t *testing.T) {
 		})
 	}
 }
+
+// ============================================================================
+// Image-Token Span Stripping Boundaries
+// ============================================================================
+
+// TestRemoveImageTokenSpansMalformed pins removeImageTokenSpans' boundary
+// contract: well-formed [IMAGE:<digits>] spans are stripped, while every
+// malformed shape is emitted literally so trailing content survives (an
+// opening marker with no well-formed close must not eat the rest of the
+// string).
+func TestRemoveImageTokenSpansMalformed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"well formed", "a [IMAGE:1] b", "a  b"},
+		{"well formed at both ends", "[IMAGE:12]tail", "tail"},
+		{"no tokens", "plain text", "plain text"},
+		{"non-digit payload literal", "[IMAGE:x] keep", "[IMAGE:x] keep"},
+		{"unclosed literal", "start [IMAGE:12 and more", "start [IMAGE:12 and more"},
+		{"empty payload literal", "[IMAGE:] keep", "[IMAGE:] keep"},
+		{"trailing junk literal", "[IMAGE:12abc] keep", "[IMAGE:12abc] keep"},
+		{"malformed then well formed", "[IMAGE:x] [IMAGE:2] end", "[IMAGE:x]  end"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := removeImageTokenSpans(tc.in); got != tc.want {
+				t.Errorf("removeImageTokenSpans(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

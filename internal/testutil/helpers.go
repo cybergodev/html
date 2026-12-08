@@ -114,6 +114,10 @@ func NewTestProcessor(t *testing.T, cfg ...html.Config) *html.Processor {
 	return p
 }
 
+// BoundaryTestHTML is the minimal article fixture shared by the package-level
+// wrapper boundary tests (batch, output-format, and layer-equivalence files).
+const BoundaryTestHTML = `<html><head><title>Boundary Test</title></head><body><article><p>Content</p></article></body></html>`
+
 // CommonHTMLSnippets contains common HTML test snippets.
 var CommonHTMLSnippets = struct {
 	// SimpleArticle is a basic article with title and content

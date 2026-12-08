@@ -37,6 +37,27 @@ func TestExtractAttributeValue(t *testing.T) {
 		{"unquoted value angle-terminated", `<source src=g.mp4>`, "src", "g.mp4"},
 		// Whitespace between '=' and the value (no space before '=') is skipped.
 		{"whitespace after equals", `<source src= "h.mp4">`, "src", "h.mp4"},
+		// A newline after '=' is HTML5 whitespace too (the scan used to
+		// handle only space/tab and returned "" here).
+		{"newline after equals", "<source src=\n\"n.mp4\">", "src", "n.mp4"},
+		// '/' terminates the attribute name per the HTML5 tokenizer (parse
+		// error, recovered): <iframe/src="…"> yields a real src attribute the
+		// DOM path sees and the raw scan used to miss.
+		{"slash-separated attribute", `<iframe/src="o.mp4">`, "src", "o.mp4"},
+		// But '/' inside an unquoted VALUE is a value character: the
+		// tokenizer consumes "/a/src=b.mp4" as title's value and parses no
+		// src attribute from it, so the decoy must not match.
+		{"slash inside unquoted value rejected", `<iframe title=/a/src=b.mp4>`, "src", ""},
+		// With a real src after the decoy value, the tokenizer parses THAT as
+		// the only src attribute — the raw scan must agree (the decoy is
+		// skipped, the real attribute wins).
+		{"real src after unquoted decoy", `<iframe title=/a/src=b.mp4 src=real.mp4>`, "src", "real.mp4"},
+		// A form feed terminates an unquoted value per the HTML5 whitespace
+		// set (it used to be swallowed into the value).
+		{"form feed terminates unquoted value", "<source src=p.mp4\ftype=video/mp4>", "src", "p.mp4"},
+		// A multi-byte UTF-8 attribute value: the byte-oriented scan must
+		// copy the full rune sequence, not stop at a high byte.
+		{"multi-byte rune value", `<source src="视频.mp4">`, "src", "视频.mp4"},
 		// attr= with nothing after it.
 		{"equals at EOF", `<source src=`, "src", ""},
 		// Substring guard: "src" inside "data-src" must NOT match because the

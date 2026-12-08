@@ -108,21 +108,8 @@ func TestDoubleDotFilenameNotFlaggedAsTraversal(t *testing.T) {
 	}
 }
 
-func TestParentDirectoryReferenceStillRejected(t *testing.T) {
-	t.Parallel()
-
-	p, err := New()
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = p.Close() }()
-
-	for _, path := range []string{"../escape.html", "..\\escape.html", "subdir/../../escape.html"} {
-		if _, err := p.ExtractFromFile(path); err == nil {
-			t.Errorf("ExtractFromFile(%q) succeeded, want traversal rejection", path)
-		}
-	}
-}
+// The traversal-rejection shapes themselves (../, ..\, nested parents) are
+// pinned table-driven in errors_test.go's TestPathTraversalMatchesErrInvalidFilePath.
 
 // ---------------------------------------------------------------------------
 // validateAndReadFile edge paths — empty path and non-regular targets

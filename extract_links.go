@@ -1,16 +1,19 @@
-// extract_links.go holds the single-pass image/link collector and its
-// pooled scratch buffers, including the node parsers for both.
+// extract_links.go holds the single-pass image/link collector and its pooled scratch buffers,
+// including the node parsers for both.
 
 package html
 
 import (
+	"strings"
+
 	"github.com/cybergodev/html/internal"
 	stdxhtml "golang.org/x/net/html"
 )
 
 // imageScratchPool and linkScratchPool back extractImagesAndLinks' append
 
-// scratch. Results are built in a pooled, capacity-retaining slice and copied
+// scratch.
+// Results are built in a pooled, capacity-retaining slice and copied
 
 // out once at exact size: the previous fixed-cap preallocations
 
@@ -18,7 +21,8 @@ import (
 
 // document — link-sparse ones included — and was a profiled ~8% of allocation
 
-// bytes. The pooled scratch amortizes growth to zero across calls, and the
+// bytes.
+// The pooled scratch amortizes growth to zero across calls, and the
 
 // exact-size copy gives the returned slice no surplus capacity to carry into
 
@@ -50,7 +54,8 @@ var (
 //
 // The two counters are independent, so one walk yields the same results as the
 
-// previous two. Pass wantImages/wantLinks false to skip (and avoid allocating)
+// previous two.
+// Pass wantImages/wantLinks false to skip (and avoid allocating)
 
 // a kind; the traversal runs at most once.
 
@@ -61,11 +66,17 @@ var (
 
 // ExtractChromeTextWithStructure, the pass those sections' [LINK:n]/[IMAGE:n]
 
-// tokens are emitted by. The default (content) mode prunes nothing: on the
+// tokens are emitted by.
+// The default (content) mode prunes ExtractionSkipTag
 
-// article path CleanContentNode has already removed every subtree the text
+// subtrees (template/svg/math/head/title) to mirror the content text pass:
 
-// pass would skip, so an unpruned walk observes the same nodes. Pass node
+// these carry no browser-visible text or links, so skipping them keeps the
+
+// walk's node set identical to the emitter's regardless of whether SanitizeDOM
+
+// has already removed the tags.
+// Pass node
 
 // itself is never pruned in either mode.
 
@@ -86,12 +97,17 @@ func (p *Processor) extractImagesAndLinks(node *stdxhtml.Node, wantImages, wantL
 	}
 
 	imgPos, linkPos := 0, 0
-	// This collector observes exactly the same node set as the text pass
-	// (extractTextWithStructure): unmatched [IMAGE:n]/[LINK:n] tokens would
-	// otherwise leak into Text and their URLs would be dropped.
+	// This collector observes exactly the same node set as the text pass (extractTextWithStructure): unmatched [IMAGE:n]/[LINK:n] tokens would otherwise leak into Text and their URLs would be dropped.
 	internal.WalkNodes(node, func(n *stdxhtml.Node) bool {
-		if chromeMode && n != node && n.Type == stdxhtml.ElementNode && internal.IsRawTextElement(n.Data) {
-			return false
+		if n != node && n.Type == stdxhtml.ElementNode {
+			// Prune exactly the subtrees the text pass skips, per mode,
+			// so both passes observe one node set (position lockstep) without depending on SanitizeDOM.
+			if chromeMode && internal.IsRawTextElement(n.Data) {
+				return false
+			}
+			if !chromeMode && internal.ExtractionSkipTag(n.Data) {
+				return false
+			}
 		}
 		if n.Type != stdxhtml.ElementNode {
 			return true
@@ -121,8 +137,7 @@ func (p *Processor) extractImagesAndLinks(node *stdxhtml.Node, wantImages, wantL
 		return true
 	})
 
-	// Copy out at exact size. make(..., 0) on an empty result keeps the
-	// historical non-nil empty slice (marshals as [] rather than null).
+	// Copy out at exact size. make(..., 0) on an empty result keeps the historical non-nil empty slice (marshals as [] rather than null).
 	if wantImages {
 		images = make([]ImageInfo, len(*imgBuf))
 		copy(images, *imgBuf)
@@ -159,7 +174,10 @@ func (p *Processor) parseImageNode(n *stdxhtml.Node, position int) ImageInfo {
 		return ImageInfo{}
 	}
 
-	img.IsDecorative = img.Alt == ""
+	// Decorative means "carries no accessible name": a whitespace-only alt
+	// formats and is dropped everywhere as decorative, so the exported flag
+	// uses the same trim-aware definition instead of the raw == "" check.
+	img.IsDecorative = strings.TrimSpace(img.Alt) == ""
 	return img
 }
 
@@ -176,9 +194,14 @@ func (p *Processor) parseLinkNode(n *stdxhtml.Node) LinkInfo {
 		case "title":
 			link.Title = attr.Val
 		case "rel":
-			// Check for nofollow in rel attribute (case-insensitive, no allocation)
-			if containsASCIIFold(attr.Val, "nofollow") {
-				link.IsNoFollow = true
+			// rel is a space-separated token list per the HTML spec: match
+			// whole tokens case-insensitively. The earlier substring scan set
+			// IsNoFollow for values like "notnofollow".
+			for _, token := range strings.Fields(attr.Val) {
+				if strings.EqualFold(token, "nofollow") {
+					link.IsNoFollow = true
+					break
+				}
 			}
 		}
 	}

@@ -1,5 +1,5 @@
-// extract_title.go holds title resolution: the metadata/DOM ladder,
-// site-name suffix stripping, and separator splitting.
+// extract_title.go holds title resolution: the metadata/DOM ladder, site-name suffix stripping,
+// and separator splitting.
 
 package html
 
@@ -10,11 +10,13 @@ import (
 	stdxhtml "golang.org/x/net/html"
 )
 
-// resolveTitle picks the document title. When metadata extraction is enabled
+// resolveTitle picks the document title.
+// When metadata extraction is enabled
 
 // and the document declares one, the metadata title (JSON-LD headline over
 
-// og:title) wins: producers curate it to be suffix-free. Otherwise the DOM
+// og:title) wins: producers curate it to be suffix-free.
+// Otherwise the DOM
 
 // ladder applies: <title> → h1 inside the selected article → first document
 
@@ -25,7 +27,8 @@ import (
 
 // segment exactly matches the declared site name (og:site_name / JSON-LD
 
-// publisher). The length-heuristic stripper used for <title> is deliberately
+// publisher).
+// The length-heuristic stripper used for <title> is deliberately
 
 // NOT applied here: metadata headlines legitimately contain " - " subtitles
 
@@ -42,7 +45,8 @@ func (p *Processor) resolveTitle(doc, contentNode *stdxhtml.Node, method string,
 
 // stripExactSiteNameSuffix removes a trailing " - Site" style segment from
 
-// title only when that segment equals siteName (case-insensitive). Returns
+// title only when that segment equals siteName (case-insensitive).
+// Returns
 
 // title unchanged when siteName is empty or no separator's trailing segment
 
@@ -65,13 +69,11 @@ func (p *Processor) extractTitle(doc, contentNode *stdxhtml.Node, method string)
 	if doc == nil {
 		return ""
 	}
-	// Collect the first <title>, <h1>, and <h2> in a single document-order
-	// traversal. The previous implementation issued up to three separate
-	// FindElementByTag calls (one full tree walk each); documents lacking a
-	// <title> or <h1> — common — paid for all three. The nil guards keep
-	// the FIRST occurrence of each tag: without them the walk kept
-	// overwriting the candidates, so the fallback title became the LAST
-	// h1/h2 it saw.
+	// Collect the first <title>, <h1>, and <h2> in a single document-order traversal.
+	// The previous implementation issued up to three separate FindElementByTag calls (one full tree walk each);
+	// documents lacking a <title> or <h1> — common — paid for all three.
+	// The nil guards keep the FIRST occurrence of each tag: without them the walk kept overwriting the candidates,
+	// so the fallback title became the LAST h1/h2 it saw.
 	var titleNode, h1Node, h2Node *stdxhtml.Node
 	internal.WalkNodes(doc, func(n *stdxhtml.Node) bool {
 		if n.Type == stdxhtml.ElementNode {
@@ -90,11 +92,10 @@ func (p *Processor) extractTitle(doc, contentNode *stdxhtml.Node, method string)
 				}
 			}
 		}
-		// Returning false only prunes descent into this node's subtree — the
-		// walk itself keeps draining its stack, so this is a pruning hint,
-		// not a termination. Once all three candidates are located, every
-		// remaining stacked node returns false too; the nil guards above keep
-		// the first occurrence of each tag.
+		// Returning false only prunes descent into this node's subtree — the walk itself keeps draining its stack,
+		// so this is a pruning hint, not a termination.
+		// Once all three candidates are located, every remaining stacked node returns false too;
+		// the nil guards above keep the first occurrence of each tag.
 		return titleNode == nil || h1Node == nil || h2Node == nil
 	})
 	if titleNode != nil {
@@ -102,9 +103,8 @@ func (p *Processor) extractTitle(doc, contentNode *stdxhtml.Node, method string)
 			return p.stripSiteName(title)
 		}
 	}
-	// An h1 inside the selected article is the article's own headline; the
-	// first document h1 may instead belong to site chrome (a logo band, a
-	// page masthead) that happens to precede the article in document order.
+	// An h1 inside the selected article is the article's own headline;
+	// the first document h1 may instead belong to site chrome (a logo band, a page masthead) that happens to precede the article in document order.
 	if method == extractionMethodArticle && contentNode != nil {
 		if h1 := internal.FindElementByTag(contentNode, "h1"); h1 != nil {
 			if title := internal.GetTextContent(h1); title != "" {
@@ -125,7 +125,8 @@ func (p *Processor) extractTitle(doc, contentNode *stdxhtml.Node, method string)
 
 // titleSeparators are the single-character delimiters that conventionally join a
 
-// page title to its site name ("My Post - Example.com", "My Post | Site"). They
+// page title to its site name ("My Post - Example.com", "My Post | Site").
+// They
 
 // are matched in order so a title using " - " strips at that delimiter before a
 
@@ -139,7 +140,8 @@ var titleSeparators = []string{" - ", " | ", " · ", " – ", " — ", " » ", "
 
 // position — absent, at index 0 (no leading half), or with either trimmed
 
-// half empty. It backs both title-suffix strippers so the separator scan
+// half empty.
+// It backs both title-suffix strippers so the separator scan
 
 // exists exactly once: the exact-match and heuristic policies differ (see
 
@@ -160,7 +162,8 @@ func splitAtLastSeparator(title, sep string) (before, after string, ok bool) {
 
 // maxSiteNameSuffixLen is the longest trailing segment that stripSiteName will
 
-// treat as a site name. A page's site name is a short proper noun ("Example
+// treat as a site name.
+// A page's site name is a short proper noun ("Example
 
 // News", "Acme Corp"); a genuinely long second part of a two-part title is not
 
@@ -170,14 +173,20 @@ const maxSiteNameSuffixLen = 30
 
 // stripSiteName removes a trailing site name from a page title of the common
 
-// "Title - Site", "Title | Site", or "Title · Site" form. It is deliberately
+// "Title - Site", "Title | Site", or "Title · Site" form.
+// It is deliberately
 
 // conservative so it never mutilates a legitimate title:
 
 //
-//   - It only trims at the LAST occurrence of a separator, so an internal " - "
+//   - It trims at the LAST occurrence of a separator, so an internal " - "
 
 //     inside the title is preserved and only the trailing part is removed.
+
+//   - Every separator is evaluated, and the split whose tail is shortest
+//     (the rightmost valid one) wins: list order alone would let " - " eat
+//     the subtitle of "Headline - Special Report | Site" even though " | "
+//     yields the short site name the rule is after.
 
 //   - The trailing part must be short (≤ maxSiteNameSuffixLen) and the leading
 
@@ -189,15 +198,19 @@ func (p *Processor) stripSiteName(title string) string {
 	if title == "" {
 		return ""
 	}
+	// No valid split leaves the title unchanged; among valid splits the
+	// shortest tail wins — it trims the most site-name-like suffix while
+	// keeping the headline intact.
+	best := title
+	bestTail := -1
 	for _, sep := range titleSeparators {
 		before, after, ok := splitAtLastSeparator(title, sep)
 		if !ok {
 			continue
 		}
-		if len(after) <= maxSiteNameSuffixLen && len(before) >= 3 {
-			return before
+		if len(after) <= maxSiteNameSuffixLen && len(before) >= 3 && (bestTail < 0 || len(after) < bestTail) {
+			best, bestTail = before, len(after)
 		}
-		return title // matched a separator but the tail is not a short site name
 	}
-	return title
+	return best
 }

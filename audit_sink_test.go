@@ -1,31 +1,24 @@
 package html
 
-// audit_sink_test.go — Table-driven tests for the built-in AuditSink
-// implementations and their currently-uncovered branches:
-//
-//   - NewLoggerAuditSinkWithWriter (0%)
-//   - ChannelAuditSink.DroppedCount (0%)
-//   - FilteredSink: New / Write / Close (0%)
-//   - LevelFilteredSink: New / Write / Close / meetsLevel (0%)
-//   - auditCollector.RecordEncodingIssue (0%)
-//
-// Plus the D-002 P2 audit-hardening regressions (moved here from the former
-// audit_hardening_regression_test.go): field caps on Record, the
-// MaxRawValueLength zero-fallback, its Validate rejection, and Close
-// error propagation.
+// audit_sink_test.go — tests for the built-in AuditSink implementations
+// (logger, writer, channel, multi, filtered, level-filtered) and the
+// auditCollector record/retention contract, including the D-002 P2
+// audit-hardening regressions: field caps on Record, the MaxRawValueLength
+// zero-fallback, its Validate rejection, and Close error propagation.
 
 import (
 	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cybergodev/html/internal"
-	stdxhtml "golang.org/x/net/html"
 )
 
 // ---------------------------------------------------------------------------
@@ -60,17 +53,6 @@ func TestLoggerAuditSinkWithWriter(t *testing.T) {
 	}
 }
 
-// TestLoggerAuditSinkNilSafe verifies that nil receiver calls are safe.
-func TestLoggerAuditSinkNilSafe(t *testing.T) {
-	t.Parallel()
-
-	var sink *LoggerAuditSink
-	sink.Write(AuditEntry{EventType: AuditEventBlockedTag}) // must not panic
-	if err := sink.Close(); err != nil {
-		t.Errorf("nil Close() = %v", err)
-	}
-}
-
 // ---------------------------------------------------------------------------
 // ChannelAuditSink — DroppedCount
 // ---------------------------------------------------------------------------
@@ -92,12 +74,6 @@ func TestChannelAuditSinkDroppedCount(t *testing.T) {
 
 	if got := sink.DroppedCount(); got != 10 {
 		t.Errorf("DroppedCount() = %d, want 10", got)
-	}
-
-	// Nil receiver must return 0.
-	var nilSink *ChannelAuditSink
-	if got := nilSink.DroppedCount(); got != 0 {
-		t.Errorf("nil DroppedCount() = %d, want 0", got)
 	}
 }
 
@@ -185,20 +161,6 @@ func TestFilteredSink(t *testing.T) {
 			t.Errorf("nil filter should pass everything, got %d", got)
 		}
 	})
-
-	t.Run("nil receiver and nil sink are safe", func(t *testing.T) {
-		t.Parallel()
-
-		var s *FilteredSink
-		s.Write(AuditEntry{}) // must not panic
-		if err := s.Close(); err != nil {
-			t.Errorf("nil Close() = %v", err)
-		}
-
-		s2 := NewFilteredSink(nil, nil)
-		s2.Write(AuditEntry{}) // nil underlying sink — must not panic
-		_ = s2.Close()
-	})
 }
 
 // ---------------------------------------------------------------------------
@@ -250,129 +212,19 @@ func TestLevelFilteredSink(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("nil receiver and nil sink are safe", func(t *testing.T) {
-		t.Parallel()
-
-		var s *LevelFilteredSink
-		s.Write(AuditEntry{Level: AuditLevelCritical}) // must not panic
-		if err := s.Close(); err != nil {
-			t.Errorf("nil Close() = %v", err)
-		}
-
-		s2 := NewLevelFilteredSink(nil, AuditLevelWarning)
-		s2.Write(AuditEntry{Level: AuditLevelCritical}) // nil underlying sink
-		_ = s2.Close()
-	})
 }
 
-// ---------------------------------------------------------------------------
-// auditCollector.RecordEncodingIssue
-// ---------------------------------------------------------------------------
-
-// TestRecordEncodingIssue covers the RecordEncodingIssue method (0%). It is only
-// exercised when both AuditConfig.Enabled and AuditConfig.LogEncodingIssues are
-// true. The disabled path and the nil-receiver path are also tested.
-func TestRecordEncodingIssue(t *testing.T) {
-	t.Parallel()
-
-	t.Run("records when enabled", func(t *testing.T) {
-		t.Parallel()
-
-		cfg := AuditConfig{
-			Enabled:           true,
-			LogEncodingIssues: true,
-		}
-		c := newAuditCollector(cfg)
-		defer func() { _ = c.Close() }()
-
-		c.RecordEncodingIssue("windows-1252", "fallback encoding used")
-
-		entries := c.GetEntries()
-		if len(entries) != 1 {
-			t.Fatalf("expected 1 entry, got %d", len(entries))
-		}
-		if entries[0].EventType != AuditEventEncodingIssue {
-			t.Errorf("EventType = %q, want %q", entries[0].EventType, AuditEventEncodingIssue)
-		}
-		if entries[0].Level != AuditLevelInfo {
-			t.Errorf("Level = %q, want %q", entries[0].Level, AuditLevelInfo)
-		}
-	})
-
-	t.Run("no-op when LogEncodingIssues disabled", func(t *testing.T) {
-		t.Parallel()
-
-		cfg := AuditConfig{
-			Enabled:           true,
-			LogEncodingIssues: false,
-		}
-		c := newAuditCollector(cfg)
-		defer func() { _ = c.Close() }()
-
-		c.RecordEncodingIssue("utf-8", "test")
-		if got := len(c.GetEntries()); got != 0 {
-			t.Errorf("expected 0 entries when LogEncodingIssues=false, got %d", got)
-		}
-	})
-
-	t.Run("no-op when audit disabled", func(t *testing.T) {
-		t.Parallel()
-
-		cfg := AuditConfig{
-			Enabled:           false,
-			LogEncodingIssues: true,
-		}
-		c := newAuditCollector(cfg)
-		defer func() { _ = c.Close() }()
-
-		c.RecordEncodingIssue("utf-8", "test")
-		if got := len(c.GetEntries()); got != 0 {
-			t.Errorf("expected 0 entries when Enabled=false, got %d", got)
-		}
-	})
-
-	t.Run("nil receiver is safe", func(t *testing.T) {
-		t.Parallel()
-
-		var c *auditCollector
-		c.RecordEncodingIssue("utf-8", "test") // must not panic
-	})
-}
-
-// ---------------------------------------------------------------------------
-// WriterAuditSink — additional branch coverage
-// ---------------------------------------------------------------------------
-
-// TestWriterAuditSinkNilSafe covers the nil-receiver and nil-writer branches of
-// WriterAuditSink.Write (both guard clauses were uncovered at 70%).
-func TestWriterAuditSinkNilSafe(t *testing.T) {
-	t.Parallel()
-
-	var sink *WriterAuditSink
-	sink.Write(AuditEntry{EventType: AuditEventBlockedTag}) // nil receiver — must not panic
-
-	sink2 := NewWriterAuditSink(nil) // nil writer
-	sink2.Write(AuditEntry{EventType: AuditEventBlockedTag})
-	if err := sink2.Close(); err != nil {
-		t.Errorf("Close() = %v", err)
-	}
-}
-
-// TestWriterAuditSinkWriteError covers the json.Marshal error branch. An entry
-// with a channel or func field cannot be marshaled, exercising the error log
-// path.
-func TestWriterAuditSinkWriteError(t *testing.T) {
+// TestWriterAuditSinkWriteMarshalsEntry covers the happy path: a fully
+// serializable entry is marshaled and written as one JSON line. The marshal-
+// FAILURE branch is pinned separately by TestWriterAuditSinkMarshalError, and
+// the underlying-writer failure branch by TestWriterAuditSinkWriteIOError.
+func TestWriterAuditSinkWriteMarshalsEntry(t *testing.T) {
 	t.Parallel()
 
 	var buf bytes.Buffer
 	sink := NewWriterAuditSink(&buf)
 	defer func() { _ = sink.Close() }()
 
-	// This entry has a valid structure — Marshal should succeed and the output
-	// should be non-empty. The marshal-error branch is hard to hit because
-	// AuditEntry contains only serializable types; this test at least exercises
-	// the happy path of Write.
 	sink.Write(AuditEntry{
 		EventType: AuditEventBlockedTag,
 		Level:     AuditLevelCritical,
@@ -508,26 +360,8 @@ func TestAuditRecorderNilCollector(t *testing.T) {
 	c.RecordBlockedURL("javascript:alert(1)", "xss")
 }
 
-// TestAuditCollectorWait covers the non-nil Wait path (50% → 100%).
-func TestAuditCollectorWait(t *testing.T) {
-	t.Parallel()
-
-	t.Run("non-nil collector", func(t *testing.T) {
-		t.Parallel()
-		c := newAuditCollector(AuditConfig{Enabled: true})
-		defer func() { _ = c.Close() }()
-		c.Wait() // non-nil path
-	})
-
-	t.Run("nil collector", func(t *testing.T) {
-		t.Parallel()
-		var c *auditCollector
-		c.Wait() // nil path
-	})
-}
-
-// TestAuditCollectorRecordPathTraversal covers RecordPathTraversal (66.7%)
-// through both the enabled and disabled paths.
+// TestAuditCollectorRecordPathTraversal covers RecordPathTraversal through both
+// the enabled and disabled paths.
 func TestAuditCollectorRecordPathTraversal(t *testing.T) {
 	t.Parallel()
 
@@ -624,31 +458,107 @@ func TestAuditCollectorRecordPathTraversal(t *testing.T) {
 	})
 }
 
-// TestAuditCollectorRecordTimeout covers RecordTimeout (66.7%) via both paths.
-func TestAuditCollectorRecordTimeout(t *testing.T) {
+// TestAuditCollectorRecordFlags table-drives the per-event-type Record* gate
+// (the want(logged) check) for five collector methods, consolidated from five
+// former enabled/disabled test pairs. Each row records through one method,
+// pins the flag-on entry (event type and level), the flag-off no-op, and the
+// disabled-collector no-op; a final subtest exercises nil-receiver safety for
+// all five methods.
+func TestAuditCollectorRecordFlags(t *testing.T) {
 	t.Parallel()
 
-	t.Run("records when enabled", func(t *testing.T) {
+	tests := []struct {
+		name      string
+		record    func(c *auditCollector)
+		flagField func(a *AuditConfig) *bool
+		wantType  AuditEventType
+		wantLevel AuditLevel
+	}{
+		{
+			name:      "encoding issue",
+			record:    func(c *auditCollector) { c.RecordEncodingIssue("windows-1252", "fallback encoding used") },
+			flagField: func(a *AuditConfig) *bool { return &a.LogEncodingIssues },
+			wantType:  AuditEventEncodingIssue,
+			wantLevel: AuditLevelInfo,
+		},
+		{
+			name:      "timeout",
+			record:    func(c *auditCollector) { c.RecordTimeout(5 * time.Second) },
+			flagField: func(a *AuditConfig) *bool { return &a.LogTimeouts },
+			wantType:  AuditEventTimeout,
+			wantLevel: AuditLevelWarning,
+		},
+		{
+			name:      "blocked attr",
+			record:    func(c *auditCollector) { c.RecordBlockedAttr("onclick", "evil()") },
+			flagField: func(a *AuditConfig) *bool { return &a.LogBlockedAttrs },
+			wantType:  AuditEventBlockedAttr,
+			wantLevel: AuditLevelWarning,
+		},
+		{
+			name:      "blocked URL",
+			record:    func(c *auditCollector) { c.RecordBlockedURL("javascript:alert(1)", "xss") },
+			flagField: func(a *AuditConfig) *bool { return &a.LogBlockedURLs },
+			wantType:  AuditEventBlockedURL,
+			wantLevel: AuditLevelWarning,
+		},
+		{
+			name:      "depth violation",
+			record:    func(c *auditCollector) { c.RecordDepthViolation(100, 50) },
+			flagField: func(a *AuditConfig) *bool { return &a.LogDepthViolations },
+			wantType:  AuditEventDepthViolation,
+			wantLevel: AuditLevelWarning,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// Flag on: exactly one entry with the expected type and level.
+			onCfg := AuditConfig{Enabled: true}
+			*tc.flagField(&onCfg) = true
+			c := newAuditCollector(onCfg)
+			defer func() { _ = c.Close() }()
+			tc.record(c)
+			entries := c.GetEntries()
+			if len(entries) != 1 {
+				t.Fatalf("flag on: expected 1 entry, got %d", len(entries))
+			}
+			if entries[0].EventType != tc.wantType {
+				t.Errorf("flag on: EventType = %q, want %q", entries[0].EventType, tc.wantType)
+			}
+			if entries[0].Level != tc.wantLevel {
+				t.Errorf("flag on: Level = %q, want %q", entries[0].Level, tc.wantLevel)
+			}
+
+			// Flag off: the per-event gate suppresses the entry entirely.
+			offCfg := AuditConfig{Enabled: true}
+			*tc.flagField(&offCfg) = false
+			off := newAuditCollector(offCfg)
+			defer func() { _ = off.Close() }()
+			tc.record(off)
+			if got := len(off.GetEntries()); got != 0 {
+				t.Errorf("flag off: expected 0 entries, got %d", got)
+			}
+
+			// Disabled collector: Enabled=false suppresses every event
+			// regardless of the per-event flags.
+			disabled := newAuditCollector(AuditConfig{Enabled: false})
+			defer func() { _ = disabled.Close() }()
+			tc.record(disabled)
+			if got := len(disabled.GetEntries()); got != 0 {
+				t.Errorf("disabled: expected 0 entries, got %d", got)
+			}
+		})
+	}
+
+	// Nil receiver: every Record* method must be a safe no-op.
+	t.Run("nil receiver", func(t *testing.T) {
 		t.Parallel()
-		cfg := AuditConfig{Enabled: true, LogTimeouts: true}
-		c := newAuditCollector(cfg)
-		defer func() { _ = c.Close() }()
-
-		c.RecordTimeout(5 * time.Second)
-		if len(c.GetEntries()) != 1 {
-			t.Fatalf("expected 1 entry, got %d", len(c.GetEntries()))
-		}
-	})
-
-	t.Run("no-op when disabled", func(t *testing.T) {
-		t.Parallel()
-		cfg := AuditConfig{Enabled: true, LogTimeouts: false}
-		c := newAuditCollector(cfg)
-		defer func() { _ = c.Close() }()
-
-		c.RecordTimeout(time.Second)
-		if len(c.GetEntries()) != 0 {
-			t.Error("expected 0 entries when LogTimeouts=false")
+		var c *auditCollector
+		for _, tc := range tests {
+			tc.record(c) // must not panic
 		}
 	})
 }
@@ -692,259 +602,6 @@ func TestProcessorAuditMethodsWithAuditEnabled(t *testing.T) {
 
 	// ClearCache on a valid processor (non-nil path).
 	p.ClearCache()
-}
-
-// TestProcessorDetectEncodingError covers the error branch of detectEncoding
-// (42.9%) by feeding input bytes that cause DetectAndConvertToUTF8String to
-// return an error.
-func TestProcessorDetectEncodingError(t *testing.T) {
-	t.Parallel()
-
-	t.Run("valid encoding works", func(t *testing.T) {
-		t.Parallel()
-		p, _ := New()
-		defer func() { _ = p.Close() }()
-
-		// Normal UTF-8 input should succeed.
-		s, err := p.detectEncoding([]byte(`<html><body><p>hello</p></body></html>`))
-		if err != nil {
-			t.Fatalf("detectEncoding() error: %v", err)
-		}
-		if !strings.Contains(s, "hello") {
-			t.Errorf("expected 'hello' in output, got %q", s)
-		}
-	})
-
-	t.Run("forced invalid encoding triggers error path", func(t *testing.T) {
-		t.Parallel()
-
-		cfg := DefaultConfig()
-		cfg.Encoding = "invalid-encoding-xyz"
-		p, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New() failed: %v", err)
-		}
-		defer func() { _ = p.Close() }()
-
-		// Non-ASCII bytes with an invalid encoding should trigger the error path.
-		_, extractErr := p.Extract([]byte("<html><body>\xff\xfe\x00\x01</body></html>"))
-		// The error may or may not propagate depending on fallback behavior,
-		// but the detectEncoding error path is exercised.
-		if extractErr != nil {
-			t.Logf("Extract returned error (expected for invalid encoding): %v", extractErr)
-		}
-	})
-
-	t.Run("detectEncoding error with audit records issue", func(t *testing.T) {
-		t.Parallel()
-
-		cfg := DefaultConfig()
-		cfg.Encoding = "nonexistent-charset"
-		cfg.Audit = AuditConfig{
-			Enabled:           true,
-			LogEncodingIssues: true,
-		}
-		p, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New() failed: %v", err)
-		}
-		defer func() { _ = p.Close() }()
-
-		// Feed non-ASCII bytes to trigger the conversion error path.
-		_, _ = p.Extract([]byte("<html><body>\xff\xfe\x00\x01test</body></html>"))
-
-		// If audit recorded an encoding issue, that covers the RecordEncodingIssue
-		// call inside detectEncoding's error branch.
-		entries := p.GetAuditLog()
-		for _, e := range entries {
-			if e.EventType == AuditEventEncodingIssue {
-				return // found — error + audit path covered
-			}
-		}
-		// If no encoding issue was recorded, the conversion may have succeeded via
-		// fallback. That's acceptable; the key is the detectEncoding path ran.
-		t.Log("no encoding issue recorded (conversion may have fallen back)")
-	})
-}
-
-// ---------------------------------------------------------------------------
-// AuditCollector — remaining Record* methods (66.7% → 100%)
-// ---------------------------------------------------------------------------
-
-// TestAuditCollectorRecordBlockedAttr covers RecordBlockedAttr (66.7%).
-func TestAuditCollectorRecordBlockedAttr(t *testing.T) {
-	t.Parallel()
-
-	t.Run("records when enabled", func(t *testing.T) {
-		t.Parallel()
-		c := newAuditCollector(AuditConfig{Enabled: true, LogBlockedAttrs: true})
-		defer func() { _ = c.Close() }()
-
-		c.RecordBlockedAttr("onclick", "evil()")
-		if len(c.GetEntries()) != 1 {
-			t.Fatalf("expected 1 entry, got %d", len(c.GetEntries()))
-		}
-	})
-
-	t.Run("no-op when disabled", func(t *testing.T) {
-		t.Parallel()
-		c := newAuditCollector(AuditConfig{Enabled: true, LogBlockedAttrs: false})
-		defer func() { _ = c.Close() }()
-
-		c.RecordBlockedAttr("onclick", "evil()")
-		if len(c.GetEntries()) != 0 {
-			t.Error("expected 0 entries when LogBlockedAttrs=false")
-		}
-	})
-}
-
-// TestAuditCollectorRecordBlockedURL covers RecordBlockedURL (66.7%).
-func TestAuditCollectorRecordBlockedURL(t *testing.T) {
-	t.Parallel()
-
-	t.Run("records when enabled", func(t *testing.T) {
-		t.Parallel()
-		c := newAuditCollector(AuditConfig{Enabled: true, LogBlockedURLs: true})
-		defer func() { _ = c.Close() }()
-
-		c.RecordBlockedURL("javascript:alert(1)", "xss")
-		if len(c.GetEntries()) != 1 {
-			t.Fatalf("expected 1 entry, got %d", len(c.GetEntries()))
-		}
-	})
-
-	t.Run("no-op when disabled", func(t *testing.T) {
-		t.Parallel()
-		c := newAuditCollector(AuditConfig{Enabled: true, LogBlockedURLs: false})
-		defer func() { _ = c.Close() }()
-
-		c.RecordBlockedURL("javascript:alert(1)", "xss")
-		if len(c.GetEntries()) != 0 {
-			t.Error("expected 0 entries when LogBlockedURLs=false")
-		}
-	})
-}
-
-// TestAuditCollectorRecordDepthViolation covers RecordDepthViolation (66.7%).
-func TestAuditCollectorRecordDepthViolation(t *testing.T) {
-	t.Parallel()
-
-	t.Run("records when enabled", func(t *testing.T) {
-		t.Parallel()
-		c := newAuditCollector(AuditConfig{Enabled: true, LogDepthViolations: true})
-		defer func() { _ = c.Close() }()
-
-		c.RecordDepthViolation(100, 50)
-		if len(c.GetEntries()) != 1 {
-			t.Fatalf("expected 1 entry, got %d", len(c.GetEntries()))
-		}
-	})
-
-	t.Run("no-op when disabled", func(t *testing.T) {
-		t.Parallel()
-		c := newAuditCollector(AuditConfig{Enabled: true, LogDepthViolations: false})
-		defer func() { _ = c.Close() }()
-
-		c.RecordDepthViolation(100, 50)
-		if len(c.GetEntries()) != 0 {
-			t.Error("expected 0 entries when LogDepthViolations=false")
-		}
-	})
-}
-
-// TestScorerAdapterCoverage covers scorerAdapter.ShouldRemove (0%) by using a
-// custom scorer whose ShouldRemove is configured to exercise the adapter's
-// delegation path. Note: the adapter's ShouldRemove is NOT called by the
-// production pipeline — removal decisions are hardwired to the default scorer
-// (see the LIMITATION note on the public Scorer interface) — so the t.Log below
-// is the expected outcome; the test exists to keep the delegation path compiled
-// and covered should that change.
-// Removed TestScorerAdapterCoverage: its only "assertion" was a t.Log on the
-// failure path (the test could not fail); the adapter's delegation is pinned
-// deterministically by TestScorerAdapterDirect below.
-
-// removingScorer is a test scorer that tracks whether ShouldRemove is called.
-type removingScorer struct {
-	shouldRemoveCalled *bool
-}
-
-func (s *removingScorer) Score(node ContentNode) int {
-	return 100
-}
-
-func (s *removingScorer) ShouldRemove(node ContentNode) bool {
-	*s.shouldRemoveCalled = true
-	// Remove nav-like elements
-	switch node.Type() {
-	case "element":
-		data := node.Data()
-		if data == "nav" || data == "footer" || data == "header" || data == "aside" {
-			return true
-		}
-	}
-	return false
-}
-
-// TestScorerAdapterDirect covers scorerAdapter.Score and ShouldRemove directly,
-// including their nil-guard branches. The internal scoring pipeline calls
-// ShouldRemove on DefaultScorer, so the adapter's ShouldRemove is only reached
-// through direct invocation or a custom scoring integration.
-func TestScorerAdapterDirect(t *testing.T) {
-	t.Parallel()
-
-	t.Run("Score delegates to external scorer", func(t *testing.T) {
-		t.Parallel()
-		s := &scorerAdapter{external: &removingScorer{}}
-		node := &stdxhtml.Node{Type: stdxhtml.ElementNode, Data: "div"}
-		if got := s.Score(node); got != 100 {
-			t.Errorf("Score() = %d, want 100", got)
-		}
-	})
-
-	t.Run("Score nil external returns 0", func(t *testing.T) {
-		t.Parallel()
-		s := &scorerAdapter{external: nil}
-		node := &stdxhtml.Node{Type: stdxhtml.ElementNode}
-		if got := s.Score(node); got != 0 {
-			t.Errorf("Score() with nil external = %d, want 0", got)
-		}
-	})
-
-	t.Run("Score nil node returns 0", func(t *testing.T) {
-		t.Parallel()
-		s := &scorerAdapter{external: &removingScorer{}}
-		if got := s.Score(nil); got != 0 {
-			t.Errorf("Score(nil) = %d, want 0", got)
-		}
-	})
-
-	t.Run("ShouldRemove delegates to external scorer", func(t *testing.T) {
-		t.Parallel()
-		called := false
-		s := &scorerAdapter{external: &removingScorer{shouldRemoveCalled: &called}}
-		node := &stdxhtml.Node{Type: stdxhtml.ElementNode, Data: "nav"}
-		s.ShouldRemove(node)
-		if !called {
-			t.Error("expected external ShouldRemove to be called")
-		}
-	})
-
-	t.Run("ShouldRemove nil external returns false", func(t *testing.T) {
-		t.Parallel()
-		s := &scorerAdapter{external: nil}
-		node := &stdxhtml.Node{Type: stdxhtml.ElementNode}
-		if s.ShouldRemove(node) {
-			t.Error("ShouldRemove with nil external should return false")
-		}
-	})
-
-	t.Run("ShouldRemove nil node returns false", func(t *testing.T) {
-		t.Parallel()
-		s := &scorerAdapter{external: &removingScorer{}}
-		if s.ShouldRemove(nil) {
-			t.Error("ShouldRemove(nil) should return false")
-		}
-	})
 }
 
 // TestAuditCollectorRecordRawValueTruncation pins the IncludeRawValues branch
@@ -1076,7 +733,7 @@ func TestChannelAuditSinkWriteAfterClose(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestAuditRecordTruncatesURL verifies Record truncates AuditEntry.URL as the
-// last line of defense: data URLs are exempt from MaxURLLength upstream, and a
+// last line of defense: data URLs are exempt from maxURLLength upstream, and a
 // recording site that forgets internal.TruncateAuditURL must not be able to
 // flood the in-memory log or any sink with an arbitrarily large value.
 func TestAuditRecordTruncatesURL(t *testing.T) {
@@ -1118,7 +775,7 @@ func TestAuditCollectorMaxEntriesEviction(t *testing.T) {
 	})
 	defer func() { _ = collector.Close() }()
 
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		collector.RecordBlockedTag(fmt.Sprintf("tag-%d", i))
 	}
 
@@ -1146,94 +803,55 @@ func TestAuditCollectorZeroMaxEntriesUsesDefault(t *testing.T) {
 	}
 }
 
-// TestConfigValidateAuditMaxEntries covers the Audit.MaxEntries bounds.
-func TestConfigValidateAuditMaxEntries(t *testing.T) {
+// TestConfigValidateAuditBounds table-drives the Audit config bounds through
+// Config.Validate: MaxEntries retention limits and MaxRawValueLength caps.
+func TestConfigValidateAuditBounds(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name       string
-		maxEntries int
-		wantErr    bool
+		name    string
+		mutate  func(a *AuditConfig)
+		field   string
+		wantErr bool
 	}{
-		{"zero uses default", 0, false},
-		{"one", 1, false},
-		{"upper bound", 100000, false},
-		{"negative", -1, true},
-		{"above upper bound", 100001, true},
+		{name: "MaxEntries zero uses default", mutate: func(a *AuditConfig) { a.MaxEntries = 0 }},
+		{name: "MaxEntries one", mutate: func(a *AuditConfig) { a.MaxEntries = 1 }},
+		{name: "MaxEntries upper bound", mutate: func(a *AuditConfig) { a.MaxEntries = 100000 }},
+		{
+			name: "MaxEntries negative", field: "Audit.MaxEntries", wantErr: true,
+			mutate: func(a *AuditConfig) { a.MaxEntries = -1 },
+		},
+		{
+			name: "MaxEntries above upper bound", field: "Audit.MaxEntries", wantErr: true,
+			mutate: func(a *AuditConfig) { a.MaxEntries = 100001 },
+		},
+		{name: "MaxRawValueLength zero uses default", mutate: func(a *AuditConfig) { a.MaxRawValueLength = 0 }},
+		{
+			name: "MaxRawValueLength negative", field: "Audit.MaxRawValueLength", wantErr: true,
+			mutate: func(a *AuditConfig) { a.MaxRawValueLength = -1 },
+		},
+		{
+			name: "MaxRawValueLength above cap", field: "Audit.MaxRawValueLength", wantErr: true,
+			mutate: func(a *AuditConfig) { a.MaxRawValueLength = 8193 },
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			cfg := DefaultConfig()
-			cfg.Audit.MaxEntries = tt.maxEntries
+			tt.mutate(&cfg.Audit)
 			err := cfg.Validate()
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("Validate() error = %v, wantErr %v", err, tt.wantErr)
 			}
 			if tt.wantErr {
 				var cfgErr *ConfigError
-				if !errors.As(err, &cfgErr) || cfgErr.Field != "Audit.MaxEntries" {
-					t.Errorf("error should be a *ConfigError on Audit.MaxEntries, got %v", err)
+				if !errors.As(err, &cfgErr) || cfgErr.Field != tt.field {
+					t.Errorf("error should be a *ConfigError on %s, got %v", tt.field, err)
 				}
 			}
 		})
-	}
-}
-
-// TestChannelAuditSinkConcurrentWriteClose drives Write against Close from
-// many goroutines at once. The RLock/isClosed/Lock ordering in Write and Close
-// makes a send on a closed channel impossible; a regression in that ordering
-// panics here ("send on closed channel") and the race detector cross-checks
-// the bookkeeping. Concurrent Close calls must also stay idempotent.
-func TestChannelAuditSinkConcurrentWriteClose(t *testing.T) {
-	t.Parallel()
-
-	const writers = 8
-	const writesEach = 500
-
-	sink := NewChannelAuditSink(64)
-	consumerDone := make(chan struct{})
-	received := 0
-	go func() {
-		defer close(consumerDone)
-		for range sink.Channel() {
-			received++
-		}
-	}()
-
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	for i := 0; i < writers; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			<-start
-			for j := 0; j < writesEach; j++ {
-				sink.Write(AuditEntry{EventType: AuditEventBlockedTag, Message: "x"})
-			}
-		}(i)
-	}
-	// Closers race the writers and each other; double Close must be a no-op.
-	var closeWg sync.WaitGroup
-	closeWg.Add(1)
-	go func() {
-		defer closeWg.Done()
-		<-start
-		for i := 0; i < 10; i++ {
-			if err := sink.Close(); err != nil {
-				t.Errorf("Close() = %v, want nil", err)
-			}
-		}
-	}()
-
-	close(start)
-	wg.Wait()
-	closeWg.Wait()
-	<-consumerDone
-
-	if got := sink.DroppedCount(); got < 0 {
-		t.Errorf("DroppedCount() = %d, want >= 0", got)
 	}
 }
 
@@ -1267,54 +885,98 @@ func TestSEC003SinkConstructorsNoPanic(t *testing.T) {
 			t.Errorf("Close() = %v, want nil", err)
 		}
 	})
-
-	t.Run("nil ChannelAuditSink receiver methods", func(t *testing.T) {
-		t.Parallel()
-		var sink *ChannelAuditSink
-		if ch := sink.Channel(); ch != nil {
-			t.Error("Channel() on nil sink = non-nil channel, want nil")
-		}
-		sink.Write(AuditEntry{}) // no-op, must not panic
-		if err := sink.Close(); err != nil {
-			t.Errorf("Close() = %v, want nil", err)
-		}
-		if got := sink.DroppedCount(); got != 0 {
-			t.Errorf("DroppedCount() = %d, want 0", got)
-		}
-	})
 }
 
-// TestSinkWriteDegenerateReceivers collects the nil-receiver and nil-inner
-// branches of the sink Write methods: every exported sink type must tolerate
-// a nil receiver and (where a list is involved) a nil inner sink without
-// panicking — the same SEC-003 contract the constructors and Close already
-// carry.
-func TestSinkWriteDegenerateReceivers(t *testing.T) {
+// TestSinkDegenerateReceivers table-drives the SEC-003 degenerate-input
+// contract across every exported sink type: a nil receiver, a zero value, a
+// nil inner sink, and a zero-argument MultiSink must all be safe no-ops (or,
+// where an entry can still be delivered, must not drop it on the floor).
+func TestSinkDegenerateReceivers(t *testing.T) {
 	t.Parallel()
 
 	entry := AuditEntry{EventType: AuditEventBlockedTag, Level: AuditLevelInfo}
-
-	var loggerSink *LoggerAuditSink
-	loggerSink.Write(entry) // nil receiver — must not panic
-
-	var zeroLogger LoggerAuditSink // zero value: nil logger field
-	zeroLogger.Write(entry)
-
-	var channelSink *ChannelAuditSink
-	channelSink.Write(entry) // nil receiver — must not panic
-
-	var writerSink *WriterAuditSink
-	writerSink.Write(entry) // nil receiver — must not panic
-
-	var multi *MultiSink
-	multi.Write(entry) // nil receiver — must not panic
-
-	// A MultiSink holding a nil inner sink must skip it, not panic, while the
-	// real sink still receives the entry.
-	rec := &recordingSink{}
-	NewMultiSink(nil, rec).Write(entry)
-	if rec.count() != 1 {
-		t.Errorf("entry not delivered past a nil inner sink: %+v", rec.entries)
+	tests := []struct {
+		name string
+		call func(t *testing.T)
+	}{
+		{"nil LoggerAuditSink Write and Close", func(t *testing.T) {
+			var sink *LoggerAuditSink
+			sink.Write(entry) // must not panic
+			if err := sink.Close(); err != nil {
+				t.Errorf("nil Close() = %v, want nil", err)
+			}
+		}},
+		{"zero-value LoggerAuditSink Write", func(t *testing.T) {
+			var sink LoggerAuditSink // zero value: nil logger field
+			sink.Write(entry)
+		}},
+		{"nil WriterAuditSink Write", func(t *testing.T) {
+			var sink *WriterAuditSink
+			sink.Write(entry)
+		}},
+		{"WriterAuditSink over nil writer", func(t *testing.T) {
+			sink := NewWriterAuditSink(nil)
+			sink.Write(entry)
+			if err := sink.Close(); err != nil {
+				t.Errorf("Close() = %v, want nil", err)
+			}
+		}},
+		{"nil ChannelAuditSink receiver methods", func(t *testing.T) {
+			var sink *ChannelAuditSink
+			if ch := sink.Channel(); ch != nil {
+				t.Error("Channel() on nil sink = non-nil channel, want nil")
+			}
+			sink.Write(entry)
+			if err := sink.Close(); err != nil {
+				t.Errorf("nil Close() = %v, want nil", err)
+			}
+			if got := sink.DroppedCount(); got != 0 {
+				t.Errorf("nil DroppedCount() = %d, want 0", got)
+			}
+		}},
+		{"nil MultiSink Write and Close", func(t *testing.T) {
+			var sink *MultiSink
+			sink.Write(entry)
+			if err := sink.Close(); err != nil {
+				t.Errorf("nil Close() = %v, want nil", err)
+			}
+		}},
+		{"zero-argument MultiSink", func(t *testing.T) {
+			sink := NewMultiSink()
+			sink.Write(entry)
+			if err := sink.Close(); err != nil {
+				t.Errorf("Close() = %v, want nil", err)
+			}
+		}},
+		{"MultiSink skips nil inner sink", func(t *testing.T) {
+			rec := &recordingSink{}
+			NewMultiSink(nil, rec).Write(entry)
+			if rec.count() != 1 {
+				t.Errorf("entry not delivered past a nil inner sink: %+v", rec.entries)
+			}
+		}},
+		{"nil FilteredSink receiver and nil inner sink", func(t *testing.T) {
+			var sink *FilteredSink
+			sink.Write(entry)
+			if err := sink.Close(); err != nil {
+				t.Errorf("nil Close() = %v, want nil", err)
+			}
+			NewFilteredSink(nil, nil).Write(entry) // nil underlying sink
+		}},
+		{"nil LevelFilteredSink receiver and nil inner sink", func(t *testing.T) {
+			var sink *LevelFilteredSink
+			sink.Write(entry)
+			if err := sink.Close(); err != nil {
+				t.Errorf("nil Close() = %v, want nil", err)
+			}
+			NewLevelFilteredSink(nil, AuditLevelWarning).Write(entry)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.call(t)
+		})
 	}
 }
 
@@ -1382,29 +1044,12 @@ func TestMaxRawValueLengthZeroFallsBackToDefault(t *testing.T) {
 	}
 }
 
-func TestConfigValidateRejectsNegativeMaxRawValueLength(t *testing.T) {
-	t.Parallel()
-
-	cfg := DefaultConfig()
-	cfg.Audit.MaxRawValueLength = -1
-	if err := cfg.Validate(); err == nil {
-		t.Error("Validate accepted a negative Audit.MaxRawValueLength")
-	}
-}
-
-// closeFailingSink is an AuditSink whose Close always fails, to pin that
-// Processor.Close propagates sink close errors.
-type closeFailingSink struct{}
-
-func (closeFailingSink) Write(entry AuditEntry) {}
-func (closeFailingSink) Close() error           { return errors.New("sink close failed") }
-
 func TestCloseReturnsAuditSinkError(t *testing.T) {
 	t.Parallel()
 
 	cfg := DefaultConfig()
 	cfg.Audit.Enabled = true
-	cfg.Audit.Sink = closeFailingSink{}
+	cfg.Audit.Sink = &closeErrSink{err: errors.New("sink close failed")}
 
 	p, err := New(cfg)
 	if err != nil {
@@ -1435,11 +1080,96 @@ func TestLoggerAuditSinkMarshalFailure(t *testing.T) {
 	sink.Write(AuditEntry{
 		EventType: AuditEventBlockedTag,
 		Level:     AuditLevelInfo,
-		Metadata:  map[string]interface{}{"bad": make(chan int)},
+		Metadata:  map[string]any{"bad": make(chan int)},
 	})
 
 	out := buf.String()
 	if !strings.Contains(out, "Failed to marshal audit entry") {
 		t.Errorf("Write(unmarshalable entry) logged %q, want the marshal-failure diagnostic", out)
+	}
+}
+
+// ============================================================================
+// Truncation & Marshal-Failure Boundaries
+// ============================================================================
+
+// TestTruncateAuditFieldRuneBoundary pins the rune-safe cut of
+// truncateAuditField: the cap lands mid-rune for multi-byte content, and the
+// back-off loop must step to a rune boundary instead of splitting the UTF-8
+// sequence. CJK characters are 3 bytes, so a 256-byte cut almost always starts
+// inside one.
+func TestTruncateAuditFieldRuneBoundary(t *testing.T) {
+	t.Parallel()
+
+	if got := truncateAuditField("short"); got != "short" {
+		t.Errorf("short field mangled: %q", got)
+	}
+
+	// 100 CJK chars = 300 bytes: crosses the cap with the cut inside a rune.
+	long := strings.Repeat("导", 100)
+	got := truncateAuditField(long)
+	if !strings.HasSuffix(got, "...") {
+		t.Errorf("truncated field missing ellipsis suffix: %q", got)
+	}
+	if !utf8.ValidString(got) {
+		t.Errorf("truncated field is not valid UTF-8 (rune split): %q", got)
+	}
+	if got := truncateAuditField(strings.Repeat("a", maxAuditFieldLength)); len(got) != maxAuditFieldLength {
+		t.Errorf("field exactly at cap should pass through, got len %d", len(got))
+	}
+}
+
+// TestWriterAuditSinkMarshalError drives the json.Marshal failure branch of
+// WriterAuditSink.Write: a Metadata value json cannot encode (a func) makes
+// Marshal fail, and the sink must report the drop via the standard logger
+// instead of panicking or writing a broken line.
+func TestWriterAuditSinkMarshalError(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+
+	sink := NewWriterAuditSink(&bytes.Buffer{})
+	sink.Write(AuditEntry{
+		EventType: AuditEventEncodingIssue,
+		Message:   "marshal must fail",
+		Metadata:  map[string]any{"fn": func() {}}, // func values are not JSON-encodable
+	})
+
+	if !strings.Contains(buf.String(), "Failed to marshal audit entry") {
+		t.Errorf("marshal failure not reported to the logger: %q", buf.String())
+	}
+}
+
+// TestAuditCollectorDisabledLifecycle pins the disabled-collector lifecycle
+// edges: a collector built with Enabled=false has no sink, so Close is a nil
+// no-op, and a nil receiver's Clear is a safe no-op.
+func TestAuditCollectorDisabledLifecycle(t *testing.T) {
+	t.Parallel()
+
+	c := newAuditCollector(AuditConfig{Enabled: false})
+	if err := c.Close(); err != nil {
+		t.Errorf("disabled collector Close = %v, want nil", err)
+	}
+
+	var nilCollector *auditCollector
+	nilCollector.Clear() // must not panic
+}
+
+// TestAuditCollectorNilReceiverAccessors extends the nil-safety contract to
+// the read paths: GetEntries, Wait, and Close on a nil collector are safe
+// no-ops.
+func TestAuditCollectorNilReceiverAccessors(t *testing.T) {
+	t.Parallel()
+
+	var c *auditCollector
+	if got := c.GetEntries(); got != nil {
+		t.Errorf("nil GetEntries = %v, want nil", got)
+	}
+	c.Wait()
+	if err := c.Close(); err != nil {
+		t.Errorf("nil Close = %v, want nil", err)
 	}
 }

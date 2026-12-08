@@ -304,8 +304,14 @@ func TestIsValidDataURL_ControlChars(t *testing.T) {
 		// Base64 payload: any byte outside [A-Za-z0-9+/=] plus CR/LF must reject.
 		{name: "nul byte in base64", url: "data:image/png;base64,ABCD\x00EFG=", wantOK: false, wantHas: true},
 		{name: "space in base64", url: "data:image/png;base64,ABCD EFG=", wantOK: false, wantHas: true},
+		// The base64 flag is ASCII case-insensitive (RFC 2397 / WHATWG): the
+		// uppercase flag must take the strict base64 payload rules (the space
+		// below is legal only in the wider non-base64 charset) and must not
+		// corrupt the media-type extraction in dataURLMediaType.
+		{name: "uppercase flag strict payload", url: "data:image/png;BASE64,ABCD EFG=", wantOK: false, wantHas: true},
 		// Valid reference cases.
 		{name: "valid base64 png", url: "data:image/png;base64,iVBORw0KGgo=", wantOK: true, wantHas: false},
+		{name: "valid uppercase flag png", url: "data:image/png;BASE64,iVBORw0KGgo=", wantOK: true, wantHas: false},
 		{name: "valid font woff2", url: "data:font/woff2;base64,ABC123", wantOK: true, wantHas: false},
 	}
 
@@ -332,7 +338,7 @@ func TestIsValidDataURL_ControlChars(t *testing.T) {
 func TestIsValidDataURL_Structure(t *testing.T) {
 	t.Parallel()
 
-	oversize := "data:image/png;base64," + strings.Repeat("A", MaxDataURILength)
+	oversize := "data:image/png;base64," + strings.Repeat("A", maxDataURILength)
 	tests := []struct {
 		name   string
 		url    string
@@ -735,7 +741,7 @@ func mustParseHTML(t *testing.T, content string) *html.Node {
 // It handles both full documents (<html><head></head><body>...) and fragment bodies.
 func mustRenderBody(t *testing.T, doc *html.Node) string {
 	t.Helper()
-	body := findBody(t, doc)
+	body := findBodyElement(doc)
 	if body == nil {
 		return ""
 	}
@@ -744,20 +750,6 @@ func mustRenderBody(t *testing.T, doc *html.Node) string {
 		_ = html.Render(&buf, child)
 	}
 	return buf.String()
-}
-
-// findBody recursively searches for the body element in a DOM tree.
-func findBody(t *testing.T, n *html.Node) *html.Node {
-	t.Helper()
-	if n.Type == html.ElementNode && n.Data == "body" {
-		return n
-	}
-	for child := n.FirstChild; child != nil; child = child.NextSibling {
-		if found := findBody(t, child); found != nil {
-			return found
-		}
-	}
-	return nil
 }
 
 func TestIsSafeURI(t *testing.T) {
@@ -1004,8 +996,8 @@ func (c *urlCaptureAudit) RecordBlockedURL(url, reason string) {
 
 // TestSanitizeSVGDataURLAuditTruncation verifies the SVG data-URL block passes
 // a truncated URL to the audit recorder. data: URLs are exempt from the
-// MaxURLLength gate in isSafeURIWithAudit and this branch runs before the
-// MaxDataURILength check inside isValidDataURLWithAudit, so it can receive a
+// maxURLLength gate in isSafeURIWithAudit and this branch runs before the
+// maxDataURILength check inside isValidDataURLWithAudit, so it can receive a
 // value as large as MaxInputSize; recording it verbatim would let a single
 // attribute flood the audit log with megabytes (GEN-001 audit finding).
 func TestSanitizeSVGDataURLAuditTruncation(t *testing.T) {

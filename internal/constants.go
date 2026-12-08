@@ -1,10 +1,11 @@
 // constants.go provides centralized constant definitions for internal use.
+
 package internal
 
 const (
 	// URL validation limits
-	MaxURLLength     = 2000   // Maximum URL length
-	MaxDataURILength = 100000 // Maximum data URL length (100KB)
+	maxURLLength     = 2000   // Maximum URL length
+	maxDataURILength = 100000 // Maximum data URL length (100KB)
 
 	// Scoring constants
 	strongPositiveScore = 400
@@ -12,6 +13,11 @@ const (
 	strongNegativeScore = -400
 	mediumNegativeScore = -200
 	weakNegativeScore   = -100
+
+	// ARIA role weights (scoreAttributes): "main"/"article" name primary
+	// content, "navigation"/"complementary" name chrome.
+	rolePrimaryContentScore = 500
+	roleChromeScore         = -400
 
 	minParagraphsForBonus       = 3
 	manyParagraphsMultiplier    = 150

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -94,17 +95,19 @@ func main() {
 	fmt.Println("3. Batch Processing")
 	fmt.Println("-------------------")
 
-	// Create test documents. Each carries enough real content that
-	// extraction takes measurable time, so the sequential-vs-batch
-	// comparison reflects parallelism rather than per-doc overhead.
+	// Create test documents. Per-document extraction must cost far more than
+	// the worker pool's dispatch overhead, or the comparison measures the
+	// pool itself and batch lands slower than sequential. Repeating the body
+	// raises the per-doc cost without changing the workload shape.
 	const numDocs = 100
-	docBody := "<p>Go makes concurrent programming approachable through goroutines and channels, " +
+	paragraph := "<p>Go makes concurrent programming approachable through goroutines and channels, " +
 		"offering a lightweight model for building services that scale across CPU cores.</p>" +
 		"<p>The runtime multiplexes goroutines onto a small pool of OS threads, so launching " +
 		"thousands of concurrent tasks is cheap and does not require manual thread management.</p>"
 	docs := make([][]byte, numDocs)
 	for i := range numDocs {
-		docs[i] = fmt.Appendf(nil, `<html><body><article><h1>Doc %d</h1>%s</article></body></html>`, i, docBody)
+		docs[i] = fmt.Appendf(nil, `<html><body><article><h1>Doc %d</h1>%s</article></body></html>`,
+			i, strings.Repeat(paragraph, 50))
 	}
 
 	// Sequential processing (same document set, for a fair comparison)
@@ -217,7 +220,7 @@ func main() {
 	defer func() { _ = perfProcessor.Close() }()
 
 	fmt.Println("Performance-optimized config:")
-	fmt.Printf("  MaxCacheEntries: %d\n", perfCfg.MaxCacheEntries)
+	fmt.Printf("  MaxCacheEntries: %d (0 disables caching entirely)\n", perfCfg.MaxCacheEntries)
 	fmt.Printf("  CacheTTL: %v\n", perfCfg.CacheTTL)
 	fmt.Printf("  WorkerPoolSize: %d\n", perfCfg.WorkerPoolSize)
 	fmt.Printf("  CacheCleanup: %v\n\n", perfCfg.CacheCleanup)

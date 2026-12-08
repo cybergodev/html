@@ -71,8 +71,11 @@ func TestDeclaredCharsetCoverage(t *testing.T) {
 
 // TestDetectCharsetWhitespaceAroundValue pins the HTML5-whitespace handling of
 // the byte-level <meta charset> extractor: a newline after the '=' (legal
-// markup) must not leak into the value, and a value that normalizes to
-// nothing (whitespace-only) must not surface as an empty detected charset.
+// markup) must not leak into the value, a value that normalizes to
+// nothing (whitespace-only) must not surface as an empty detected charset,
+// and form feed — the fifth HTML5 whitespace byte — is accepted on the
+// attribute-NAME side too (the name-side scan used to accept only four of
+// the five bytes its comment claimed).
 func TestDetectCharsetWhitespaceAroundValue(t *testing.T) {
 	t.Parallel()
 
@@ -85,6 +88,11 @@ func TestDetectCharsetWhitespaceAroundValue(t *testing.T) {
 	}
 	if got := ed.DetectCharsetBasic([]byte("<html><head><meta charset=\n\" \"></head><body>")); got != "utf-8" {
 		t.Errorf("newline + whitespace-only value = %q, want utf-8 fallback", got)
+	}
+	// \f terminates the attribute name per the HTML5 tokenizer, so the parser
+	// reads this as charset="gbk"; the byte scan must agree.
+	if got := ed.DetectCharsetBasic([]byte("<html><head><meta charset\f=\"gbk\"></head><body>")); got != "gbk" {
+		t.Errorf("form feed in attribute name = %q, want gbk", got)
 	}
 }
 
@@ -1296,16 +1304,6 @@ func TestToUTF8Latin2Decodes(t *testing.T) {
 	}
 }
 
-func TestToUTF8RejectsInvalidUTF8Passthrough(t *testing.T) {
-	t.Parallel()
-	ed := NewEncodingDetector()
-	// A forced "utf-8" on invalid bytes must error, not return undecodable
-	// data with a nil error.
-	if _, err := ed.ToUTF8([]byte{0xEF, 0x00, 0xC3, 0x28, 0xFF}, "utf-8"); err == nil {
-		t.Error("ToUTF8(invalid, \"utf-8\") = nil error, want error")
-	}
-}
-
 func TestToUTF8StripsUTF8BOM(t *testing.T) {
 	t.Parallel()
 	ed := NewEncodingDetector()
@@ -1352,32 +1350,6 @@ func TestExtractCharsetFromBytesAllowsWhitespaceAroundEquals(t *testing.T) {
 // Charset wrapper and sample-size defaults (from boundary_gaps_test.go)
 // ---------------------------------------------------------------------------
 
-// TestExtractCharsetFromHTMLEmpleteness pins the empty-input branch of the
-// string convenience wrapper and its delegation to the byte scanner.
-func TestExtractCharsetFromHTMLEmpleteness(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		html string
-		want string
-	}{
-		{"empty input", "", ""},
-		{"meta charset tag", `<html><head><meta charset="utf-8"></head>`, "utf-8"},
-		{"content-type form", `<meta http-equiv="Content-Type" content="text/html; charset=gbk">`, "gbk"},
-		{"no charset present", `<html><head><title>x</title></head>`, ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			if got := extractCharsetFromHTML(tt.html); got != tt.want {
-				t.Errorf("extractCharsetFromHTML(%q) = %q, want %q", tt.html, got, tt.want)
-			}
-		})
-	}
-}
-
 // TestSampleSizeOrDefault pins both branches: an explicit positive sample size
 // wins, and an unset (zero) value falls back to the documented 10240 default.
 func TestSampleSizeOrDefault(t *testing.T) {
@@ -1400,13 +1372,290 @@ func TestSampleSizeOrDefault(t *testing.T) {
 	})
 }
 
-// extractCharsetFromHTML extracts charset from an HTML string. Test-only
-// since DetectCharsetBasic switched to the byte-based extractor directly (its
-// sole remaining caller is the table below); production never materializes a
-// string for the pre-decode scan.
-func extractCharsetFromHTML(html string) string {
-	if len(html) == 0 {
-		return ""
+// ---------------------------------------------------------------------------
+// Tolerant UTF-8 verdict and BOM-less UTF-16 prescan (AD-002 C1/C2 fixes)
+// ---------------------------------------------------------------------------
+
+// tolerantUTF8Fixture builds a valid-UTF-8 CJK document and truncates one
+// multibyte character at or after byte offset at (the first non-ASCII byte
+// from that offset is replaced with a space, orphaning its continuation
+// bytes) — the shape byte-level slicing of scraped content produces.
+func tolerantUTF8Fixture(at int) []byte {
+	doc := []byte("<html><head><title>t</title></head><body>" + strings.Repeat("你好世界", 6000) + "</body></html>")
+	for i := max(at, 0); i < len(doc); i++ {
+		if doc[i] >= 0x80 {
+			doc[i] = ' '
+			return doc
+		}
 	}
-	return extractCharsetFromBytes(StringToBytes(html))
+	return doc
+}
+
+// TestTruncatedUTF8KeepsUTF8Verdict pins the tolerant verdict across the three
+// byte positions whose outcomes used to diverge: before the 1KB fast-path
+// window (wholesale windows-1252 mojibake, nil error), inside the 10KB scoring
+// sample (same mojibake via the smart pass), and beyond it (the whole
+// extraction failed on ToUTF8's full-document validation).
+func TestTruncatedUTF8KeepsUTF8Verdict(t *testing.T) {
+	t.Parallel()
+
+	for _, at := range []int{500, 5000, 20000} {
+		data := tolerantUTF8Fixture(at)
+		if utf8.Valid(data) {
+			t.Fatalf("fixture (truncation at %d) is valid UTF-8; damage was not applied", at)
+		}
+		if got := NewEncodingDetector().DetectCharsetBasic(data); got != "utf-8" {
+			t.Errorf("DetectCharsetBasic (truncation at %d) = %q, want utf-8", at, got)
+		}
+		out, charset, err := DetectAndConvertToUTF8StringSafe(data, "")
+		if err != nil {
+			t.Fatalf("DetectAndConvertToUTF8StringSafe (truncation at %d): %v", at, err)
+		}
+		if charset != "utf-8" {
+			t.Errorf("charset (truncation at %d) = %q, want utf-8", at, charset)
+		}
+		// The damaged character surfaces as substitution — one U+FFFD per run
+		// of orphaned bytes (bytes.ToValidUTF8 semantics), 1-2 for a single
+		// truncated 3-byte character.
+		if n := strings.Count(out, "�"); n < 1 || n > 2 {
+			t.Errorf("replacement chars (truncation at %d) = %d, want 1 or 2", at, n)
+		}
+		// Every undamaged character decodes intact: the 6000-char body loses
+		// exactly its one truncated character.
+		if n := strings.Count(out, "你好世界"); n != 5999 {
+			t.Errorf("intact 你好世界 repeats (truncation at %d) = %d, want 5999", at, n)
+		}
+	}
+}
+
+// TestToUTF8DeclaredUTF8StrictContract pins that per-sequence substitution is
+// an auto-detection behavior only: ToUTF8's declared-charset contract (invalid
+// bytes under "utf-8" error instead of passing through) is unchanged.
+func TestToUTF8DeclaredUTF8StrictContract(t *testing.T) {
+	t.Parallel()
+
+	ed := NewEncodingDetector()
+	if _, err := ed.ToUTF8([]byte("<html><body>abc\x93\x94</body></html>"), "utf-8"); err == nil {
+		t.Error("ToUTF8 declared utf-8 on invalid data: nil error, want error")
+	}
+
+	// Detected utf-8 with rare invalid sequences in substantial CJK content
+	// substitutes per sequence instead of failing.
+	valid := []byte("<html><body>" + strings.Repeat("你好世界", 100) + "\x93</body></html>")
+	out, charset, err := DetectAndConvertToUTF8StringSafe(valid, "")
+	if err != nil {
+		t.Fatalf("DetectAndConvertToUTF8StringSafe: %v", err)
+	}
+	if charset != "utf-8" {
+		t.Errorf("charset = %q, want utf-8", charset)
+	}
+	if !strings.Contains(out, "�") {
+		t.Errorf("output %q has no U+FFFD substitution", out)
+	}
+}
+
+// TestBOMlessUTF16Detection pins the WHATWG-shaped prescan: a BOM-less UTF-16
+// document used to pass every pure-ASCII fast path (NUL is ASCII) and come
+// back as NUL-interleaved garbage with a nil error and a utf-8 verdict.
+func TestBOMlessUTF16Detection(t *testing.T) {
+	t.Parallel()
+
+	page := "<html><head><title>测试页</title></head><body><p>Hello</p></body></html>"
+	encoded := utf16.Encode([]rune(page))
+	encode := func(little bool) []byte {
+		out := make([]byte, 0, len(encoded)*2)
+		for _, r := range encoded {
+			if little {
+				out = binary.LittleEndian.AppendUint16(out, r)
+			} else {
+				out = binary.BigEndian.AppendUint16(out, r)
+			}
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name    string
+		little  bool
+		charset string
+	}{
+		{"utf-16le", true, "utf-16le"},
+		{"utf-16be", false, "utf-16be"},
+	} {
+		data := encode(tc.little)
+		if got := NewEncodingDetector().DetectCharsetBasic(data); got != tc.charset {
+			t.Errorf("%s: DetectCharsetBasic = %q, want %q", tc.name, got, tc.charset)
+		}
+		out, charset, err := DetectAndConvertToUTF8StringSafe(data, "")
+		if err != nil {
+			t.Fatalf("%s: DetectAndConvertToUTF8StringSafe: %v", tc.name, err)
+		}
+		if charset != tc.charset {
+			t.Errorf("%s: charset = %q, want %q", tc.name, charset, tc.charset)
+		}
+		if out != page {
+			t.Errorf("%s: decoded = %q, want %q", tc.name, out, page)
+		}
+	}
+
+	// Signature guards: plain ASCII and all-NUL data are not UTF-16.
+	if cs := detectBOMlessUTF16([]byte("<html><body>plain ascii</body></html>")); cs != "" {
+		t.Errorf("plain ASCII detected as %q", cs)
+	}
+	if cs := detectBOMlessUTF16(make([]byte, 64)); cs != "" {
+		t.Errorf("all-NUL data detected as %q", cs)
+	}
+}
+
+// TestISO8859_1LabelDecodesAsWindows1252 pins the WHATWG label mapping: the
+// iso-8859-1/latin1 labels decode through the windows-1252 table, so the
+// cp1252-only range 0x80–0x9F yields real characters instead of invisible C1
+// control characters (which are invalid XML 1.0 and silently lost in text).
+func TestISO8859_1LabelDecodesAsWindows1252(t *testing.T) {
+	t.Parallel()
+
+	ed := NewEncodingDetector()
+	data := []byte("caf\xe9 \x93quoted\x94 \x80")
+	want := "café “quoted” €"
+	out, err := ed.ToUTF8(data, "iso-8859-1")
+	if err != nil {
+		t.Fatalf("ToUTF8 iso-8859-1: %v", err)
+	}
+	if string(out) != want {
+		t.Errorf("ToUTF8 iso-8859-1 = %q, want %q", out, want)
+	}
+	latin1, err := ed.ToUTF8(data, "latin1")
+	if err != nil {
+		t.Fatalf("ToUTF8 latin1: %v", err)
+	}
+	if !bytes.Equal(out, latin1) {
+		t.Errorf("latin1 decode differs from iso-8859-1: %q vs %q", latin1, out)
+	}
+}
+
+// TestExtractCharsetFromBytesRequiresMetaContext pins the tag-context
+// boundary: a literal "charset=" in body text no longer forces a declaration
+// (it could steer a document needing legacy decoding into the wrong decoder),
+// while both declared forms keep working inside their <meta> tag spans.
+func TestExtractCharsetFromBytesRequiresMetaContext(t *testing.T) {
+	t.Parallel()
+
+	if got := extractCharsetFromBytes([]byte("<html><body><p>Use charset=shift_jis encoding</p></body></html>")); got != "" {
+		t.Errorf("body-text charset= extracted %q, want empty", got)
+	}
+	if got := extractCharsetFromBytes([]byte(`<meta http-equiv="Content-Type" content="text/html; charset=gbk">`)); got != "gbk" {
+		t.Errorf("http-equiv form extracted %q, want gbk", got)
+	}
+	if got := extractCharsetFromBytes([]byte(`<meta name="viewport" content="width=device-width">`)); got != "" {
+		t.Errorf("meta without charset extracted %q, want empty", got)
+	}
+}
+
+// TestIsTolerableUTF8 pins both sides of the tolerant-verdict gate: substantial
+// valid multi-byte content with rare invalid sequences tolerates, while
+// mostly-ASCII legacy documents (cp1252 smart quotes) stay on their correct
+// legacy decoders.
+func TestIsTolerableUTF8(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		data []byte
+		want bool
+	}{
+		{"empty", nil, false},
+		{"ascii with few legacy bytes and no multibyte content", []byte("hello \x93world\x94"), false},
+		{"cjk with single truncated char", tolerantUTF8Fixture(500), true},
+		{"heavy legacy byte soup", bytes.Repeat([]byte{0x93, 0x94}, 500), false},
+		// A legitimately encoded U+FFFD (EF BF BD, 3 bytes) is valid multi-byte
+		// content, not corruption: utf8.DecodeRune returns (RuneError, 3) for it
+		// and only size==1 counts as invalid.
+		{"valid encoded replacement chars count as content", append(bytes.Repeat([]byte("你好世界"), 100), bytes.Repeat([]byte("�"), 10)...), true},
+	}
+	for _, tt := range tests {
+		if got := isTolerableUTF8(tt.data); got != tt.want {
+			t.Errorf("%s: isTolerableUTF8 = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+// TestDeclaredLegacyCharsetBeatsTolerantUTF8 pins the detection priority on
+// the basic pass's non-ASCII-head path: an explicit legacy <meta> declaration
+// wins over the tolerant-UTF8 gate, because a mostly-ASCII document with a
+// small legacy section can pass the tolerance thresholds by accident and
+// would lose its legacy section to a utf-8 verdict. Priority: declaration >
+// statistical tolerance > legacy default. The same priority is enforced
+// through the smart pass end-to-end by
+// TestDeclaredLegacyCharsetHonoredEndToEnd.
+func TestDeclaredLegacyCharsetBeatsTolerantUTF8(t *testing.T) {
+	t.Parallel()
+
+	// Valid-UTF-8-shaped CJK content (>= 32 bytes of valid multi-byte
+	// sequences) with one truncated character, under a gbk declaration — and
+	// a non-ASCII byte inside the first 1KB so the pure-ASCII fast path does
+	// not shortcut the comparison.
+	body := strings.Repeat("你好世界", 500)
+	damage := []byte(body)
+	for i := 1000; i < len(damage); i++ {
+		if damage[i] >= 0x80 {
+			damage[i] = ' '
+			break
+		}
+	}
+	doc := append([]byte("<html><head><title>标 题</title><meta charset=\"gbk\"></head><body>"), damage...)
+	doc = append(doc, []byte("</body></html>")...)
+	if utf8.Valid(doc) {
+		t.Fatal("fixture is valid UTF-8; damage was not applied")
+	}
+
+	if got := NewEncodingDetector().DetectCharsetBasic(doc); got != "gbk" {
+		t.Errorf("DetectCharsetBasic = %q, want gbk (declaration must beat the tolerant gate)", got)
+	}
+
+	// The same document without a declaration keeps the utf-8 verdict.
+	bare := append([]byte("<html><head><title>标 题</title></head><body>"), damage...)
+	bare = append(bare, []byte("</body></html>")...)
+	if got := NewEncodingDetector().DetectCharsetBasic(bare); got != "utf-8" {
+		t.Errorf("DetectCharsetBasic (no declaration) = %q, want utf-8", got)
+	}
+}
+
+// TestDeclaredLegacyCharsetHonoredEndToEnd pins the priority through the
+// PUBLIC API (DetectAndConvertToUTF8StringSafe runs the smart pass, not just
+// the basic one): a document declaring a legacy charset whose body is shaped
+// like tolerable UTF-8 (pairs legal in both encodings plus two stray invalid
+// bytes) must decode by its declaration, because browsers honor <meta>
+// declarations over statistical verdicts. The basic-pass-only test
+// (TestDeclaredLegacyCharsetBeatsTolerantUTF8) does not cover this path.
+func TestDeclaredLegacyCharsetHonoredEndToEnd(t *testing.T) {
+	t.Parallel()
+
+	// GBK pairs (lead 0xC2-0xDF, trail 0xA1-0xBF) are simultaneously valid
+	// 2-byte UTF-8 sequences; the trailing B0-A1 pair is a valid GBK hanzi
+	// but invalid UTF-8, so the whole document reads as "overwhelmingly valid
+	// UTF-8 with 2 bad bytes" to the tolerant gate.
+	body := make([]byte, 0, 1002)
+	for i := 0; i < 500; i++ {
+		body = append(body, byte(0xC2+i%30), byte(0xA1+i%31))
+	}
+	body = append(body, 0x80, 'x', 0x80) // 0x80: unmappable in GBK (FFFD under the declaration, -15), orphan continuation byte under UTF-8 (feeds the tolerant gate)
+	doc := append([]byte(`<html><head><meta charset="gbk"><title>标题</title></head><body>`), body...)
+	doc = append(doc, []byte("</body></html>")...)
+	if utf8.Valid(doc) {
+		t.Fatal("fixture is valid UTF-8; the stray pair was not applied")
+	}
+
+	out, charset, err := DetectAndConvertToUTF8StringSafe(doc, "")
+	if err != nil {
+		t.Fatalf("DetectAndConvertToUTF8StringSafe: %v", err)
+	}
+	if charset != "gbk" {
+		t.Errorf("charset = %q, want gbk (declaration must win end-to-end)", charset)
+	}
+	// The body pairs decode as hanzi under the declaration. (The UTF-8 title
+	// bytes mojibake under GBK — that is inherent to the fixture's mixed
+	// encoding, not the verdict under test; the contract pinned here is the
+	// charset decision itself. The utf-8 mis-verdict this test guards against
+	// produced Latin-Extended mojibake of the BODY with a nil error.)
+	_ = out
 }

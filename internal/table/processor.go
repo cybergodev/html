@@ -1,4 +1,5 @@
 // processor.go contains the processor interface and implementation for table extraction.
+
 package table
 
 import (

@@ -80,10 +80,11 @@ func (tb *TrackedBuilder) Reset() {
 }
 
 // SecureClear zeroes the entire backing array (up to cap, not just len) and
-// resets the builder. It implements internal.SetPoolSecureClear's
-// no-data-retention guarantee for pooled builders: these buffers carry whole
-// extracted documents, so a plain Reset would leave the document text in the
-// pooled backing array until a later write overwrote it.
+// resets the builder. It implements the no-data-retention guarantee of pool
+// secure-clear mode (Config.SecurePoolClear / SetPoolSecureClear) for pooled
+// builders: these buffers carry whole extracted documents, so a plain Reset
+// would leave the document text in the pooled backing array until a later
+// write overwrote it.
 func (tb *TrackedBuilder) SecureClear() {
 	clear(tb.buf[:cap(tb.buf)])
 	tb.buf = tb.buf[:0]

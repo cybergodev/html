@@ -3,6 +3,7 @@
 // the structural inverse of article extraction: instead of selecting one main
 // content node and discarding chrome, it labels every region so the caller can
 // keep or drop each by kind.
+
 package internal
 
 import (
@@ -60,7 +61,8 @@ func SegmentPage(doc *html.Node, findArticle func(*html.Node) *html.Node) []Page
 	}
 
 	var specs []PageSectionSpec
-	collectSections(root, &specs)
+	idx := newLandmarkIndex()
+	collectSections(root, &specs, idx)
 	if len(specs) == 0 {
 		return nil
 	}
@@ -78,9 +80,10 @@ func SegmentPage(doc *html.Node, findArticle func(*html.Node) *html.Node) []Page
 // contains no landmark is a residual spec covering the whole subtree (a
 // token-classed such child is a landmark spec — the empty subtree is exactly
 // the no-wrapper guard). Anything else is a layout wrapper and is descended
-// into. Each non-semantic child pays exactly one containsLandmark subtree
-// walk; the landmark facts it settles are consumed by both branches below.
-func collectSections(container *html.Node, specs *[]PageSectionSpec) {
+// into. Each non-semantic child pays one or two containsLandmark queries (its
+// own, plus possibly one as a probe inside its parent's); the
+// index memoizes proven results so the wrapper-chain re-queries stay O(1).
+func collectSections(container *html.Node, specs *[]PageSectionSpec, idx *landmarkIndex) {
 	for child := container.FirstChild; child != nil; child = child.NextSibling {
 		if child.Type != html.ElementNode {
 			continue
@@ -89,7 +92,7 @@ func collectSections(container *html.Node, specs *[]PageSectionSpec) {
 			*specs = append(*specs, PageSectionSpec{Node: child, Kind: kind, Chrome: chrome})
 			continue
 		}
-		if !containsLandmark(child) {
+		if !idx.containsLandmark(child) {
 			if kind, chrome, ok := tokenSectionKind(child); ok {
 				*specs = append(*specs, PageSectionSpec{Node: child, Kind: kind, Chrome: chrome})
 				continue
@@ -100,7 +103,7 @@ func collectSections(container *html.Node, specs *[]PageSectionSpec) {
 		// Either a plain wrapper or a token-classed layout shell (a wrapper
 		// such as div.main-content around a whole page layout carries the
 		// token but is not the main region): descend either way.
-		collectSections(child, specs)
+		collectSections(child, specs, idx)
 	}
 }
 
@@ -122,6 +125,12 @@ func semanticSectionKind(node *html.Node) (kind string, chrome bool, ok bool) {
 		if attr.Key != "role" {
 			continue
 		}
+		// Primary-content roles first, via the shared predicate: one
+		// normalization (case/whitespace) with the scorer's container check
+		// and the article cluster expansion.
+		if isPrimaryContentRole(attr.Val) {
+			return SectionMain, false, true
+		}
 		switch strings.ToLower(strings.TrimSpace(attr.Val)) {
 		case "navigation":
 			return SectionNavigation, true, true
@@ -131,8 +140,6 @@ func semanticSectionKind(node *html.Node) (kind string, chrome bool, ok bool) {
 			return SectionFooter, true, true
 		case "complementary":
 			return SectionAside, true, true
-		case "main", "article":
-			return SectionMain, false, true
 		}
 	}
 	return "", false, false
@@ -174,12 +181,12 @@ func tokenSectionKind(node *html.Node) (kind string, chrome bool, ok bool) {
 		}
 		lowerVal := strings.ToLower(attr.Val)
 		for _, tk := range &chromeTokenKinds {
-			if hasWordBoundary(lowerVal, tk.token, boundaryStandard) {
+			if hasWordBoundary(lowerVal, tk.token) {
 				return tk.kind, true, true
 			}
 		}
 		for _, token := range &primaryContentClassTokens {
-			if hasWordBoundary(lowerVal, token, boundaryStandard) {
+			if hasWordBoundary(lowerVal, token) {
 				return SectionMain, false, true
 			}
 		}
@@ -187,43 +194,88 @@ func tokenSectionKind(node *html.Node) (kind string, chrome bool, ok bool) {
 	return "", false, false
 }
 
+// landmarkIndex memoizes proven landmark containment for one SegmentPage run.
+//
+// collectSections queries wrapper-chain nodes level by level, and each level's
+// subtree walk used to re-descend the entire remaining chain: a D-deep wrapper
+// chain over an N-node document cost O(N·D) element visits (D ≤ MaxDepth, so
+// ~N·500 worst case — minutes of CPU on a 50MB input, with only the
+// cooperative timeout as a brake). The index turns that into O(N) total: the
+// first query pays one walk until it finds a landmark, whose ancestor chain up
+// to the query node is then marked proven, so every later query on the chain
+// is a map hit. Negative results are never cached — but a node with no
+// landmark below becomes a residual spec that is never descended into, so its
+// walk cannot repeat either.
+type landmarkIndex struct {
+	below map[*html.Node]bool // node has a proven landmark strictly below it
+}
+
+func newLandmarkIndex() *landmarkIndex {
+	return &landmarkIndex{below: make(map[*html.Node]bool)}
+}
+
 // containsLandmark reports whether any element in node's subtree, excluding
 // node itself, is a landmark. A token match anywhere suffices: a token node
 // that would itself be rejected as a wrapper only exists as a wrapper because
 // a deeper landmark sits under it, and this same walk finds that one.
-//
-// Cost note: this is a subtree walk per candidate. It runs only for nodes on
-// the wrapper chain between <body> and the landmarks (collectSections
-// descends nowhere else), so the total is O(subtree × wrapper-depth) —
-// shallow on real pages, and bounded by MaxDepth on hostile ones.
-func containsLandmark(node *html.Node) bool {
+func (idx *landmarkIndex) containsLandmark(node *html.Node) bool {
 	if node == nil {
 		return false
 	}
+	if idx.below[node] {
+		return true
+	}
 	for child := node.FirstChild; child != nil; child = child.NextSibling {
-		found := false
-		WalkNodes(child, func(n *html.Node) bool {
-			if found {
-				return false
-			}
-			if n.Type != html.ElementNode {
-				return true
-			}
-			if _, _, ok := semanticSectionKind(n); ok {
-				found = true
-				return false
-			}
-			if _, _, ok := tokenSectionKind(n); ok {
-				found = true
-				return false
-			}
-			return true
-		})
-		if found {
+		if child.Type != html.ElementNode {
+			continue
+		}
+		if found := idx.subtreeLandmark(child); found != nil {
+			idx.markAncestors(found, node)
 			return true
 		}
 	}
 	return false
+}
+
+// subtreeLandmark walks root's subtree and returns the first landmark element,
+// or nil. The traversal stack is borrowed from the shared node-slice pool; a
+// nil return leaves nothing to memoize.
+func (idx *landmarkIndex) subtreeLandmark(root *html.Node) *html.Node {
+	stack := GetNodeSlice()
+	defer PutNodeSlice(stack)
+	*stack = append((*stack)[:0], root)
+	for len(*stack) > 0 {
+		n := (*stack)[len(*stack)-1]
+		*stack = (*stack)[:len(*stack)-1]
+		if n.Type == html.ElementNode {
+			if _, _, ok := semanticSectionKind(n); ok {
+				return n
+			}
+			if _, _, ok := tokenSectionKind(n); ok {
+				return n
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			*stack = append(*stack, c)
+		}
+	}
+	return nil
+}
+
+// markAncestors records the proven chain from landmark's parent up to and
+// including bound (the node the query ran on). An already-marked ancestor
+// stops the climb: marking a node always marks its full chain, so everything
+// above it is proven too.
+func (idx *landmarkIndex) markAncestors(landmark, bound *html.Node) {
+	for p := landmark.Parent; p != nil; p = p.Parent {
+		if idx.below[p] {
+			return
+		}
+		idx.below[p] = true
+		if p == bound {
+			return
+		}
+	}
 }
 
 // containsNode reports whether node is ancestor itself or one of its

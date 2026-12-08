@@ -29,7 +29,7 @@ func main() {
 	}
 	defer func() { _ = processor.Close() }()
 
-	doc := []byte(`<html><body><article><h1>Contexts</h1><p>Cooperative cancellation lets callers stop work early.</p></article></body></html>`)
+	doc := []byte(`<html><body><article><h1>Contexts</h1><p>Cooperative cancellation lets callers stop work early. <a href="https://example.com/learn">Learn more</a></p></article></body></html>`)
 
 	// ============================================================
 	// 1. Cancellation via context.WithCancel
@@ -112,15 +112,26 @@ func main() {
 	// ============================================================
 	fmt.Println("4. Context-aware Variants")
 	fmt.Println("-------------------------")
+
+	// Two of the variants, exercised live: identical results to their plain
+	// forms when the context stays active.
+	text, err := processor.ExtractTextWithContext(context.Background(), doc)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("  ExtractTextWithContext     → %d chars\n", len(text))
+
+	links, err := processor.ExtractAllLinksWithContext(context.Background(), doc)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("  ExtractAllLinksWithContext → %d links\n", len(links))
+
 	fmt.Println("Every extractor has a ...WithContext variant:")
-	fmt.Println("  ExtractWithContext(ctx, htmlBytes)")
-	fmt.Println("  ExtractTextWithContext(ctx, htmlBytes)")
-	fmt.Println("  ExtractToMarkdownWithContext(ctx, htmlBytes)")
-	fmt.Println("  ExtractToJSONWithContext(ctx, htmlBytes)")
-	fmt.Println("  ExtractAllLinksWithContext(ctx, htmlBytes)")
-	fmt.Println("  ReadPageWithContext(ctx, htmlBytes)   — reader mode (see 13_page_reader)")
-	fmt.Println("  ExtractFromFileWithContext(ctx, path)")
-	fmt.Println("  ExtractBatchWithContext(ctx, docs)  — see 04_performance / 05_http_integration")
+	fmt.Println("  ExtractWithContext / ExtractFromFileWithContext")
+	fmt.Println("  ExtractToMarkdownWithContext / ExtractToJSONWithContext")
+	fmt.Println("  ReadPageWithContext     — reader mode (see 13_page_reader)")
+	fmt.Println("  ExtractBatchWithContext — see 04_performance / 05_http_integration")
 	fmt.Println()
 
 	// ============================================================

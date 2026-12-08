@@ -153,12 +153,12 @@ if len(htmlContent) <= maxHTMLForRegex {
 
 **URL Length Attacks**
 - **Threat**: Extremely long URLs in attributes cause memory issues
-- **Mitigation**: URL length limited to 2000 characters (`MaxURLLength`)
+- **Mitigation**: URL length limited to 2000 characters (internal `maxURLLength`)
 - **Validation**: URLs exceeding limit are silently ignored
 
 **Data URL Attacks**
 - **Threat**: Large data URLs exhaust memory
-- **Mitigation**: Data URL length limited to 100,000 bytes (`MaxDataURILength`)
+- **Mitigation**: Data URL length limited to 100,000 bytes (internal `maxDataURILength`)
 - **Validation**: Data URLs exceeding limit are rejected
 - **Media type whitelist**: Only safe types allowed (GIF, JPEG/JPG, PNG, WebP, BMP, ICO/x-icon/vnd.microsoft.icon, AVIF, APNG, WOFF/WOFF2, TTF, OTF, PDF); `application/font-woff` and `application/font-woff2` aliases also accepted
 - **Base64 validation**: Character set validated for base64-encoded data URLs
@@ -181,9 +181,8 @@ if len(htmlContent) <= maxHTMLForRegex {
 The library uses `unsafe` in a limited number of locations for performance-critical operations:
 
 1. **`internal/unsafe.go`** - Zero-allocation string/bytes conversions:
-   - `StringToBytes(s string) []byte` - Read-only conversion used by charset detection in `internal/encoding.go`
-   - `BytesToString(b []byte) string` - For encoding detection output
-   - Both functions require callers to respect the read-only contract (documented in function comments)
+   - `BytesToString(b []byte) string` - Read-only conversion for encoding detection output (input bytes are never mutated)
+   - Callers must respect the read-only contract (documented in the function comment)
    - Safe memory-isolated encoding conversion is available via `DetectAndConvertToUTF8StringSafe` in `internal/encoding.go`
 
 2. **`internal/encoding.go`** - Encoding detection:
@@ -202,6 +201,16 @@ The library uses `unsafe` in a limited number of locations for performance-criti
 - Read-only operations (no mutation)
 - Lifetime bounded to original string/slice scope
 - No memory safety violations possible
+
+#### Pooled Scratch Memory (Opt-In)
+
+`Config.SecurePoolClear` (enabled by `HighSecurityConfig`) zeroes pooled internal scratch buffers — document text, entity-decode scratch, traversal node slices — before they are handed back for reuse, so one document's content is not readable in pooled memory while the next is processed.
+
+Scope of the guarantee:
+- Extracted results are ordinary Go strings; they are never zeroed and persist until garbage collection
+- Buffers above the pool size caps (64 KiB byte buffers / 8192-element node slices) are dropped rather than cleared
+- Pooled objects are additionally bounded by `sync.Pool` GC semantics (dropped within one to two GC cycles regardless of this setting)
+- Small overhead (~5-10%) on pool operations when enabled
 
 ### Not Protected Against
 
@@ -509,7 +518,7 @@ Security fixes are released as:
 
 ### Automated Testing
 
-The library includes comprehensive security-focused tests with **~95% code coverage** (main package 95.1%; `internal` 94.0%, `internal/table` 93.4%):
+The library includes comprehensive security-focused tests with **~95–98% code coverage** (main package 97.6%; `internal` 94.8%, `internal/table` 95.8%, via `go test -cover ./...`):
 
 ```bash
 # Run all tests including security tests
@@ -539,7 +548,9 @@ go test -cover ./...
 ### Panic Containment (SEC-003)
 
 Public API must never panic, in two distinct senses — both are enforced by
-tests in `panic_protection_test.go` and `panic_api_regression_test.go`.
+tests in `panic_test.go` (the black-box suite that consolidated the former
+`panic_protection_test.go` and `panic_audit_test.go`) and
+`panic_api_regression_test.go`.
 
 1. **Recovered panics.** Work performed on behalf of a caller runs under
    `recoverPanic` (the `Extract*`/`ExtractAllLinks*`/`ExtractTo*` families), or
@@ -642,7 +653,7 @@ func FuzzExtract(f *testing.F) {
 
 - **Concurrency (P-002)**: media URLs extracted from raw pre-parse markup (`<iframe>`/`<embed>`/`<object>` attributes, and URL-shaped strings found by the media scan) were retained as substrings of the decoded document. On the zero-copy decode path that document is a view of the caller's input `[]byte`, so a returned — and cached — `Result` mutated when the caller recycled its buffer, and a cache-hit reader raced that write. The raw-HTML funnels (`appendUniqueVideoURLs` and the `ScanMediaURLs` callbacks) now clone the URL before retaining it; `addVideo`/`addAudio` need no clone of their own — DOM-sourced values are owned by the parser's tokenizer copies.
 - **Concurrency (P-002)**: with `ProcessingTimeout > 0` the parser can outlive `Extract` by one cooperative-cancellation window after a deadline fires. The decoded document is now a private copy in that mode instead of a zero-copy view of the caller's input, so a straggling parser can no longer read a buffer the caller has started reusing. With `ProcessingTimeout == 0` the work runs inline and the zero-copy path is unchanged.
-- Both fixes are covered by `regressions_media_test.go` (`TestMediaURLsNotAliasedWithInputBuffer`, `TestCachedMediaURLsNotAliasedWithInputBuffer`) and `regressions_timeout_test.go` (`TestDetectEncodingCopiesWhenTimeoutConfigured`, `TestDetectEncodingKeepsZeroCopyWhenSynchronous`), which fail if the copy is removed.
+- Both fixes are covered by `regressions_internal_test.go` (`TestMediaURLsNotAliasedWithInputBuffer`, `TestCachedMediaURLsNotAliasedWithInputBuffer`, `TestDetectEncodingCopiesWhenTimeoutConfigured`, `TestDetectEncodingKeepsZeroCopyWhenSynchronous`), which fail if the copy is removed.
 - Cache keys hash the whole input: same-length documents differing only mid-document no longer collide and serve the wrong cached `Result` (the v1.3.2 5-point sampling was blind to the unsampled middle)
 - Leading control bytes can no longer bypass the protocol-relative scheme policy (`//javascript:` / `//data:` / `//file:` blocked again)
 - Table colspan expansion is bounded table-wide, closing a ~780 MB hostile-table allocation

@@ -92,45 +92,6 @@ func TestCacheNoTTL(t *testing.T) {
 	}
 }
 
-func TestCacheEviction(t *testing.T) {
-	t.Parallel()
-
-	cache := NewCache[string](3, time.Hour) // Small cache
-
-	// Fill cache
-	cache.Set("key1", "value1")
-	cache.Set("key2", "value2")
-	cache.Set("key3", "value3")
-
-	// All should exist
-	if cache.Get("key1") == nil || cache.Get("key2") == nil || cache.Get("key3") == nil {
-		t.Fatal("All keys should exist after filling cache")
-	}
-
-	// Add one more - should trigger eviction
-	cache.Set("key4", "value4")
-
-	// key4 should exist
-	if cache.Get("key4") == nil {
-		t.Error("Newly added key should exist")
-	}
-
-	// At least one old key should be evicted
-	count := 0
-	if cache.Get("key1") != nil {
-		count++
-	}
-	if cache.Get("key2") != nil {
-		count++
-	}
-	if cache.Get("key3") != nil {
-		count++
-	}
-	if count > 2 {
-		t.Error("Eviction should have removed at least one old entry")
-	}
-}
-
 func TestCacheUpdateExisting(t *testing.T) {
 	t.Parallel()
 
@@ -205,35 +166,6 @@ func TestCacheConcurrency(t *testing.T) {
 	}
 
 	wg.Wait()
-}
-
-func TestCacheLRUBehavior(t *testing.T) {
-	t.Parallel()
-
-	cache := NewCache[string](3, time.Hour)
-
-	// Add entries
-	cache.Set("key1", "value1")
-	time.Sleep(10 * time.Millisecond)
-	cache.Set("key2", "value2")
-	time.Sleep(10 * time.Millisecond)
-	cache.Set("key3", "value3")
-
-	// Access key1 to update its last used time
-	cache.Get("key1")
-
-	// Add new entry - should evict key2 (least recently used)
-	cache.Set("key4", "value4")
-
-	// key1 should still exist (recently accessed)
-	if cache.Get("key1") == nil {
-		t.Error("Recently accessed key should not be evicted")
-	}
-
-	// key4 should exist (just added)
-	if cache.Get("key4") == nil {
-		t.Error("Newly added key should exist")
-	}
 }
 
 func TestCacheExpiredEviction(t *testing.T) {
@@ -709,14 +641,19 @@ func TestCacheEvictProbeCap(t *testing.T) {
 // TestCacheEvictOnePrefersExpired covers evictOne's other exit: with TTL
 // configured and an expired entry present, the probe removes the expired
 // entry instead of falling back to the LRU eviction.
+//
+// The TTL (100ms) is the margin the fresh entry's own Set→assert window must
+// fit in: a 1ms TTL made the fresh entry itself expire before the assertions
+// whenever the race detector or machine load stretched that window — the
+// test then failed on its own fixture, not on evictOne's behavior.
 func TestCacheEvictOnePrefersExpired(t *testing.T) {
 	t.Parallel()
 
-	c := NewCache[string](4, time.Millisecond)
+	c := NewCache[string](4, 100*time.Millisecond)
 	for i := 0; i < 4; i++ {
 		c.Set(fmt.Sprintf("e%d", i), "v")
 	}
-	time.Sleep(50 * time.Millisecond) // all four entries are now expired
+	time.Sleep(150 * time.Millisecond) // all four entries are now expired
 
 	c.Set("fresh", "v")
 	if c.Get("fresh") == nil {
@@ -725,25 +662,6 @@ func TestCacheEvictOnePrefersExpired(t *testing.T) {
 	if got := c.Len(); got != 4 {
 		t.Errorf("Len() = %d, want 4 after evicting one expired entry", got)
 	}
-}
-
-// TestCacheStartCleanupAfterStopReturnsUsableCancel pins that StartCleanup
-// still returns a usable CancelFunc after an explicit StopCleanup (the
-// pooled-processor reuse path: Close() stops the sweeper, a later user
-// starts it again). From p2_regression_test.go.
-func TestCacheStartCleanupAfterStopReturnsUsableCancel(t *testing.T) {
-	t.Parallel()
-	c := NewCache[string](4, 0)
-	cancel := c.StartCleanup(0)
-	if cancel != nil {
-		cancel()
-	}
-	c.StopCleanup()
-	cancel2 := c.StartCleanup(0)
-	if cancel2 == nil {
-		t.Fatal("StartCleanup after StopCleanup returned nil cancel func")
-	}
-	cancel2() // must not panic
 }
 
 // TestConcurrentCacheCleanupLifecycle pins the serialization contract

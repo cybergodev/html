@@ -26,22 +26,18 @@ type contentMetrics struct {
 	digitCount     int
 }
 
-// metricsSkipTags lists tags whose subtrees contain no extractable main-content
-// text and must be excluded from content scoring, in addition to
-// IsNonContentElement (script/style/noscript/nav/aside/footer/header). These
-// are raw-text or embedded-content elements (svg, math, template) and document
-// metadata (head, title) whose internal text never appears in extracted output.
-// Skipping them keeps scoring consistent with extraction and decouples the
-// score from whether SanitizeDOM has already removed them.
+// metricsSkipTags lists tags whose subtrees are excluded from content scoring,
+// in addition to IsNonContentElement (script/style/noscript/nav/aside/footer/
+// header). It delegates to ExtractionSkipTag: template/svg/math/head/title are
+// skipped by the extraction passes too (text pass, collector, table token
+// emitter), so their internal text never appears in extracted output and the
+// score is consistent with extraction regardless of whether SanitizeDOM has
+// removed the tags.
 //
 // Switch-based for the same hot-path reason as the element classifications in
 // elements.go: this test runs per element on every scoring walk.
 func metricsSkipTags(tag string) bool {
-	switch tag {
-	case "svg", "math", "template", "head", "title":
-		return true
-	}
-	return false
+	return ExtractionSkipTag(tag)
 }
 
 // collectContentMetrics collects all scoring metrics in a single DOM traversal.

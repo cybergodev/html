@@ -8,13 +8,7 @@ package html_test
 // - Effective regression testing
 
 import (
-	"encoding/json"
-	"errors"
-	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -25,164 +19,13 @@ import (
 // PROCESSOR LIFECYCLE AND CONFIGURATION TESTS
 // ============================================================================
 
-func TestProcessorLifecycle(t *testing.T) {
-	t.Parallel()
-
-	t.Run("New with valid config", func(t *testing.T) {
-		cfg := html.DefaultConfig()
-		p, err := html.New(cfg)
-		if err != nil {
-			t.Fatalf("New() failed: %v", err)
-		}
-		defer func() { _ = p.Close() }()
-		if p == nil {
-			t.Fatal("New() returned nil processor")
-		}
-	})
-
-	t.Run("New with no config uses defaults", func(t *testing.T) {
-		p, err := html.New()
-		if err != nil {
-			t.Fatalf("New() failed: %v", err)
-		}
-		defer func() { _ = p.Close() }()
-		if p == nil {
-			t.Fatal("New() returned nil processor")
-		}
-
-		// Verify it works with default config by extracting some content
-		result, err := p.Extract([]byte("<html><body><h1>Test</h1></body></html>"))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-		if result.Title != "Test" {
-			t.Errorf("Expected title 'Test', got %q", result.Title)
-		}
-	})
-
-	t.Run("New with empty config returns error", func(t *testing.T) {
-		// Empty config should be rejected - users must use DefaultConfig()
-		_, err := html.New(html.Config{})
-		if err == nil {
-			t.Fatal("New(Config{}) should fail with validation error")
-		}
-		if !errors.Is(err, html.ErrInvalidConfig) {
-			t.Errorf("Expected ErrInvalidConfig, got: %v", err)
-		}
-	})
-
-	t.Run("New with preset configs", func(t *testing.T) {
-		// Test MarkdownConfig
-		p1, err := html.New(html.MarkdownConfig())
-		if err != nil {
-			t.Fatalf("New(MarkdownConfig()) failed: %v", err)
-		}
-		defer func() { _ = p1.Close() }()
-
-		// Test TextOnlyConfig
-		p2, err := html.New(html.TextOnlyConfig())
-		if err != nil {
-			t.Fatalf("New(TextOnlyConfig()) failed: %v", err)
-		}
-		defer func() { _ = p2.Close() }()
-
-		// Test HighSecurityConfig
-		p3, err := html.New(html.HighSecurityConfig())
-		if err != nil {
-			t.Fatalf("New(HighSecurityConfig()) failed: %v", err)
-		}
-		defer func() { _ = p3.Close() }()
-	})
-
-	t.Run("Close idempotent", func(t *testing.T) {
-		p, _ := html.New()
-		if err := p.Close(); err != nil {
-			t.Fatalf("Close() failed: %v", err)
-		}
-		if err := p.Close(); err != nil {
-			t.Fatalf("Close() should be idempotent: %v", err)
-		}
-	})
-
-}
-
-func TestConfiguration(t *testing.T) {
-	t.Parallel()
-
-	t.Run("DefaultConfig values", func(t *testing.T) {
-		cfg := html.DefaultConfig()
-		if cfg.MaxInputSize <= 0 {
-			t.Error("MaxInputSize should be positive")
-		}
-		if cfg.MaxCacheEntries < 0 {
-			t.Error("MaxCacheEntries should be non-negative")
-		}
-		if cfg.CacheTTL < 0 {
-			t.Error("CacheTTL should be non-negative")
-		}
-		if cfg.WorkerPoolSize <= 0 {
-			t.Error("WorkerPoolSize should be positive")
-		}
-		if !cfg.EnableSanitization {
-			t.Error("EnableSanitization should be true by default")
-		}
-		if cfg.MaxDepth <= 0 {
-			t.Error("MaxDepth should be positive")
-		}
-		if cfg.ProcessingTimeout != 30*time.Second {
-			t.Errorf("ProcessingTimeout = %v, want %v", cfg.ProcessingTimeout, 30*time.Second)
-		}
-	})
-
-	t.Run("DefaultExtractionConfig values", func(t *testing.T) {
-		cfg := html.DefaultConfig()
-		if !cfg.ExtractArticle {
-			t.Error("ExtractArticle should be true")
-		}
-		if !cfg.PreserveImages {
-			t.Error("PreserveImages should be true")
-		}
-		if !cfg.PreserveLinks {
-			t.Error("PreserveLinks should be true")
-		}
-		if !cfg.PreserveVideos {
-			t.Error("PreserveVideos should be true")
-		}
-		if !cfg.PreserveAudios {
-			t.Error("PreserveAudios should be true")
-		}
-		if cfg.InlineImageFormat != "none" {
-			t.Errorf("InlineImageFormat = %q, want 'none'", cfg.InlineImageFormat)
-		}
-		if cfg.TableFormat != "markdown" {
-			t.Errorf("TableFormat = %q, want 'markdown'", cfg.TableFormat)
-		}
-	})
-
-	t.Run("custom config creation", func(t *testing.T) {
-
-		t.Run("Markdown config", func(t *testing.T) {
-			cfg := html.MarkdownConfig()
-			if !cfg.PreserveImages {
-				t.Error("Markdown config should preserve images")
-			}
-			if !cfg.PreserveLinks {
-				t.Error("Markdown config should preserve links")
-			}
-			if cfg.InlineImageFormat != "markdown" {
-				t.Error("Markdown config should have markdown image format")
-			}
-			if cfg.TableFormat != "markdown" {
-				t.Error("Markdown config should have markdown table format")
-			}
-		})
-	})
-}
-
-// ============================================================================
-// BASIC EXTRACTION TESTS
-// ============================================================================
-
+// TestSecurePoolClearWiring verifies that Config.SecurePoolClear reaches the
+// process-global pool flag with upgrade-only semantics: a Processor built with
+// the field enabled turns secure clearing on, a later DefaultConfig Processor
+// can no longer downgrade it (package-level calls build pooled processors from
+// SecurePoolClear=false and must not silently disable a raised posture), and
+// HighSecurityConfig enables it. Runs sequentially (no t.Parallel): the flag
+// is package-global and parallel New calls would race the assertions.
 func TestBasicExtraction(t *testing.T) {
 	t.Parallel()
 
@@ -219,15 +62,6 @@ func TestBasicExtraction(t *testing.T) {
 		}
 	})
 
-	t.Run("malformed HTML handled gracefully", func(t *testing.T) {
-		result, err := p.Extract([]byte(`<html><body><p>Unclosed paragraph`))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-		if !strings.Contains(result.Text, "Unclosed paragraph") {
-			t.Error("Text should contain 'Unclosed paragraph'")
-		}
-	})
 }
 
 // ============================================================================
@@ -236,20 +70,6 @@ func TestBasicExtraction(t *testing.T) {
 
 func TestInputValidation(t *testing.T) {
 	t.Parallel()
-
-	t.Run("input size limit enforced", func(t *testing.T) {
-		cfg := html.DefaultConfig()
-		cfg.MaxInputSize = 100
-		cfg.MaxCacheEntries = 10
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-
-		largeHTML := strings.Repeat("a", 200)
-		_, err := p.Extract([]byte(largeHTML))
-		if err == nil {
-			t.Fatal("Extract() should fail with input too large")
-		}
-	})
 
 	t.Run("max depth enforced", func(t *testing.T) {
 		cfg := html.DefaultConfig()
@@ -331,8 +151,10 @@ func TestInputValidation(t *testing.T) {
 		// finish before the timer is serviced, so the result sometimes won the
 		// race and the test flaked under load. A ~3MB document (50k paragraphs)
 		// takes well over the 10ms budget on any machine, so the deadline fires
-		// first and the result is normalized to ErrProcessingTimeout. Mirrors
-		// TestWithTimeoutLongRunningOperation in leak_test.go.
+		// first and the result is normalized to ErrProcessingTimeout. The same
+		// discipline backs TestProcessingDeadlineInterruptsMidPipeline in
+		// extract_test.go and TestWithTimeoutGoroutineCleanup in
+		// concurrent_test.go.
 		var sb strings.Builder
 		for i := 0; i < 50000; i++ {
 			sb.WriteString("<p>This is a test paragraph with some content to make it larger.</p>")
@@ -369,115 +191,6 @@ func TestInputValidation(t *testing.T) {
 
 // ============================================================================
 // FILE EXTRACTION TESTS
-// ============================================================================
-
-func TestFileExtraction(t *testing.T) {
-	t.Parallel()
-
-	p, _ := html.New()
-	defer func() { _ = p.Close() }()
-
-	t.Run("empty file path", func(t *testing.T) {
-		_, err := p.ExtractFromFile("")
-		if err == nil {
-			t.Fatal("ExtractFromFile() should fail with empty path")
-		}
-	})
-
-	t.Run("non-existent file", func(t *testing.T) {
-		_, err := p.ExtractFromFile("nonexistent.html")
-		if err == nil {
-			t.Fatal("ExtractFromFile() should fail with non-existent file")
-		}
-	})
-
-	t.Run("whitespace-only path returns error", func(t *testing.T) {
-		_, err := p.ExtractFromFile("   ")
-		if err == nil {
-			t.Fatal("ExtractFromFile() should fail with whitespace-only path")
-		}
-	})
-
-	t.Run("valid file", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		filePath := filepath.Join(tmpDir, "test.html")
-		content := `<html><body><h1>Test</h1><p>Content</p></body></html>`
-
-		if err := os.WriteFile(filePath, []byte(content), 0644); err != nil {
-			t.Fatalf("Failed to create test file: %v", err)
-		}
-
-		result, err := p.ExtractFromFile(filePath)
-		if err != nil {
-			t.Fatalf("ExtractFromFile() failed: %v", err)
-		}
-		if result.Title != "Test" {
-			t.Errorf("Title = %q, want 'Test'", result.Title)
-		}
-	})
-
-}
-
-// ============================================================================
-// BATCH PROCESSING TESTS
-// ============================================================================
-
-func TestBatchProcessing(t *testing.T) {
-	t.Parallel()
-
-	p, _ := html.New()
-	defer func() { _ = p.Close() }()
-
-	t.Run("normal batch", func(t *testing.T) {
-		inputs := [][]byte{
-			[]byte(`<html><body><article><h1>A1</h1><p>C1</p></article></body></html>`),
-			[]byte(`<html><body><article><h1>A2</h1><p>C2</p></article></body></html>`),
-			[]byte(`<html><body><article><h1>A3</h1><p>C3</p></article></body></html>`),
-		}
-
-		br := p.ExtractBatch(inputs)
-		if br.Failed > 0 {
-			t.Fatalf("ExtractBatch() failed: %v", br.Errors[0])
-		}
-		if len(br.Results) != 3 {
-			t.Errorf("Got %d results, want 3", len(br.Results))
-		}
-		for i, r := range br.Results {
-			expected := fmt.Sprintf("A%d", i+1)
-			if r.Title != expected {
-				t.Errorf("Result[%d].Title = %q, want %q", i, r.Title, expected)
-			}
-		}
-	})
-
-	t.Run("batch with partial failures", func(t *testing.T) {
-		cfg := html.DefaultConfig()
-		cfg.MaxInputSize = 100
-		cfg.MaxCacheEntries = 10
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-
-		inputs := [][]byte{
-			[]byte(`<html><body><p>Valid</p></body></html>`),
-			[]byte(strings.Repeat("a", 200)), // Too large
-			[]byte(`<html><body><p>Another valid</p></body></html>`),
-		}
-
-		br := p.ExtractBatch(inputs)
-		if br.Failed == 0 {
-			t.Fatal("ExtractBatch() should return error for partial failures")
-		}
-		if len(br.Results) != 3 {
-			t.Errorf("Got %d results, want 3", len(br.Results))
-		}
-		if br.Results[0] == nil || br.Results[2] == nil {
-			t.Error("Valid results should not be nil")
-		}
-	})
-}
-
-// ============================================================================
-// CONTENT EXTRACTION TESTS
 // ============================================================================
 
 func TestContentExtraction(t *testing.T) {
@@ -568,9 +281,6 @@ func TestContentExtraction(t *testing.T) {
 }
 
 // ============================================================================
-// LINK EXTRACTION TESTS
-// ============================================================================
-
 // ============================================================================
 // PARAGRAPH SPACING TESTS
 // ============================================================================
@@ -721,164 +431,7 @@ func TestParagraphSpacing(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// TABLE FORMAT TESTS
-// ============================================================================
-
-// ============================================================================
-// TABLE COLUMN WIDTH TESTS
-// ============================================================================
-
-// ============================================================================
-// TABLE ALIGNMENT PRESERVATION TESTS
-// ============================================================================
-
-// ============================================================================
-// ============================================================================
-// COMPREHENSIVE LINK EXTRACTION TESTS
-// ============================================================================
-
-// ============================================================================
 // CACHE AND STATISTICS TESTS
-// ============================================================================
-
-func TestCache(t *testing.T) {
-	t.Parallel()
-
-	t.Run("cache hit on repeated extraction", func(t *testing.T) {
-		cfg := html.DefaultConfig()
-		cfg.MaxCacheEntries = 100
-		cfg.CacheTTL = time.Hour
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-
-		htmlContent := `<html><body><p>Test content</p></body></html>`
-
-		// First extraction - cache miss
-		result1, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		stats1 := p.GetStatistics()
-		if stats1.CacheHits != 0 {
-			t.Errorf("First extraction should have 0 cache hits, got %d", stats1.CacheHits)
-		}
-
-		// Second extraction - cache hit
-		result2, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		stats2 := p.GetStatistics()
-		if stats2.CacheHits != 1 {
-			t.Errorf("Second extraction should have 1 cache hit, got %d", stats2.CacheHits)
-		}
-
-		// Results should be identical
-		if result1.Text != result2.Text {
-			t.Error("Cached result should match original")
-		}
-	})
-
-	t.Run("cache cleared", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		htmlContent := `<html><body><p>Test</p></body></html>`
-
-		_, _ = p.Extract([]byte(htmlContent))
-		statsBefore := p.GetStatistics()
-		p.ClearCache()
-
-		stats := p.GetStatistics()
-		// Statistics should be preserved after ClearCache
-		if stats.CacheHits != statsBefore.CacheHits || stats.CacheMisses != statsBefore.CacheMisses {
-			t.Error("Cache stats should be preserved after ClearCache()")
-		}
-
-		// ResetStatistics should clear the stats
-		p.ResetStatistics()
-		statsAfterReset := p.GetStatistics()
-		if statsAfterReset.CacheHits != 0 || statsAfterReset.CacheMisses != 0 {
-			t.Error("Cache stats should be reset after ResetStatistics()")
-		}
-	})
-
-	t.Run("cache disabled", func(t *testing.T) {
-		cfg := html.DefaultConfig()
-		cfg.MaxCacheEntries = 0
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-
-		htmlContent := `<html><body><p>Test</p></body></html>`
-
-		_, _ = p.Extract([]byte(htmlContent))
-		_, _ = p.Extract([]byte(htmlContent))
-
-		stats := p.GetStatistics()
-		if stats.CacheHits != 0 {
-			t.Errorf("With cache disabled, cache hits should be 0, got %d", stats.CacheHits)
-		}
-	})
-
-	t.Run("statistics tracked", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		stats := p.GetStatistics()
-		if stats.TotalProcessed != 0 {
-			t.Errorf("Initial TotalProcessed = %d, want 0", stats.TotalProcessed)
-		}
-
-		htmlContent := `<html><body><p>Test</p></body></html>`
-		_, _ = p.Extract([]byte(htmlContent))
-
-		stats = p.GetStatistics()
-		if stats.TotalProcessed != 1 {
-			t.Errorf("TotalProcessed = %d, want 1", stats.TotalProcessed)
-		}
-	})
-}
-
-// ============================================================================
-// CONCURRENCY TESTS
-// ============================================================================
-
-func TestConcurrency(t *testing.T) {
-	t.Parallel()
-
-	t.Run("concurrent with cache clearing", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		const goroutines = 20
-		var wg sync.WaitGroup
-
-		for i := 0; i < goroutines; i++ {
-			wg.Add(1)
-			go func(id int) {
-				defer wg.Done()
-				htmlContent := fmt.Sprintf(`<html><body><p>Content %d</p></body></html>`, id)
-				_, _ = p.Extract([]byte(htmlContent))
-				if id%5 == 0 {
-					p.ClearCache()
-				}
-			}(i)
-		}
-
-		wg.Wait()
-
-		stats := p.GetStatistics()
-		if stats.TotalProcessed != goroutines {
-			t.Errorf("TotalProcessed = %d, want %d", stats.TotalProcessed, goroutines)
-		}
-	})
-}
-
-// ============================================================================
-// EDGE CASES AND ERROR HANDLING TESTS
 // ============================================================================
 
 func TestEdgeCases(t *testing.T) {
@@ -1026,19 +579,6 @@ func TestEdgeCases(t *testing.T) {
 				}
 			},
 		},
-		{
-			name:    "null character handled gracefully",
-			html:    `<html><body><p>Before` + "\x00" + `After</p></body></html>`,
-			wantErr: false,
-			check: func(t *testing.T, r *html.Result, err error) {
-				if err != nil {
-					t.Fatalf("Unexpected error: %v", err)
-				}
-				if r == nil {
-					t.Error("expected non-nil result")
-				}
-			},
-		},
 	}
 
 	for _, tt := range tests {
@@ -1162,260 +702,7 @@ func TestIntegrationScenarios(t *testing.T) {
 	})
 }
 
-// ============================================================================
-// INLINE IMAGE FORMATTING TESTS
-// ============================================================================
-
-// ============================================================================
-// LINK FORMATTING TESTS
-// ============================================================================
-
-// ============================================================================
 // CONFIG VALIDATION TESTS
-// ============================================================================
-
-func TestConfigValidationEdgeCases(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name    string
-		modify  func(*html.Config)
-		wantErr bool
-		errMsg  string
-	}{
-		{
-			name: "WorkerPoolSize at maximum",
-			modify: func(c *html.Config) {
-				c.WorkerPoolSize = 256
-			},
-			wantErr: false,
-		},
-		{
-			name: "MaxDepth at maximum",
-			modify: func(c *html.Config) {
-				c.MaxDepth = 500
-			},
-			wantErr: false,
-		},
-		{
-			name: "MaxInputSize at maximum",
-			modify: func(c *html.Config) {
-				c.MaxInputSize = 50 * 1024 * 1024
-			},
-			wantErr: false,
-		},
-		{
-			name: "zero MaxCacheEntries is valid",
-			modify: func(c *html.Config) {
-				c.MaxCacheEntries = 0
-			},
-			wantErr: false,
-		},
-		{
-			name: "zero CacheTTL is valid",
-			modify: func(c *html.Config) {
-				c.CacheTTL = 0
-			},
-			wantErr: false,
-		},
-		{
-			name: "zero ProcessingTimeout is valid",
-			modify: func(c *html.Config) {
-				c.ProcessingTimeout = 0
-			},
-			wantErr: false,
-		},
-		{
-			name: "WorkerPoolSize exceeds maximum",
-			modify: func(c *html.Config) {
-				c.WorkerPoolSize = 257
-			},
-			wantErr: true,
-			errMsg:  "exceeds maximum",
-		},
-		{
-			name: "MaxDepth exceeds maximum",
-			modify: func(c *html.Config) {
-				c.MaxDepth = 501
-			},
-			wantErr: true,
-			errMsg:  "exceeds maximum",
-		},
-		{
-			name: "MaxInputSize exceeds maximum",
-			modify: func(c *html.Config) {
-				c.MaxInputSize = 50*1024*1024 + 1
-			},
-			wantErr: true,
-			errMsg:  "exceeds maximum",
-		},
-		{
-			name: "negative MaxInputSize",
-			modify: func(c *html.Config) {
-				c.MaxInputSize = -1
-			},
-			wantErr: true,
-			errMsg:  "must be positive",
-		},
-		{
-			name: "zero MaxInputSize",
-			modify: func(c *html.Config) {
-				c.MaxInputSize = 0
-			},
-			wantErr: true,
-			errMsg:  "must be positive",
-		},
-		{
-			name: "negative MaxCacheEntries",
-			modify: func(c *html.Config) {
-				c.MaxCacheEntries = -1
-			},
-			wantErr: true,
-			errMsg:  "cannot be negative",
-		},
-		{
-			name: "MaxCacheEntries exceeds maximum",
-			modify: func(c *html.Config) {
-				c.MaxCacheEntries = 1000001
-			},
-			wantErr: true,
-			errMsg:  "exceeds maximum",
-		},
-		{
-			name: "negative CacheTTL",
-			modify: func(c *html.Config) {
-				c.CacheTTL = -1
-			},
-			wantErr: true,
-			errMsg:  "cannot be negative",
-		},
-		{
-			name: "negative ProcessingTimeout",
-			modify: func(c *html.Config) {
-				c.ProcessingTimeout = -1
-			},
-			wantErr: true,
-			errMsg:  "cannot be negative",
-		},
-		{
-			name: "zero WorkerPoolSize",
-			modify: func(c *html.Config) {
-				c.WorkerPoolSize = 0
-			},
-			wantErr: true,
-			errMsg:  "must be positive",
-		},
-		{
-			name: "negative WorkerPoolSize",
-			modify: func(c *html.Config) {
-				c.WorkerPoolSize = -1
-			},
-			wantErr: true,
-			errMsg:  "must be positive",
-		},
-		{
-			name: "zero MaxDepth",
-			modify: func(c *html.Config) {
-				c.MaxDepth = 0
-			},
-			wantErr: true,
-			errMsg:  "must be positive",
-		},
-		{
-			name: "negative MaxDepth",
-			modify: func(c *html.Config) {
-				c.MaxDepth = -1
-			},
-			wantErr: true,
-			errMsg:  "must be positive",
-		},
-		{
-			name: "invalid InlineImageFormat",
-			modify: func(c *html.Config) {
-				c.InlineImageFormat = "invalid"
-			},
-			wantErr: true,
-			errMsg:  "valid values",
-		},
-		{
-			name: "invalid InlineLinkFormat",
-			modify: func(c *html.Config) {
-				c.InlineLinkFormat = "invalid"
-			},
-			wantErr: true,
-			errMsg:  "valid values",
-		},
-		{
-			name: "invalid TableFormat",
-			modify: func(c *html.Config) {
-				c.TableFormat = "invalid"
-			},
-			wantErr: true,
-			errMsg:  "valid values",
-		},
-		{
-			name: "empty format strings are valid",
-			modify: func(c *html.Config) {
-				c.InlineImageFormat = ""
-				c.InlineLinkFormat = ""
-				c.TableFormat = ""
-			},
-			wantErr: false,
-		},
-		{
-			name: "case-insensitive format strings",
-			modify: func(c *html.Config) {
-				c.InlineImageFormat = "MARKDOWN"
-				c.InlineLinkFormat = "HTML"
-				c.TableFormat = "Markdown"
-			},
-			wantErr: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := html.DefaultConfig()
-			tt.modify(&cfg)
-			_, err := html.New(cfg)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("New() error = %v, wantErr %v", err, tt.wantErr)
-			}
-			if err != nil && tt.errMsg != "" {
-				if !strings.Contains(err.Error(), tt.errMsg) {
-					t.Errorf("Error message should contain %q, got %q", tt.errMsg, err.Error())
-				}
-			}
-		})
-	}
-}
-
-// ============================================================================
-// JSON OUTPUT TESTS
-// ============================================================================
-
-// ============================================================================
-// LINK EXTRACTION TESTS
-// ============================================================================
-
-// ============================================================================
-// URL VALIDATION AND RESOLUTION TESTS
-// ============================================================================
-
-// ============================================================================
-// LINK TAG EXTRACTION TESTS
-// ============================================================================
-
-// ============================================================================
-// TABLE MARKDOWN FORMAT TESTS
-// ============================================================================
-
-// ============================================================================
-// BASE URL AND DOMAIN EXTRACTION TESTS
-// ============================================================================
-
-// ============================================================================
-// TEXT EXTRACTION EDGE CASES
 // ============================================================================
 
 func TestTextExtractionEdgeCases(t *testing.T) {
@@ -1508,22 +795,6 @@ func TestTextExtractionEdgeCases(t *testing.T) {
 }
 
 // ============================================================================
-// ADDITIONAL URL AND DOMAIN TESTS FOR COVERAGE
-// ============================================================================
-
-// ============================================================================
-// SCRIPT AND EMBED LINK EXTRACTION TESTS
-// ============================================================================
-
-// ============================================================================
-// CONTENT LINK EXTRACTION TESTS
-// ============================================================================
-
-// ============================================================================
-// TABLE MARKDOWN FORMAT ADDITIONAL TESTS
-// ============================================================================
-
-// ============================================================================
 // TextOnlyExtractConfig Tests
 // ============================================================================
 
@@ -1593,438 +864,209 @@ func TestTextOnlyConfig(t *testing.T) {
 }
 
 // ============================================================================
-// Config Tests
-// ============================================================================
-
-// ============================================================================
 // resolveLinkExtractionConfig Merge Tests
 // ============================================================================
 
-func TestResolveLinkExtractionConfigMerge(t *testing.T) {
+const formatMatrixDoc = `<html><head><title>T</title></head><body>
+	<article><h1>H</h1>
+	<p>Para with <a href="/l" title="tt">link text</a>.</p>
+	<img src="/i.png" alt="alt text" title="it" width="10" height="20">
+	<p><a href="/l2">second</a></p>
+	</article></body></html>`
+
+func TestFormatMatrixPlaceholdersAndResults(t *testing.T) {
 	t.Parallel()
 
-	t.Run("no config returns defaults", func(t *testing.T) {
-		p, err := html.New()
-		if err != nil {
-			t.Fatalf("New() failed: %v", err)
-		}
-		defer func() { _ = p.Close() }()
-
-		htmlContent := `<html><head><title>Test</title></head><body>
-			<a href="https://example.com">Link</a>
-			<img src="image.jpg">
-			<video src="video.mp4"></video>
-		</body></html>`
-
-		// Call without config - should use defaults
-		links, err := p.ExtractAllLinks([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("ExtractAllLinks() failed: %v", err)
-		}
-
-		// DefaultLinkExtractionConfig has all Include* fields set to true
-		if len(links) == 0 {
-			t.Error("Expected links, images, and videos to be extracted with default config")
-		}
-	})
-
-	t.Run("explicit true overrides default false", func(t *testing.T) {
-		// Create config with IncludeVideos=false, IncludeImages=true
-		cfg := html.DefaultConfig()
-		cfg.IncludeVideos = false
-		cfg.IncludeImages = true
-
-		p, err := html.New(cfg)
-		if err != nil {
-			t.Fatalf("New() failed: %v", err)
-		}
-		defer func() { _ = p.Close() }()
-
-		htmlContent := `<html><head><title>Test</title></head><body>
-			<a href="https://example.com">Link</a>
-			<img src="image.jpg">
-			<video src="video.mp4"></video>
-		</body></html>`
-
-		// Extract with custom config: IncludeImages=true, IncludeVideos=false
-		links, err := p.ExtractAllLinks([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("ExtractAllLinks() failed: %v", err)
-		}
-
-		// When IncludeImages is true, hasExplicitTrue becomes true
-		// So all user's boolean values are used: IncludeImages=true, IncludeVideos=false, etc.
-		// Should have images
-		hasImages := false
-		for _, link := range links {
-			if link.Type == "image" {
-				hasImages = true
-			}
-		}
-		if !hasImages {
-			t.Error("Expected images to be included (IncludeImages=true)")
-		}
-
-		// Should NOT have videos (user set IncludeVideos to false by zero)
-		hasVideos := false
-		for _, link := range links {
-			if link.Type == "video" {
-				hasVideos = true
-			}
-		}
-		if hasVideos {
-			t.Error("Expected videos to NOT be included (IncludeVideos=false)")
-		}
-	})
-}
-
-// TestCacheKeyGeneration tests cache key generation edge cases.
-func TestCacheKeyGeneration(t *testing.T) {
-	t.Parallel()
-
-	t.Run("large document cache key", func(t *testing.T) {
-		cfg := html.DefaultConfig()
-		cfg.MaxCacheEntries = 10
-		p, err := html.New(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = p.Close() }()
-
-		// Generate unique large documents (>64KB to trigger multi-point sampling)
-		for i := 0; i < 100; i++ {
-			content := fmt.Sprintf(`<html><body><p id="%d">%s</p></body></html>`,
-				i, strings.Repeat("x", 70000))
-			_, _ = p.Extract([]byte(content))
-		}
-
-		stats := p.GetStatistics()
-		// Cache should have evicted entries (with small cache and unique docs)
-		if stats.CacheMisses < 90 {
-			t.Errorf("Expected high cache misses, got %d", stats.CacheMisses)
-		}
-	})
-
-	t.Run("identical content same cache key", func(t *testing.T) {
-		cfg := html.DefaultConfig()
-		cfg.MaxCacheEntries = 100
-		p, err := html.New(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = p.Close() }()
-
-		content := `<html><body><p>Identical content</p></body></html>`
-
-		for i := 0; i < 10; i++ {
-			_, _ = p.Extract([]byte(content))
-		}
-
-		stats := p.GetStatistics()
-		if stats.CacheHits < 9 {
-			t.Errorf("Expected 9+ cache hits, got %d", stats.CacheHits)
-		}
-	})
-}
-
-// TestCustomScorerNilHandling tests custom scorer edge cases.
-func TestCustomScorerNilHandling(t *testing.T) {
-	t.Parallel()
-
-	t.Run("nil scorer uses default", func(t *testing.T) {
-		cfg := html.DefaultConfig()
-		cfg.Scorer = nil
-		p, err := html.New(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = p.Close() }()
-
-		result, err := p.Extract([]byte(`<html><body><p>Test</p></body></html>`))
-		if err != nil {
-			t.Fatalf("Extract failed: %v", err)
-		}
-		if result.Text == "" {
-			t.Error("Expected text extraction with nil scorer")
-		}
-	})
-
-	t.Run("custom scorer implementation", func(t *testing.T) {
-		// Custom scorer that boosts article scores
-		cfg := html.DefaultConfig()
-		cfg.Scorer = &testScorer{scoreCalled: new(bool)}
-		p, err := html.New(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = p.Close() }()
-
-		htmlContent := `<html><body><article><p>Test content</p></article></body></html>`
-		_, _ = p.Extract([]byte(htmlContent))
-
-		// Custom scorer should have been called
-		if !*cfg.Scorer.(*testScorer).scoreCalled {
-			t.Error("Expected custom scorer to be called")
-		}
-	})
-}
-
-// testScorer is a simple test implementation of the Scorer interface.
-type testScorer struct {
-	scoreCalled *bool
-}
-
-func (s *testScorer) Score(node html.ContentNode) int {
-	*s.scoreCalled = true
-	if node.Type() == "article" {
-		return 200
+	tests := []struct {
+		name     string
+		imgFmt   string
+		lnkFmt   string
+		preserve bool
+		wantText []string
+		denyText []string
+		wantImgs int
+		wantLnks int
+	}{
+		{
+			name:     "both none: no tokens, resources kept",
+			imgFmt:   "none",
+			lnkFmt:   "none",
+			preserve: true,
+			wantImgs: 1,
+			wantLnks: 2,
+		},
+		{
+			name:     "markdown images and links substituted",
+			imgFmt:   "markdown",
+			lnkFmt:   "markdown",
+			preserve: true,
+			wantText: []string{"![alt text](/i.png)", "[link text](/l)", "[second](/l2)"},
+			denyText: []string{"[IMAGE:", "[LINK:", "[/LINK]"},
+			wantImgs: 1,
+			wantLnks: 2,
+		},
+		{
+			name:     "only images formatted: link tokens must not leak",
+			imgFmt:   "markdown",
+			lnkFmt:   "none",
+			preserve: true,
+			wantText: []string{"![alt text](/i.png)", "link text"},
+			denyText: []string{"[IMAGE:", "[LINK:", "[/LINK]"},
+			wantImgs: 1,
+			wantLnks: 2,
+		},
+		{
+			name:     "only links formatted: image tokens must not leak",
+			imgFmt:   "none",
+			lnkFmt:   "markdown",
+			preserve: true,
+			wantText: []string{"[link text](/l)"},
+			denyText: []string{"[IMAGE:", "[LINK:", "[/LINK]"},
+			wantImgs: 1,
+			wantLnks: 2,
+		},
+		{
+			name:     "placeholder keeps image markers visible",
+			imgFmt:   "placeholder",
+			lnkFmt:   "none",
+			preserve: true,
+			wantText: []string{"[IMAGE:1]"},
+			wantImgs: 1,
+			wantLnks: 2,
+		},
+		{
+			name:     "html formats escape into markup",
+			imgFmt:   "html",
+			lnkFmt:   "html",
+			preserve: true,
+			wantText: []string{
+				`<img src="/i.png" alt="alt text" title="it" width="10" height="20">`,
+				`<a href="/l" title="tt">link text</a>`,
+			},
+			denyText: []string{"[IMAGE:", "[LINK:"},
+			wantImgs: 1,
+			wantLnks: 2,
+		},
+		{
+			name:     "unpreserved resources are still consumed by the formatter",
+			imgFmt:   "markdown",
+			lnkFmt:   "markdown",
+			preserve: false,
+			wantText: []string{"![alt text](/i.png)", "[link text](/l)"},
+			denyText: []string{"[IMAGE:", "[LINK:"},
+			wantImgs: 0,
+			wantLnks: 0,
+		},
 	}
-	return 100
-}
 
-func (s *testScorer) ShouldRemove(node html.ContentNode) bool {
-	return false
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := html.DefaultConfig()
+			cfg.MaxCacheEntries = 0
+			cfg.InlineImageFormat = tt.imgFmt
+			cfg.InlineLinkFormat = tt.lnkFmt
+			cfg.PreserveImages = tt.preserve
+			cfg.PreserveLinks = tt.preserve
+
+			res, err := html.Extract([]byte(formatMatrixDoc), cfg)
+			if err != nil {
+				t.Fatalf("Extract: %v", err)
+			}
+			for _, want := range tt.wantText {
+				if !strings.Contains(res.Text, want) {
+					t.Errorf("Text missing %q:\n%s", want, res.Text)
+				}
+			}
+			for _, deny := range tt.denyText {
+				if strings.Contains(res.Text, deny) {
+					t.Errorf("Text contains %q:\n%s", deny, res.Text)
+				}
+			}
+			if len(res.Images) != tt.wantImgs {
+				t.Errorf("len(Images) = %d, want %d", len(res.Images), tt.wantImgs)
+			}
+			if len(res.Links) != tt.wantLnks {
+				t.Errorf("len(Links) = %d, want %d", len(res.Links), tt.wantLnks)
+			}
+		})
+	}
 }
 
 // ============================================================================
-// Package-Level Functions with Optional Config Tests
+// Inline Placeholder Numbering Contract (merged from regressions_test.go)
 // ============================================================================
 
-func TestPackageLevelFunctionsWithOptionalConfig(t *testing.T) {
+// TestTableDoesNotShiftInlinePlaceholders extracts a document whose table
+// cells contain an image and a link between two paragraph-level elements.
+// The original bug: the table's elements were numbered by
+// extractImagesAndLinks but never by the text pass, so every placeholder
+// after the table substituted the wrong entry (the outro image rendered the
+// table's image, and the table's link never appeared). Since the token-aware
+// table path landed, cell anchors and images emit their own placeholders, so
+// the cells render real [T](URL)/![B](url) constructs — and the numbering
+// discipline this test was born from still holds: the outro elements must
+// resolve to their own entries.
+func TestTableDoesNotShiftInlinePlaceholders(t *testing.T) {
 	t.Parallel()
 
-	htmlContent := []byte(`<html><head><title>Test Page</title></head><body>
-		<h1>Main Title</h1>
-		<p>Some text content here.</p>
-		<a href="https://example.com">Link</a>
-		<img src="image.jpg" alt="Test Image">
-	</body></html>`)
+	cfg := html.DefaultConfig()
+	cfg.InlineImageFormat = "markdown"
+	cfg.InlineLinkFormat = "markdown"
+	p, err := html.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
 
-	t.Run("Extract with default config", func(t *testing.T) {
-		// Without config - uses default
-		result, err := html.Extract(htmlContent)
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-		if result.Title != "Test Page" {
-			t.Errorf("Expected title 'Test Page', got %q", result.Title)
-		}
-	})
-
-	t.Run("Extract with custom config", func(t *testing.T) {
-		cfg := html.DefaultConfig()
-		cfg.PreserveImages = false
-		cfg.PreserveLinks = false
-
-		result, err := html.Extract(htmlContent, cfg)
-		if err != nil {
-			t.Fatalf("Extract() with config failed: %v", err)
-		}
-		if result.Title != "Test Page" {
-			t.Errorf("Expected title 'Test Page', got %q", result.Title)
-		}
-		// With PreserveImages=false, no images should be extracted
-		if len(result.Images) != 0 {
-			t.Errorf("Expected no images with PreserveImages=false, got %d", len(result.Images))
-		}
-		// With PreserveLinks=false, no links should be extracted
-		if len(result.Links) != 0 {
-			t.Errorf("Expected no links with PreserveLinks=false, got %d", len(result.Links))
-		}
-	})
-
-	t.Run("ExtractText with default config", func(t *testing.T) {
-		text, err := html.ExtractText(htmlContent)
-		if err != nil {
-			t.Fatalf("ExtractText() failed: %v", err)
-		}
-		if !strings.Contains(text, "Main Title") {
-			t.Errorf("Expected text to contain 'Main Title', got %q", text)
-		}
-	})
-
-	t.Run("ExtractText with TextOnlyConfig", func(t *testing.T) {
-		text, err := html.ExtractText(htmlContent, html.TextOnlyConfig())
-		if err != nil {
-			t.Fatalf("ExtractText() with config failed: %v", err)
-		}
-		if !strings.Contains(text, "Main Title") {
-			t.Errorf("Expected text to contain 'Main Title', got %q", text)
-		}
-	})
-
-	t.Run("ExtractToMarkdown with default config", func(t *testing.T) {
-		md, err := html.ExtractToMarkdown(htmlContent)
-		if err != nil {
-			t.Fatalf("ExtractToMarkdown() failed: %v", err)
-		}
-		// Markdown format should contain markdown-style links/images
-		if md == "" {
-			t.Error("Expected non-empty markdown output")
-		}
-	})
-
-	t.Run("ExtractToMarkdown with custom config", func(t *testing.T) {
-		cfg := html.MarkdownConfig()
-		cfg.PreserveImages = false
-
-		md, err := html.ExtractToMarkdown(htmlContent, cfg)
-		if err != nil {
-			t.Fatalf("ExtractToMarkdown() with config failed: %v", err)
-		}
-		if md == "" {
-			t.Error("Expected non-empty markdown output")
-		}
-	})
-
-	t.Run("ExtractToJSON with default config", func(t *testing.T) {
-		jsonBytes, err := html.ExtractToJSON(htmlContent)
-		if err != nil {
-			t.Fatalf("ExtractToJSON() failed: %v", err)
-		}
-
-		var result html.Result
-		if err := json.Unmarshal(jsonBytes, &result); err != nil {
-			t.Fatalf("Failed to unmarshal JSON: %v", err)
-		}
-		if result.Title != "Test Page" {
-			t.Errorf("Expected title 'Test Page', got %q", result.Title)
-		}
-	})
-
-	t.Run("ExtractToJSON with custom config", func(t *testing.T) {
-		cfg := html.TextOnlyConfig()
-
-		jsonBytes, err := html.ExtractToJSON(htmlContent, cfg)
-		if err != nil {
-			t.Fatalf("ExtractToJSON() with config failed: %v", err)
-		}
-
-		var result html.Result
-		if err := json.Unmarshal(jsonBytes, &result); err != nil {
-			t.Fatalf("Failed to unmarshal JSON: %v", err)
-		}
-		// TextOnlyConfig disables image preservation
-		if len(result.Images) != 0 {
-			t.Errorf("Expected no images with TextOnlyConfig, got %d", len(result.Images))
-		}
-	})
-
-	t.Run("ExtractAllLinks with default config", func(t *testing.T) {
-		links, err := html.ExtractAllLinks(htmlContent)
-		if err != nil {
-			t.Fatalf("ExtractAllLinks() failed: %v", err)
-		}
-		if len(links) == 0 {
-			t.Error("Expected at least one link")
-		}
-	})
-
-	t.Run("ExtractAllLinks with custom config", func(t *testing.T) {
-		cfg := html.DefaultConfig()
-		cfg.IncludeImages = false
-		cfg.IncludeCSS = false
-		cfg.IncludeJS = false
-
-		links, err := html.ExtractAllLinks(htmlContent, cfg)
-		if err != nil {
-			t.Fatalf("ExtractAllLinks() with config failed: %v", err)
-		}
-		// Should still have the anchor link
-		found := false
-		for _, link := range links {
-			if link.Type == "link" {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Error("Expected to find anchor link")
-		}
-	})
-}
-
-func TestPackageLevelFileFunctionsWithOptionalConfig(t *testing.T) {
-	t.Parallel()
-
-	// Create a temporary HTML file
-	tmpDir := t.TempDir()
-	tmpFile := filepath.Join(tmpDir, "test.html")
-	htmlContent := `<html><head><title>File Test</title></head><body><h1>Content</h1></body></html>`
-	if err := os.WriteFile(tmpFile, []byte(htmlContent), 0644); err != nil {
-		t.Fatalf("Failed to create temp file: %v", err)
+	doc := `<html><body>
+<p>Intro <img src="/a.png" alt="A"></p>
+<table><tr><td><img src="/b.png" alt="B"></td><td><a href="https://table.example/t">T</a></td></tr></table>
+<p>Outro <img src="/c.png" alt="C"> <a href="https://outro.example/o">O</a></p>
+</body></html>`
+	res, err := p.Extract([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	t.Run("ExtractFromFile with default config", func(t *testing.T) {
-		result, err := html.ExtractFromFile(tmpFile)
-		if err != nil {
-			t.Fatalf("ExtractFromFile() failed: %v", err)
-		}
-		if result.Title != "File Test" {
-			t.Errorf("Expected title 'File Test', got %q", result.Title)
-		}
-	})
+	// The outro elements must reference C and O — not the table's B/T.
+	if !strings.Contains(res.Text, "![C](/c.png)") {
+		t.Errorf("outro image markdown missing: %q", res.Text)
+	}
+	if !strings.Contains(res.Text, "[O](https://outro.example/o)") {
+		t.Errorf("outro link markdown missing: %q", res.Text)
+	}
+	// Table cells now carry their own placeholders through the renderer, so
+	// the table's image and link appear inside the rendered rows.
+	if !strings.Contains(res.Text, "![B](/b.png)") {
+		t.Errorf("table-cell image markdown missing: %q", res.Text)
+	}
+	if !strings.Contains(res.Text, "[T](https://table.example/t)") {
+		t.Errorf("table-cell link markdown missing: %q", res.Text)
+	}
 
-	t.Run("ExtractFromFile with custom config", func(t *testing.T) {
-		cfg := html.TextOnlyConfig()
-		result, err := html.ExtractFromFile(tmpFile, cfg)
-		if err != nil {
-			t.Fatalf("ExtractFromFile() with config failed: %v", err)
+	// Positions in the structured results must still cover the table cells.
+	var sawB, sawT bool
+	for _, img := range res.Images {
+		if img.URL == "/b.png" {
+			sawB = true
 		}
-		if result.Title != "File Test" {
-			t.Errorf("Expected title 'File Test', got %q", result.Title)
+	}
+	for _, link := range res.Links {
+		if link.URL == "https://table.example/t" {
+			sawT = true
 		}
-	})
-
-	t.Run("ExtractTextFromFile with default config", func(t *testing.T) {
-		text, err := html.ExtractTextFromFile(tmpFile)
-		if err != nil {
-			t.Fatalf("ExtractTextFromFile() failed: %v", err)
-		}
-		if !strings.Contains(text, "Content") {
-			t.Errorf("Expected text to contain 'Content', got %q", text)
-		}
-	})
-
-	t.Run("ExtractTextFromFile with custom config", func(t *testing.T) {
-		text, err := html.ExtractTextFromFile(tmpFile, html.TextOnlyConfig())
-		if err != nil {
-			t.Fatalf("ExtractTextFromFile() with config failed: %v", err)
-		}
-		if !strings.Contains(text, "Content") {
-			t.Errorf("Expected text to contain 'Content', got %q", text)
-		}
-	})
-
-	t.Run("ExtractToMarkdownFromFile with custom config", func(t *testing.T) {
-		md, err := html.ExtractToMarkdownFromFile(tmpFile, html.MarkdownConfig())
-		if err != nil {
-			t.Fatalf("ExtractToMarkdownFromFile() with config failed: %v", err)
-		}
-		if md == "" {
-			t.Error("Expected non-empty markdown output")
-		}
-	})
-
-	t.Run("ExtractToJSONFromFile with custom config", func(t *testing.T) {
-		jsonBytes, err := html.ExtractToJSONFromFile(tmpFile, html.TextOnlyConfig())
-		if err != nil {
-			t.Fatalf("ExtractToJSONFromFile() with config failed: %v", err)
-		}
-		if len(jsonBytes) == 0 {
-			t.Error("Expected non-empty JSON output")
-		}
-	})
-
-	t.Run("ExtractAllLinksFromFile with default config", func(t *testing.T) {
-		links, err := html.ExtractAllLinksFromFile(tmpFile)
-		if err != nil {
-			t.Fatalf("ExtractAllLinksFromFile() failed: %v", err)
-		}
-		// The fixture is link-free; the wrapper must return no links, not error.
-		if len(links) != 0 {
-			t.Errorf("link-free file should yield no links, got %d", len(links))
-		}
-	})
-
+	}
+	if !sawB || !sawT {
+		t.Errorf("table-cell image/link missing from structured results: images=%v links=%v", res.Images, res.Links)
+	}
 }
+
+// ============================================================================
+// Config Validation Boundary Values
+// ============================================================================
+
+// TestConfigValidateBoundaryValues drives every Validate-guarded field through
+// its reject regions: zero and negative values for "must be positive" fields,
+// negatives for "cannot be negative" fields, and astronomically large values
+// for the upper-cap branches. A config with any of these must fail New/Validate.

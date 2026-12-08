@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"log"
-	"unicode/utf8"
 
 	"github.com/cybergodev/html"
 )
@@ -231,11 +230,7 @@ func main() {
 
 // truncateText shortens text for display, respecting multi-byte characters.
 func truncateText(s string, maxLen int) string {
-	if utf8.RuneCountInString(s) <= maxLen {
-		return s
-	}
-	runes := []rune(s)
-	if len(runes) > maxLen {
+	if runes := []rune(s); len(runes) > maxLen {
 		return string(runes[:maxLen]) + "..."
 	}
 	return s

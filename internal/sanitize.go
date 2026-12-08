@@ -65,24 +65,6 @@ var dangerousCSSPatterns = []string{
 // former plain-substring form ("behavior:").
 var dangerousCSSProperties = []string{"behavior", "-moz-binding"}
 
-// cssDeclPresent reports whether lower (already lowercased) declares name as
-// a property: name directly followed by optional CSS whitespace and a ':'.
-func cssDeclPresent(lower, name string) bool {
-	for i := 0; i+len(name) <= len(lower); i++ {
-		if lower[i:i+len(name)] != name {
-			continue
-		}
-		j := i + len(name)
-		for j < len(lower) && (lower[j] == ' ' || lower[j] == '\t' || lower[j] == '\n' || lower[j] == '\r' || lower[j] == '\f') {
-			j++
-		}
-		if j < len(lower) && lower[j] == ':' {
-			return true
-		}
-	}
-	return false
-}
-
 // c0ControlOrSpace is the byte set browsers strip from the leading and trailing
 // edge of a URL before scheme resolution (WHATWG URL Standard: "Remove any
 // leading and trailing C0 control or space from input"): the C0 controls
@@ -128,7 +110,12 @@ func sanitizeStyleValue(style string) string {
 		}
 	}
 	for _, name := range dangerousCSSProperties {
-		if cssDeclPresent(lower, name) {
+		// The shared declaration matcher (cssDeclarationValue) instead of the
+		// former presence-only scan: it adds a left name boundary, so a
+		// harmless "scroll-behavior:" is no longer blocked as "behavior" —
+		// and it tolerates whitespace before the colon, which the former scan
+		// already did.
+		if _, ok := cssDeclarationValue(style, name); ok {
 			return ""
 		}
 	}
@@ -423,7 +410,7 @@ func isSafeURIWithAudit(uri string, audit AuditRecorder) bool {
 	// dominating; non-ASCII or whitespace-bearing URIs fall through to the full
 	// pipeline where the disguise vectors this defense exists for live.
 	if isPlainPrintableASCII(uri) {
-		if len(uri) > MaxURLLength && !asciiFoldHasPrefix(uri, "data:") {
+		if len(uri) > maxURLLength && !asciiFoldHasPrefix(uri, "data:") {
 			audit.RecordBlockedURL(TruncateAuditURL(uri), "URL exceeds size limit")
 			return false
 		}
@@ -466,35 +453,24 @@ func isSafeURIWithAudit(uri string, audit AuditRecorder) bool {
 	// - Using lookalike characters from different scripts
 	//
 	// NFC normalization ensures consistent representation before security checks.
-	normalized := normalizeURIForSecurity(uri)
-
-	trimmed := strings.TrimSpace(normalized)
-	// SECURITY: Browsers strip tab/LF/CR anywhere in a URL while parsing
-	// (WHATWG URL Standard). A scheme split by those bytes — e.g.
-	// "java\tscript:alert(1)" — survives NFC + TrimSpace (which only touch
-	// Unicode form and the string's edges) and evades the HasPrefix scheme
-	// checks below, yet is reassembled to "javascript:" and executed by every
-	// conformant browser. Strip the three bytes before any scheme detection so
-	// the lowerURI used by isDangerousScheme and the "data:" prefix test cannot
-	// be disguised this way.
-	//
-	// SECURITY: Browsers also strip leading/trailing C0 control bytes
-	// (U+0000–U+001F) and ASCII space before scheme resolution. TrimSpace
-	// covers Unicode whitespace but not most C0 controls, so a leading byte
-	// such as "\x01" would otherwise survive and disguise a dangerous scheme
-	// ("\x01javascript:…" defeats every HasPrefix check below) while the
-	// browser strips it and executes "javascript:". schemeStripped feeds scheme
-	// detection; trimmed (un-stripped) is still passed to the data-URL body
-	// parser below, since bytes there are content, not scheme.
-	schemeStripped := strings.Trim(trimmed, c0ControlOrSpace)
-	lowerURI := strings.ToLower(stripURLWhitespace(schemeStripped))
+	// Browsers strip tab/LF/CR anywhere in a URL while parsing (WHATWG URL
+	// Standard): a scheme split by those bytes — e.g. "java\tscript:alert(1)" —
+	// survives NFC + TrimSpace (which only touch Unicode form and the string's
+	// edges) and evades prefix scheme checks, yet is reassembled to
+	// "javascript:" and executed by every conformant browser. Browsers also
+	// strip leading/trailing C0 control bytes (U+0000–U+001F) and ASCII space
+	// before scheme resolution: TrimSpace covers Unicode whitespace but not
+	// most C0 controls, so "\x01javascript:…" would defeat every HasPrefix
+	// check. normalizeSchemeCandidate applies all of it, spelled once (see its
+	// comment for which intermediate feeds which check).
+	trimmed, schemeStripped, lowerURI := normalizeSchemeCandidate(uri)
 
 	// SECURITY: Reject oversized non-data URIs to bound the work spent parsing a
 	// hostile attribute and to keep sanitization consistent with IsValidURL's
-	// MaxURLLength ceiling. data: URLs are exempt: they have a separate, larger
-	// ceiling (MaxDataURILength) enforced in the data: branch below, and
-	// legitimate base64 images routinely exceed MaxURLLength.
-	if len(uri) > MaxURLLength && !strings.HasPrefix(lowerURI, "data:") {
+	// maxURLLength ceiling. data: URLs are exempt: they have a separate, larger
+	// ceiling (maxDataURILength) enforced in the data: branch below, and
+	// legitimate base64 images routinely exceed maxURLLength.
+	if len(uri) > maxURLLength && !strings.HasPrefix(lowerURI, "data:") {
 		audit.RecordBlockedURL(TruncateAuditURL(uri), "URL exceeds size limit")
 		return false
 	}
@@ -502,7 +478,7 @@ func isSafeURIWithAudit(uri string, audit AuditRecorder) bool {
 	// SECURITY: Check for dangerous schemes with multiple Unicode attack
 	// vectors, via the shared policy tables. Every RecordBlockedURL below
 	// passes TruncateAuditURL(uri): these branches are reached only after
-	// the MaxURLLength gate above, but the data: branch is exempt from that
+	// the maxURLLength gate above, but the data: branch is exempt from that
 	// gate and can carry megabytes, and a future recorder implementation
 	// must never receive an unbounded URL.
 	if s := blockedDangerousPrefix(lowerURI, dangerousSchemePrefixes); s != "" {
@@ -527,7 +503,7 @@ func isSafeURIWithAudit(uri string, audit AuditRecorder) bool {
 	if strings.HasPrefix(lowerURI, "data:") {
 		// Explicitly block SVG data URLs - they can contain JavaScript
 		// This provides defense-in-depth in case SVG tag removal is bypassed.
-		// SVG data URLs are exempt from the MaxURLLength gate above, so this
+		// SVG data URLs are exempt from the maxURLLength gate above, so this
 		// uri can be as large as MaxInputSize — truncate it for the audit log.
 		if strings.Contains(lowerURI, "image/svg+xml") {
 			audit.RecordBlockedURL(TruncateAuditURL(uri), "svg data url")
@@ -548,6 +524,23 @@ func normalizeURIForSecurity(uri string) string {
 	// lookalike Unicode variants (fullwidth, combining marks) cannot disguise
 	// dangerous schemes like javascript:.
 	return norm.NFC.String(uri)
+}
+
+// normalizeSchemeCandidate runs the shared scheme-normalization pipeline —
+// NFC, Unicode-whitespace trim, leading/trailing C0+space strip, tab/LF/CR
+// removal, ASCII lowercase — over uri, returning the intermediate forms both
+// scheme-policy consumers need: trimmed (still C0-edged; fed to the data-URL
+// body parser, where those bytes are content, not scheme) and schemeStripped
+// (fed to the protocol-relative test, whose remainder slicing must not
+// consume disguised controls). The pipeline is spelled once here: per-consumer
+// copies drifted out of sync once already, and a differential test pins the
+// two gates together.
+func normalizeSchemeCandidate(uri string) (trimmed, schemeStripped, lowerURI string) {
+	normalized := normalizeURIForSecurity(uri)
+	trimmed = strings.TrimSpace(normalized)
+	schemeStripped = strings.Trim(trimmed, c0ControlOrSpace)
+	lowerURI = strings.ToLower(stripURLWhitespace(schemeStripped))
+	return trimmed, schemeStripped, lowerURI
 }
 
 // stripURLWhitespace removes the bytes that browsers delete while parsing a
@@ -703,10 +696,9 @@ func containsDangerousScheme(uri string) bool {
 		return containsDangerousSchemeFast(uri)
 	}
 
-	normalized := normalizeURIForSecurity(uri)
-	trimmed := strings.TrimSpace(normalized)
-	schemeStripped := strings.Trim(trimmed, c0ControlOrSpace)
-	lowerURI := strings.ToLower(stripURLWhitespace(schemeStripped))
+	// trimmed is a data-URL-body concern (see normalizeSchemeCandidate); the
+	// scheme policy needs only the stripped and lowered forms.
+	_, schemeStripped, lowerURI := normalizeSchemeCandidate(uri)
 
 	if blockedDangerousPrefix(lowerURI, dangerousSchemePrefixes) != "" {
 		return true
@@ -746,7 +738,7 @@ func isValidDataURLWithAudit(url string, audit AuditRecorder) bool {
 
 	// Enforce maximum data URL size to prevent memory exhaustion
 	// Uses the same limit as IsValidURL for consistency
-	if len(url) > MaxDataURILength {
+	if len(url) > maxDataURILength {
 		audit.RecordBlockedURL(TruncateAuditURL(url), "data URL exceeds size limit")
 		return false
 	}
@@ -779,7 +771,11 @@ func isValidDataURLWithAudit(url string, audit AuditRecorder) bool {
 	// folded base64 — while that gate decides whether the URL may enter
 	// output text, where a raw newline breaks a Markdown link destination. A
 	// data: URL can pass here and still be declined at collection.
-	isBase64 := strings.Contains(mediaPart, ";base64")
+	// The base64 flag is ASCII case-insensitive (RFC 2397 / WHATWG: browsers
+	// accept ";BASE64"), so match it folded: the case-sensitive Contains used
+	// to route ";BASE64" payloads through the wider plain-text charset rules
+	// instead of the strict base64 ones.
+	isBase64 := asciiFoldContains(mediaPart, ";base64")
 	for i := 0; i < len(dataPart); i++ {
 		b := dataPart[i]
 		if isBase64 {
@@ -799,17 +795,28 @@ func isValidDataURLWithAudit(url string, audit AuditRecorder) bool {
 }
 
 // dataURLMediaType extracts the declared media type from the part of a data:
-// URL between "data:" and the first comma: a trailing ";base64" and any other
-// ";parameter" suffix are stripped. ok is false when no explicit media type is
-// declared ("data:,…" or "data:;base64,…") — the sanitizer rejects those, and
-// so must every path sharing its policy. It is the single source of truth for
-// both isValidDataURLWithAudit and IsValidURL so the two gates cannot diverge.
+// URL between "data:" and the first comma: a trailing ";base64" (ASCII
+// case-insensitive, like the flag's only consumer — the browser) and any
+// other ";parameter" suffix are stripped. ok is false when no explicit media
+// type is declared ("data:,…" or "data:;base64,…") — the sanitizer rejects
+// those, and so must every path sharing its policy. It is the single source
+// of truth for both isValidDataURLWithAudit and IsValidURL so the two gates
+// cannot diverge.
 func dataURLMediaType(mediaPart string) (mediaType string, ok bool) {
+	const base64Param = ";base64"
 	if mediaPart == "" {
 		return "", false
 	}
-	if rest, isBase64 := strings.CutSuffix(mediaPart, ";base64"); isBase64 {
-		mediaType = rest
+	if len(mediaPart) >= len(base64Param) &&
+		asciiFoldContains(mediaPart[len(mediaPart)-len(base64Param):], base64Param) {
+		// A trailing (case-insensitive) base64 flag: strip it, leaving the
+		// media type. The former code recovered the type by cutting at the
+		// FIRST ';' — which accepted ";BASE64" (accidentally, via the same
+		// cut) and also accepted multi-parameter forms like
+		// "image/png;x;BASE64" that the lowercase-flag path rejects; cutting
+		// only at a case-insensitive trailing flag puts both flag spellings
+		// on one policy.
+		mediaType = mediaPart[:len(mediaPart)-len(base64Param)]
 	} else if head, _, hasParam := strings.Cut(mediaPart, ";"); hasParam {
 		// An empty head (a leading ';') yields an empty mediaType, rejected by
 		// the ok=false return below (mirrors the sanitizer's empty-MIME

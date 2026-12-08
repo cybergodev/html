@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -335,29 +336,14 @@ func createTempHTMLFiles(t *testing.T, tmpDir string, count int) []string {
 // Package-level batch wrapper boundaries (from the dissolved boundary_test.go)
 // ---------------------------------------------------------------------------
 
-// boundaryTestHTML and writeTempHTML are shared fixtures for the moved
-// package-level wrapper tests across this package (links_test.go,
-// output_test.go, layer_equivalence_test.go). writeTempHTML mirrors
-// testutil.CreateTempHTML.
-const boundaryTestHTML = `<html><head><title>Boundary Test</title></head><body><article><p>Content</p></article></body></html>`
-
-// writeTempHTML writes content to a fresh temp .html file and returns its path.
-func writeTempHTML(t *testing.T, content string) string {
-	t.Helper()
-	p := filepath.Join(t.TempDir(), "test.html")
-	if err := os.WriteFile(p, []byte(content), 0644); err != nil {
-		t.Fatalf("write temp html: %v", err)
-	}
-	return p
-}
-
 // TestPackageLevelBatchWithContext covers the package-level batch WithContext
-// entry points (from boundary_test.go).
+// entry points (from boundary_test.go). The shared fixture lives in
+// internal/testutil (BoundaryTestHTML).
 func TestPackageLevelBatchWithContext(t *testing.T) {
 	t.Parallel()
 
 	t.Run("ExtractBatchWithContext", func(t *testing.T) {
-		inputs := [][]byte{[]byte(boundaryTestHTML), []byte(boundaryTestHTML)}
+		inputs := [][]byte{[]byte(testutil.BoundaryTestHTML), []byte(testutil.BoundaryTestHTML)}
 		br := html.ExtractBatchWithContext(context.Background(), inputs)
 		if br.Failed > 0 {
 			t.Fatalf("unexpected failures: %v", br.Errors)
@@ -372,7 +358,7 @@ func TestPackageLevelBatchWithContext(t *testing.T) {
 		paths := make([]string, 2)
 		for i := range paths {
 			paths[i] = filepath.Join(tmpDir, filepath.Join("file"+string(rune('A'+i))+".html"))
-			_ = os.WriteFile(paths[i], []byte(boundaryTestHTML), 0644)
+			_ = os.WriteFile(paths[i], []byte(testutil.BoundaryTestHTML), 0644)
 		}
 
 		br := html.ExtractBatchFilesWithContext(context.Background(), paths)
@@ -388,7 +374,7 @@ func TestPackageLevelBatchWithContext(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		inputs := [][]byte{[]byte(boundaryTestHTML)}
+		inputs := [][]byte{[]byte(testutil.BoundaryTestHTML)}
 		br := html.ExtractBatchWithContext(ctx, inputs)
 		if br.Cancelled == 0 && br.Failed == 0 {
 			t.Error("expected cancelled or failed items")
@@ -396,25 +382,16 @@ func TestPackageLevelBatchWithContext(t *testing.T) {
 	})
 }
 
-// TestBatchInvalidConfig tests that batch functions handle invalid config
-// via withProcessorBatch's error path (which calls uniformErrorBatch).
-func TestBatchInvalidConfig(t *testing.T) {
+// TestBatchWrapperInvalidConfig tests that the remaining batch wrappers
+// handle invalid config via withProcessorBatch's error path (which calls
+// uniformErrorBatch). The plain ExtractBatch variant is pinned, with typed
+// error assertions per item, by TestExtractBatchInvalidConfigUniformErrors.
+func TestBatchWrapperInvalidConfig(t *testing.T) {
 	t.Parallel()
-
-	t.Run("ExtractBatch with invalid config", func(t *testing.T) {
-		cfg := html.Config{MaxInputSize: -1} // invalid
-		br := html.ExtractBatch([][]byte{[]byte(boundaryTestHTML)}, cfg)
-		if br.Failed != 1 {
-			t.Fatalf("expected 1 failure, got %d", br.Failed)
-		}
-		if br.Errors[0] == nil {
-			t.Fatal("expected error")
-		}
-	})
 
 	t.Run("ExtractBatchWithContext with invalid config", func(t *testing.T) {
 		cfg := html.Config{MaxInputSize: -1}
-		br := html.ExtractBatchWithContext(context.Background(), [][]byte{[]byte(boundaryTestHTML)}, cfg)
+		br := html.ExtractBatchWithContext(context.Background(), [][]byte{[]byte(testutil.BoundaryTestHTML)}, cfg)
 		if br.Failed != 1 {
 			t.Fatalf("expected 1 failure, got %d", br.Failed)
 		}
@@ -437,10 +414,10 @@ func TestBatchInvalidConfig(t *testing.T) {
 	})
 }
 
-// TestPackageLevelBatchFiles_HappyPath covers the package-level
-// ExtractBatchFiles happy path. The processor-method variant is tested above
-// but the convenience wrapper was only tested on its error branch.
-func TestPackageLevelBatchFiles_HappyPath(t *testing.T) {
+// TestPackageLevelBatchFiles covers the package-level ExtractBatchFiles happy
+// path. The processor-method variant is tested above but the convenience
+// wrapper was only tested on its error branch.
+func TestPackageLevelBatchFiles(t *testing.T) {
 	t.Parallel()
 
 	tmpDir := t.TempDir()
@@ -498,5 +475,92 @@ func TestBatchMultipleConfigsRejected(t *testing.T) {
 				t.Errorf("error = %v, want ErrMultipleConfigs", br.Errors[0])
 			}
 		})
+	}
+}
+
+// ============================================================================
+// Invalid-Config Batch Uniformity
+// ============================================================================
+
+// TestExtractBatchInvalidConfigUniformErrors pins the batch dispatcher's
+// config-failure path: a config New() rejects yields a BatchResult whose every
+// item carries the same wrapped config error (uniformErrorBatch), never a
+// partial result set.
+func TestExtractBatchInvalidConfigUniformErrors(t *testing.T) {
+	t.Parallel()
+
+	cfg := html.DefaultConfig()
+	cfg.MaxInputSize = -1 // rejected by Config.Validate
+	docs := [][]byte{
+		[]byte("<html><body><p>one</p></body></html>"),
+		[]byte("<html><body><p>two</p></body></html>"),
+		[]byte("<html><body><p>three</p></body></html>"),
+	}
+
+	br := html.ExtractBatch(docs, cfg)
+	if br.Failed != len(docs) {
+		t.Fatalf("Failed = %d, want %d", br.Failed, len(docs))
+	}
+	if br.Success != 0 {
+		t.Errorf("Success = %d, want 0", br.Success)
+	}
+	for i, err := range br.Errors {
+		if err == nil {
+			t.Errorf("item %d: nil error in failed batch", i)
+			continue
+		}
+		var cfgErr *html.ConfigError
+		if !errors.As(err, &cfgErr) {
+			t.Errorf("item %d: err = %v, want a *ConfigError", i, err)
+		}
+	}
+}
+
+// TestExtractBatchFilesWithContextEmptyBatch pins the empty-batch guard of the
+// file+context dispatcher: zero items short-circuit through prepareBatch to a
+// non-nil, zero-item result.
+func TestExtractBatchFilesWithContextEmptyBatch(t *testing.T) {
+	t.Parallel()
+
+	br := html.ExtractBatchFilesWithContext(context.Background(), []string{})
+	if br == nil {
+		t.Fatal("nil BatchResult for empty batch")
+	}
+	if len(br.Results) != 0 || len(br.Errors) != 0 || br.Success+br.Failed+br.Cancelled != 0 {
+		t.Errorf("empty batch produced entries: %+v", br)
+	}
+}
+
+// TestExtractBatchPartialFailure pins per-item independence under the input
+// cap: an oversize document mid-batch fails alone while its neighbors still
+// produce results, and every slot is accounted for (moved from html_test.go's
+// TestBatchProcessing, whose happy-path rows duplicate TestExtractBatch).
+func TestExtractBatchPartialFailure(t *testing.T) {
+	t.Parallel()
+
+	cfg := html.DefaultConfig()
+	cfg.MaxInputSize = 100
+	cfg.MaxCacheEntries = 10
+	p, err := html.New(cfg)
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	inputs := [][]byte{
+		[]byte(`<html><body><p>Valid</p></body></html>`),
+		[]byte(strings.Repeat("a", 200)), // Too large
+		[]byte(`<html><body><p>Another valid</p></body></html>`),
+	}
+
+	br := p.ExtractBatch(inputs)
+	if br.Failed == 0 {
+		t.Fatal("ExtractBatch() should report the oversize item as failed")
+	}
+	if len(br.Results) != 3 {
+		t.Errorf("Got %d results, want 3", len(br.Results))
+	}
+	if br.Results[0] == nil || br.Results[2] == nil {
+		t.Error("Valid results should not be nil")
 	}
 }

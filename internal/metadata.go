@@ -2,6 +2,7 @@
 // <meta>, canonical link) from a parsed document. It must run BEFORE
 // SanitizeDOM: the sanitizer strips <script> elements, which carry the JSON-LD
 // payloads, and this pass is the only consumer that needs them.
+
 package internal
 
 import (
@@ -94,17 +95,21 @@ func CollectMetadata(doc *html.Node) Metadata {
 			if content == "" {
 				return true
 			}
-			// og:*/article:* come via property=; classic tags via name=.
-			switch strings.ToLower(strings.TrimSpace(attrVal(n, "property"))) {
-			case "og:title":
+			// og:*/article:* come via property=; classic tags via name=. The
+			// canonical-related matches go through the shared isMetaProperty
+			// predicates because links.go's base-URL inference must agree with
+			// this walk — the two copies of the match drifted apart once
+			// already (case-sensitive vs EqualFold, opposite source priority).
+			switch prop := attrVal(n, "property"); {
+			case isMetaProperty(prop, "og:title"):
 				setFirst(&raw.ogTitle, content)
-			case "og:description":
+			case isMetaProperty(prop, "og:description"):
 				setFirst(&raw.ogDescription, content)
-			case "og:site_name":
+			case isMetaProperty(prop, "og:site_name"):
 				setFirst(&raw.ogSiteName, content)
-			case "og:url":
+			case IsOgURLProperty(prop):
 				setFirst(&raw.ogURL, content)
-			case "article:published_time":
+			case isMetaProperty(prop, "article:published_time"):
 				setFirst(&raw.articlePublished, content)
 			default:
 				switch strings.ToLower(strings.TrimSpace(attrVal(n, "name"))) {
@@ -115,7 +120,7 @@ func CollectMetadata(doc *html.Node) Metadata {
 				}
 			}
 		case "link":
-			if strings.EqualFold(strings.TrimSpace(attrVal(n, "rel")), "canonical") {
+			if IsCanonicalRel(attrVal(n, "rel")) {
 				setFirst(&raw.canonicalLink, strings.TrimSpace(attrVal(n, "href")))
 			}
 		}
@@ -136,6 +141,32 @@ func attrVal(n *html.Node, key string) string {
 	}
 	return ""
 }
+
+// isMetaProperty reports whether a property/rel attribute value names the
+// given declaration, ASCII-case-insensitively with surrounding whitespace
+// tolerated — the attribute-value normalization the HTML spec leaves to
+// consumers. It is spelled once so CollectMetadata and the root package's
+// base-URL inference cannot drift apart again (their previous copies
+// disagreed on case sensitivity and source priority).
+func isMetaProperty(val, name string) bool {
+	return strings.EqualFold(strings.TrimSpace(val), name)
+}
+
+// IsOgURLProperty reports whether the meta property attribute denotes og:url.
+// Exported because links.go's base-URL inference shares this match — and the
+// canonical source ladder it belongs to — with CollectMetadata.
+func IsOgURLProperty(val string) bool { return isMetaProperty(val, "og:url") }
+
+// IsCanonicalProperty reports whether the meta property attribute denotes the
+// nonstandard property="canonical" declaration. Exported for links.go's
+// base-URL inference only: CollectMetadata deliberately does not treat it as
+// a CanonicalURL source (the resolve ladder is link rel=canonical > og:url).
+func IsCanonicalProperty(val string) bool { return isMetaProperty(val, "canonical") }
+
+// IsCanonicalRel reports whether the link rel attribute denotes
+// rel="canonical". Exported because links.go's base-URL inference shares this
+// match with CollectMetadata.
+func IsCanonicalRel(val string) bool { return isMetaProperty(val, "canonical") }
 
 // scriptText concatenates the text children of a script element, reading at
 // most limit bytes. Parsers put script bodies in a single text node; the loop

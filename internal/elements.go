@@ -145,6 +145,25 @@ func IsRawTextElement(tag string) bool {
 	return false
 }
 
+// ExtractionSkipTag reports whether the tag's subtree is excluded from
+// extracted main content: a <template> fragment (inert by definition),
+// embedded SVG/MathML (browser-visible, but not main-content prose —
+// svg <text> is a label and svg <a> is chrome, and the scorer has skipped
+// these subtrees all along via metricsSkipTags), or <head>/<title> document
+// metadata. It is the content-mode subtree skip shared by the text pass
+// (extractTextWithStructure), the image/link collector, the table token
+// emitter, the plain-path cell/caption text (GetVisibleTextContent), and the
+// scoring metric fold (metricsSkipTags), so all five observe the same node
+// set and neither the scoring invariant nor the [LINK:n]/[IMAGE:n] position
+// lockstep depends on SanitizeDOM having removed these tags.
+func ExtractionSkipTag(tag string) bool {
+	switch tag {
+	case "template", "svg", "math", "head", "title":
+		return true
+	}
+	return false
+}
+
 // hardNonContent reports whether tag is categorically non-content and must be
 // skipped on every extraction/scoring walk regardless of position: raw-text and
 // embedding elements plus <nav>. <nav> stays hard even though it can nest inside
@@ -194,7 +213,7 @@ func hasPrimaryContentClassToken(node *html.Node) bool {
 		}
 		lowerVal := strings.ToLower(attr.Val)
 		for _, token := range primaryContentClassTokens {
-			if hasWordBoundary(lowerVal, token, boundaryStandard) {
+			if hasWordBoundary(lowerVal, token) {
 				return true
 			}
 		}
@@ -204,7 +223,7 @@ func hasPrimaryContentClassToken(node *html.Node) bool {
 
 // isPositiveContentContainer reports whether node is a non-semantic element
 // whose class/id carries a primary-content token. It is the div-based analogue
-// of isPrimaryContentContainer: semantic tags and ARIA roles are checked there;
+// of IsPrimaryContentContainer: semantic tags and ARIA roles are checked there;
 // class tokens are checked here so insidePrimaryContent can stop at the right
 // wrapper.
 func isPositiveContentContainer(node *html.Node) bool {
@@ -226,7 +245,7 @@ func insidePrimaryContent(node *html.Node) bool {
 		if hardNonContent(p.Data) || isSoftLandmark(p.Data) {
 			return false
 		}
-		if isPrimaryContentContainer(p) || isPositiveContentContainer(p) {
+		if IsPrimaryContentContainer(p) || isPositiveContentContainer(p) {
 			return true
 		}
 	}

@@ -1,4 +1,5 @@
 // pool.go provides pooled resources for memory allocation optimization.
+
 package internal
 
 import (
@@ -37,8 +38,9 @@ var poolDebug atomic.Bool
 
 // poolSecureClear enables secure clearing of pooled objects before reuse.
 // When enabled, buffers are zeroed before being returned to the pool,
-// preventing potential data leakage from previous uses.
-// This has a performance cost and is intended for security-sensitive environments.
+// preventing potential data leakage from previous uses. This has a
+// performance cost and is intended for security-sensitive environments;
+// library consumers enable it through Config.SecurePoolClear.
 var poolSecureClear atomic.Bool
 
 // poolLogger is an optional logger for pool corruption warnings.
@@ -63,13 +65,25 @@ func SetPoolDebug(enabled bool, logger func(format string, args ...any)) {
 // When enabled, buffers are zeroed before being returned to the pool,
 // preventing potential data leakage from previous uses.
 //
-// SECURITY: Enable this in security-sensitive environments where data
-// isolation between operations is required.
+// Library consumers enable this through Config.SecurePoolClear (applied by
+// New); the flag is process-global. Extracted results are ordinary Go strings
+// and are not zeroed, and buffers above the pool size caps are dropped
+// unzeroed rather than cleared.
+//
+// SECURITY: For environments where data isolation between operations is
+// required.
 //
 // Performance: This option adds ~5-10% overhead to pool operations.
 // Note: This is an internal API and may change without notice.
 func SetPoolSecureClear(enabled bool) {
 	poolSecureClear.Store(enabled)
+}
+
+// PoolSecureClearEnabled reports whether pool secure clearing is enabled.
+// Test seam for the Config.SecurePoolClear wiring; pool internals read the
+// flag directly.
+func PoolSecureClearEnabled() bool {
+	return poolSecureClear.Load()
 }
 
 // logPoolCorruption logs a pool corruption warning if debugging is enabled.
@@ -284,7 +298,10 @@ var nodeSlicePool = sync.Pool{
 }
 
 // GetNodeSlice gets a node slice from the pool.
-// The returned slice has zero length but retained capacity.
+// The returned slice has zero length but retained capacity. The Get-side
+// reset enforces that contract defensively (matching SlicePool.Get), so a
+// future borrower that skips PutNodeSlice cannot hand a stale, non-empty
+// slice to the next caller.
 // Call PutNodeSlice when done to return it to the pool.
 func GetNodeSlice() *[]*html.Node {
 	v := nodeSlicePool.Get()
@@ -294,6 +311,7 @@ func GetNodeSlice() *[]*html.Node {
 		newS := make([]*html.Node, 0, 64)
 		return &newS
 	}
+	*s = (*s)[:0]
 	return s
 }
 
@@ -301,8 +319,13 @@ func GetNodeSlice() *[]*html.Node {
 // The slice is reset to zero length before being returned.
 // It is safe to call PutNodeSlice with a nil pointer (no-op).
 //
-// SECURITY: When poolSecureClear is enabled, the slice is zeroed
-// before being returned to prevent potential pointer leakage.
+// SECURITY: The entire backing array is always zeroed, not just len: stale
+// *html.Node pointers left in the capacity-retained region keep the GC from
+// reclaiming entire parsed DOM documents for as long as the slice sits in
+// the pool, so this is memory hygiene by default, not an opt-in. This
+// subsumes the secure-clear guarantee for node slices; byte buffers keep the
+// SecurePoolClear gate because their payloads are user data, not pointers
+// the GC would pin.
 func PutNodeSlice(s *[]*html.Node) {
 	if s == nil {
 		return
@@ -312,16 +335,7 @@ func PutNodeSlice(s *[]*html.Node) {
 	if cap(*s) > maxPooledNodeSliceCap {
 		return
 	}
-	// SECURITY: Optionally clear node pointers to prevent potential
-	// stale pointer access or information leakage. Clear the whole capacity,
-	// not just len(*s): both borrowers return the slice at length zero on
-	// natural completion, so a len-bounded loop cleared nothing while stale
-	// *html.Node pointers stayed in the capacity-retained region — pinning
-	// entire parsed DOM documents in memory for as long as the slice sits in
-	// the pool. Mirrors PutByteBuf's cap-wide clear.
-	if poolSecureClear.Load() {
-		clear((*s)[:cap(*s)])
-	}
+	clear((*s)[:cap(*s)])
 	*s = (*s)[:0]
 	nodeSlicePool.Put(s)
 }

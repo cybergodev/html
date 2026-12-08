@@ -1,6 +1,9 @@
-// html_table_test.go - table rendering tests (formats, column widths, alignment, markdown).
-
 package html_test
+
+// table_format_test.go — black-box tests for table rendering in the Extract
+// output formats: TableFormat config modes (markdown/html/none), column
+// width behavior, alignment preservation, and markdown edge cases. Split out
+// of output_test.go, whose subject is the Markdown/JSON output wrappers.
 
 import (
 	"strings"
@@ -8,6 +11,12 @@ import (
 
 	"github.com/cybergodev/html"
 )
+
+// ============================================================================
+// Table Rendering Suite (merged from html_table_test.go; the weaker of the
+// duplicated width+alignment subtests and of the nested-markup subtests were
+// dropped in favor of their strictly stronger siblings)
+// ============================================================================
 
 func TestTableFormats(t *testing.T) {
 	t.Parallel()
@@ -262,46 +271,6 @@ func TestTableColumnWidths(t *testing.T) {
 		}
 		if !strings.Contains(result.Text, "width:200px") {
 			t.Error("HTML table should preserve width=200px")
-		}
-	})
-
-	t.Run("html table combines width with alignment", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<table>
-					<tr>
-						<th style="width:30%; text-align:left">Name</th>
-						<th style="width:70%; text-align:right">Value</th>
-					</tr>
-					<tr>
-						<td>Item 1</td>
-						<td>100</td>
-					</tr>
-				</table>
-			</body></html>
-		`
-
-		cfg := html.DefaultConfig()
-		cfg.TableFormat = "html"
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		// Check that both width and alignment are preserved in the same style attribute
-		if !strings.Contains(result.Text, "width:30%") {
-			t.Error("HTML table should preserve width")
-		}
-		if !strings.Contains(result.Text, "text-align:left") {
-			t.Error("HTML table should preserve alignment")
-		}
-		// Check they are in the same style attribute with semicolon separator
-		if !strings.Contains(result.Text, "text-align:left;") && !strings.Contains(result.Text, ";text-align:left") {
-			if !strings.Contains(result.Text, "width:30%;") && !strings.Contains(result.Text, ";width:30%") {
-				t.Error("Width and alignment should be in same style attribute separated by semicolon")
-			}
 		}
 	})
 
@@ -821,35 +790,6 @@ func TestTableMarkdownFormat(t *testing.T) {
 		// Should handle uneven rows gracefully
 		if !strings.Contains(result.Text, "A") || !strings.Contains(result.Text, "D") || !strings.Contains(result.Text, "F") {
 			t.Error("Should extract all cells from uneven table")
-		}
-	})
-
-	t.Run("nested elements in table cells", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<table>
-					<tr>
-						<td><strong>Bold</strong> text</td>
-						<td><a href="/link">Link</a></td>
-					</tr>
-				</table>
-			</body></html>
-		`
-
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		// Should extract text from nested elements
-		if !strings.Contains(result.Text, "Bold") {
-			t.Error("Should extract text from strong tag")
-		}
-		if !strings.Contains(result.Text, "Link") {
-			t.Error("Should extract text from anchor tag")
 		}
 	})
 }

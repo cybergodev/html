@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/cybergodev/html"
 )
@@ -43,13 +45,19 @@ func main() {
 	}
 	defer func() { _ = processor.Close() }()
 
+	// One shared context for the context-aware reads below (section 1 and the
+	// file batch); sections 2-4 deliberately use the plain forms to surface
+	// their error types.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
 	// ============================================================
 	// 1. Files inside the sandbox
 	// ============================================================
 	fmt.Println("1. Files inside the sandbox")
 	fmt.Println("---------------------------")
 	for _, path := range []string{insideA, insideB} {
-		r, err := processor.ExtractFromFile(path)
+		r, err := processor.ExtractFromFileWithContext(ctx, path)
 		if err != nil {
 			fmt.Printf("  %s: ERROR %v\n", filepath.Base(path), err)
 			continue
@@ -118,7 +126,11 @@ func main() {
 	// ============================================================
 	fmt.Println("5. Batch files")
 	fmt.Println("--------------")
-	batch := processor.ExtractBatchFiles([]string{
+
+	// The context-aware file-batch form, on the same context as section 1;
+	// cancellation semantics match the bytes-based ExtractBatchWithContext
+	// (see 04_performance/05_http_integration).
+	batch := processor.ExtractBatchFilesWithContext(ctx, []string{
 		insideA, insideB, // ok
 		outside,                             // refused
 		filepath.Join(base, "missing.html"), // not found

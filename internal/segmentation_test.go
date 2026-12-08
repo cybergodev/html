@@ -2,6 +2,7 @@ package internal
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/net/html"
@@ -289,5 +290,39 @@ func TestSegmentPageFallbackFindArticleAncestor(t *testing.T) {
 	want := []string{SectionNavigation, SectionMain, SectionMain}
 	if got := kindsOf(specs); !slices.Equal(got, want) {
 		t.Fatalf("kinds = %v, want %v (article fragments under the wrapper must be main)", got, want)
+	}
+}
+
+// TestSegmentPageDeepWrapperChain pins landmark discovery through a deep
+// wrapper chain. collectSections descends level by level, and the landmark
+// index must keep the total work linear in the document size: before the
+// index, every level re-descended the entire remaining chain, making a
+// D-deep chain over an N-node document cost O(N*D) element visits
+// (D up to MaxDepth=500, i.e. minutes of CPU on a large input).
+func TestSegmentPageDeepWrapperChain(t *testing.T) {
+	t.Parallel()
+
+	const depth = 300
+	var sb strings.Builder
+	sb.WriteString("<html><body>")
+	for range depth {
+		sb.WriteString(`<div class="wrap">`)
+	}
+	sb.WriteString(`<nav><a href="/x">link</a></nav><p>Article prose below the landmark.</p>`)
+	for range depth {
+		sb.WriteString(`</div>`)
+	}
+	sb.WriteString("</body></html>")
+
+	doc, err := parseHTML(sb.String())
+	if err != nil {
+		t.Fatalf("parseHTML: %v", err)
+	}
+	specs := SegmentPage(doc, nil)
+	if countKind(specs, SectionNavigation) != 1 {
+		t.Fatalf("deep chain: navigation landmark not found exactly once; kinds = %v", kindsOf(specs))
+	}
+	if countKind(specs, SectionMain) != 1 {
+		t.Fatalf("deep chain: main content not classified; kinds = %v", kindsOf(specs))
 	}
 }

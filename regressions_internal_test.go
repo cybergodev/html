@@ -1076,30 +1076,11 @@ func TestConcurrentExtractResultOwnership(t *testing.T) {
 // Cache-key quality — every byte region participates in the key
 // ---------------------------------------------------------------------------
 
-// TestCacheKeyDistinguishesUnsampledMiddle pins the property the old sampling
-// scheme violated: changing bytes anywhere in a large document must produce a
-// different key.
-func TestCacheKeyDistinguishesUnsampledMiddle(t *testing.T) {
-	p, err := New(DefaultConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = p.Close() }()
-
-	const size = 150000
-	base := []byte(strings.Repeat("a", size))
-	// 80000 sits between the old scheme's sampled windows (0..819,
-	// ~37.5KB, ~75KB, ~112.5KB, and the tail).
-	mutated := append([]byte(nil), base...)
-	copy(mutated[80000:], "ZZZZ")
-
-	if p.generateCacheKey(base) == p.generateCacheKey(mutated) {
-		t.Fatal("cache key is blind to bytes in the document middle")
-	}
-}
-
 // TestCacheKeyEveryRegion participates in the key: flipping a marker across
-// the whole document must change the key at every position.
+// the whole document must change the key at every position. (Subsumes the
+// former TestCacheKeyDistinguishesUnsampledMiddle: its historical offset
+// 80000 is one of the swept positions, so the old sampling scheme's blind
+// middle is covered by this sweep too.)
 func TestCacheKeyEveryRegion(t *testing.T) {
 	p, err := New(DefaultConfig())
 	if err != nil {

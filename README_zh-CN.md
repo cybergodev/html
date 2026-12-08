@@ -133,7 +133,7 @@ func main() {
 
 ### 2️⃣ Processor 使用（推荐用于多次提取）
 
-需要反复提取时请创建 Processor —— 调用之间的结果会被缓存（包级函数运行在禁用缓存的一次性 Processor 上）：
+需要反复提取时请创建 Processor —— 调用之间的结果会被缓存（包级函数在禁用缓存的状态下运行）：
 
 ```go
 package main
@@ -186,11 +186,11 @@ func main() {
 
     // 从 DefaultConfig 开始并自定义
     config := html.DefaultConfig()
-    config.PreserveVideos = false       // 跳过视频
-    config.PreserveAudios = false       // 跳过音频
-    config.InlineImageFormat = "none"   // 选项: "none", "markdown", "html", "placeholder"
-    config.InlineLinkFormat = "none"    // 选项: "none", "markdown", "html"
-    config.TableFormat = "markdown"     // 选项: "markdown", "html"
+    config.PreserveVideos = false            // 跳过视频
+    config.PreserveAudios = false            // 跳过音频
+    config.InlineImageFormat = "placeholder" // 文本中以 [IMAGE:n] 占位（选项: "none", "markdown", "html", "placeholder"）
+    config.InlineLinkFormat = "markdown"     // 链接渲染为 [文字](URL)（选项: "none", "markdown", "html"）
+    config.TableFormat = "markdown"          // 表格渲染为 Markdown（选项: "markdown", "html"）
 
     processor, _ := html.New(config)
     defer processor.Close()
@@ -393,7 +393,7 @@ processor.ResetStatistics()
 ```
 
 > 缓存与统计仅存在于 `Processor` 上。包级便捷函数（`html.Extract`、
-> `html.ExtractToMarkdown` 等）运行在禁用缓存的一次性 Processor 上 ——
+> `html.ExtractToMarkdown` 等）在禁用缓存的状态下运行 ——
 > 需要缓存请通过 `New` 创建 `Processor`。
 
 ---
@@ -666,14 +666,15 @@ type Config struct {
     MaxDepth           int         // 最大 HTML 嵌套深度（默认：500）
     AllowedBaseDir     string      // 限制文件读取到此目录（默认：空 = 不限制）
     Audit              AuditConfig // 安全审计日志
+    SecurePoolClear    bool        // 文档之间清零池化临时缓冲区（默认：false；高安全配置：true）
 
     // === 内容提取 ===
     ExtractArticle  bool // 启用文章检测（默认：true）
     ExtractMetadata bool // 收集作者/发布时间/描述/站点名/规范链接元数据（默认：true）
     PreserveImages  bool // 提取图片（默认：true）
-    PreserveLinks  bool  // 提取链接（默认：true）
-    PreserveVideos bool  // 提取视频（默认：true）
-    PreserveAudios bool  // 提取音频（默认：true）
+    PreserveLinks   bool // 提取链接（默认：true）
+    PreserveVideos  bool // 提取视频（默认：true）
+    PreserveAudios  bool // 提取音频（默认：true）
 
     // === 输出格式 ===
     InlineImageFormat string // "none", "markdown", "html", "placeholder"
@@ -725,6 +726,7 @@ type Config struct {
 | ProcessingTimeout | 30s | 10s |
 | MaxDepth | 500 | 100 |
 | Audit | 禁用 | 启用 |
+| SecurePoolClear | false | true |
 
 > **超大文档工作负载**:`ProcessingTimeout` 是墙钟截止时间,不是 CPU 时间。若你有意处理超大文档(数万节点以上)且处于 CPU 争抢环境——批量流水线、容器 CPU 限额、开启 race 插桩的测试构建——合法工作可能超出 30s 默认值,表现为 `ErrProcessingTimeout`。请按预期最大文档规模设定该值;若输入规模已由 `MaxInputSize` 约束,也可设为 `0` 关闭看门狗。
 
@@ -744,6 +746,7 @@ type Config struct {
 - **超时保护**：`ProcessingTimeout` 防止格式错误输入导致挂起
 - **路径遍历防护**：`ExtractFromFile` 验证文件路径
 - **基目录锁定**：`AllowedBaseDir` 将文件读取限制在受信任的目录内
+- **池化临时缓冲清理**：`SecurePoolClear` 在缓冲区复用前将其清零（由 `HighSecurityConfig` 启用）
 
 ### Data URL 安全
 - **允许**：`data:image/{gif,jpeg,jpg,png,webp,bmp,x-icon,vnd.microsoft.icon,avif,apng}`、`data:font/{woff,woff2,ttf,otf}`、`data:application/pdf`（及 `application/font-woff`、`application/font-woff2` 别名）
@@ -835,7 +838,7 @@ go run ./examples/01_quick_start/
 
 ## 🔄 兼容性
 
-本库内部使用 `golang.org/x/net/html` 进行 HTML 解析，但**不**重新导出其类型或函数。它不是 `golang.org/x/net/html` 的直接替代品，而是提供更高级的内容提取 API。
+本库内部使用 `golang.org/x/net/html` 进行 HTML 解析，但**不**重新导出其类型或函数。它不是 `golang.org/x/net/html` 的直接替代品，而是提供更高级的内容提取 API。完整的 API 与行为参考见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
 
 ```go
 import "github.com/cybergodev/html"
@@ -990,7 +993,7 @@ if err != nil {
     case errors.Is(err, html.ErrBatchTooLarge):
         // 批处理超过 10,000 项
     case errors.Is(err, html.ErrTooManyConcurrentOps):
-        // 并发的一次性(包级)操作过多
+        // 并发活跃的超时看门狗过多（任何启用超时的提取路径）
     }
 }
 ```

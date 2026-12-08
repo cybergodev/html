@@ -133,7 +133,7 @@ func main() {
 
 ### 2️⃣ Processor Usage (Recommended for Multiple Extractions)
 
-For repeated extractions, create a Processor — results are cached between calls (package-level functions run on one-shot processors with caching disabled):
+For repeated extractions, create a Processor — results are cached between calls (package-level functions run with caching disabled):
 
 ```go
 package main
@@ -186,11 +186,11 @@ func main() {
 
     // Start from DefaultConfig and customize
     config := html.DefaultConfig()
-    config.PreserveVideos = false       // Skip videos
-    config.PreserveAudios = false       // Skip audio
-    config.InlineImageFormat = "none"   // Options: "none", "markdown", "html", "placeholder"
-    config.InlineLinkFormat = "none"    // Options: "none", "markdown", "html"
-    config.TableFormat = "markdown"     // Options: "markdown", "html"
+    config.PreserveVideos = false            // Skip videos
+    config.PreserveAudios = false            // Skip audio
+    config.InlineImageFormat = "placeholder" // Emit [IMAGE:n] markers in text ("none", "markdown", "html", "placeholder")
+    config.InlineLinkFormat = "markdown"     // Render links as [text](URL) ("none", "markdown", "html")
+    config.TableFormat = "markdown"          // Render tables as Markdown ("markdown", "html")
 
     processor, _ := html.New(config)
     defer processor.Close()
@@ -394,9 +394,8 @@ processor.ResetStatistics()
 ```
 
 > The cache and statistics exist only on a `Processor`. Package-level convenience
-> functions (`html.Extract`, `html.ExtractToMarkdown`, …) run on one-shot
-> processors with caching disabled — create a `Processor` via `New` to use the
-> cache.
+> functions (`html.Extract`, `html.ExtractToMarkdown`, …) run with caching
+> disabled — create a `Processor` via `New` to use the cache.
 
 ---
 
@@ -668,14 +667,15 @@ type Config struct {
     MaxDepth           int         // Max HTML nesting depth (default: 500)
     AllowedBaseDir     string      // Restrict file reads to this directory (default: empty = unrestricted)
     Audit              AuditConfig // Security audit logging
+    SecurePoolClear    bool        // Zero pooled scratch buffers between documents (default: false; High Security: true)
 
     // === Content Extraction ===
     ExtractArticle  bool // Enable article detection (default: true)
     ExtractMetadata bool // Collect author/published/description/site name/canonical URL metadata (default: true)
     PreserveImages  bool // Extract images (default: true)
-    PreserveLinks  bool // Extract links (default: true)
-    PreserveVideos bool // Extract videos (default: true)
-    PreserveAudios bool // Extract audios (default: true)
+    PreserveLinks   bool // Extract links (default: true)
+    PreserveVideos  bool // Extract videos (default: true)
+    PreserveAudios  bool // Extract audios (default: true)
 
     // === Output Formats ===
     InlineImageFormat string // "none", "markdown", "html", "placeholder"
@@ -727,6 +727,7 @@ type Config struct {
 | ProcessingTimeout | 30s | 10s |
 | MaxDepth | 500 | 100 |
 | Audit | Disabled | Enabled |
+| SecurePoolClear | false | true |
 
 > **Large-document workloads**: `ProcessingTimeout` is a wall-clock deadline, not CPU time. If you intentionally process very large documents (tens of thousands of nodes) under CPU pressure — batch pipelines, container CPU limits, race-instrumented test builds — legitimate work can outlast the 30s default and surface as `ErrProcessingTimeout`. Size the value to your largest expected document, or set `0` to disable the watchdog when input size is already bounded by `MaxInputSize`.
 
@@ -746,6 +747,7 @@ type Config struct {
 - **Timeout Protection**: `ProcessingTimeout` prevents hanging
 - **Path Traversal Protection**: `ExtractFromFile` validates file paths
 - **Base Directory Lock**: `AllowedBaseDir` confines file reads to a trusted directory
+- **Pool Scratch Clearing**: `SecurePoolClear` zeroes pooled document buffers before reuse (enabled by `HighSecurityConfig`)
 
 ### Data URL Security
 - **Allowed**: `data:image/{gif,jpeg,jpg,png,webp,bmp,x-icon,vnd.microsoft.icon,avif,apng}`, `data:font/{woff,woff2,ttf,otf}`, `data:application/pdf` (and `application/font-woff`, `application/font-woff2` aliases)
@@ -837,7 +839,7 @@ go run ./examples/01_quick_start/
 
 ## 🔄 Compatibility
 
-This library uses `golang.org/x/net/html` internally but does **not** re-export its types or functions. It is not a drop-in replacement for `golang.org/x/net/html`. Instead, it provides a higher-level API focused on content extraction.
+This library uses `golang.org/x/net/html` internally but does **not** re-export its types or functions. It is not a drop-in replacement for `golang.org/x/net/html`. Instead, it provides a higher-level API focused on content extraction. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the complete API and behavior reference.
 
 ```go
 import "github.com/cybergodev/html"
@@ -1002,7 +1004,7 @@ if err != nil {
     case errors.Is(err, html.ErrBatchTooLarge):
         // Batch exceeds 10,000 items
     case errors.Is(err, html.ErrTooManyConcurrentOps):
-        // Too many concurrent one-shot (package-level) operations
+        // Too many concurrently active timeout watchdogs (any timed extraction)
     }
 }
 ```

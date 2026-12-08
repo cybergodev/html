@@ -141,6 +141,10 @@ func main() {
 	fmt.Println("Render() over Main+Aside only:")
 	fmt.Println(strings.TrimRight(contentOnly.Render(), "\n"))
 
+	// RenderText() flattens the same subset link-free (no [text](URL) constructs).
+	fmt.Printf("\nRenderText() over the same subset: %d bytes (Render: %d bytes)\n",
+		len(contentOnly.RenderText()), len(contentOnly.Render()))
+
 	// ============================================================
 	// 3. Link style is config-selected: "html" keeps <a> anchors
 	// ============================================================

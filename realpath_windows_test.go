@@ -27,6 +27,9 @@ func TestNormalizeWindowsPath(t *testing.T) {
 		{"unc prefix becomes share path", `\\?\UNC\server\share\file.html`, `\\server\share\file.html`},
 		{"plain path cleaned unchanged", `C:\Users\test\..\test\file.html`, `C:\Users\test\file.html`},
 		{"already plain path", `C:\a\b.html`, `C:\a\b.html`},
+		{"empty string cleans to dot", ``, `.`},
+		{"lowercase drive letter", `c:\a\b.html`, `c:\a\b.html`},
+		{"trailing separator dropped", `C:\a\b\`, `C:\a\b`},
 	}
 
 	for _, tt := range tests {

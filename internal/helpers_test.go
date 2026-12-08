@@ -1,10 +1,13 @@
 package internal
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"golang.org/x/net/html"
+
+	"github.com/cybergodev/html/internal/table"
 )
 
 func TestWalkNodes(t *testing.T) {
@@ -351,106 +354,8 @@ func TestIsExternalURL(t *testing.T) {
 	}
 }
 
-func TestSelectBestCandidate(t *testing.T) {
-	t.Parallel()
-
-	doc, _ := html.Parse(strings.NewReader(`<html><body><div id="a"></div><div id="b"></div></body></html>`))
-
-	var nodeA, nodeB *html.Node
-	WalkNodes(doc, func(n *html.Node) bool {
-		if n.Type == html.ElementNode && n.Data == "div" {
-			for _, attr := range n.Attr {
-				if attr.Key == "id" && attr.Val == "a" {
-					nodeA = n
-				} else if attr.Key == "id" && attr.Val == "b" {
-					nodeB = n
-				}
-			}
-		}
-		return true
-	})
-
-	tests := []struct {
-		name       string
-		candidates map[*html.Node]int
-		wantNil    bool
-	}{
-		{
-			name:       "empty candidates",
-			candidates: map[*html.Node]int{},
-			wantNil:    true,
-		},
-		{
-			name: "single candidate",
-			candidates: map[*html.Node]int{
-				nodeA: 100,
-			},
-			wantNil: false,
-		},
-		{
-			name: "multiple candidates",
-			candidates: map[*html.Node]int{
-				nodeA: 100,
-				nodeB: 200,
-			},
-			wantNil: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := SelectBestCandidate(tt.candidates)
-
-			if tt.wantNil && result != nil {
-				t.Error("SelectBestCandidate() should return nil for empty candidates")
-			}
-			if !tt.wantNil && result == nil {
-				t.Error("SelectBestCandidate() should return non-nil")
-			}
-		})
-	}
-}
-
 // Tests for non-breaking space handling in helper functions
 // These tests verify that &nbsp;, &#160;, and &#xa0; are properly converted to regular spaces
-
-func TestCalculateContentDensityWithNbsp(t *testing.T) {
-	t.Parallel()
-
-	testCases := []struct {
-		name        string
-		html        string
-		minExpected float64
-		description string
-	}{
-		{
-			name:        "Pure text with nbsp",
-			html:        "<p>Hello&nbsp;World</p>",
-			minExpected: 0.2, // Reasonable text density
-			description: "Should have reasonable text density",
-		},
-		{
-			name:        "Text with tags and nbsp",
-			html:        `<div><p>Hello&nbsp;World</p><p>Test&nbsp;Content</p></div>`,
-			minExpected: 0.3, // Good text density
-			description: "Should have good text density",
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			doc, err := html.Parse(strings.NewReader(tc.html))
-			if err != nil {
-				t.Fatalf("Failed to parse HTML: %v", err)
-			}
-
-			result := CalculateContentDensity(doc)
-			if result < tc.minExpected {
-				t.Errorf("%s: CalculateContentDensity() = %f, want >= %f", tc.description, result, tc.minExpected)
-			}
-		})
-	}
-}
 
 func BenchmarkGetTextContent(b *testing.B) {
 	doc, _ := html.Parse(strings.NewReader(`<html><body><p>Hello World</p><p>More text</p></body></html>`))
@@ -526,22 +431,31 @@ func TestIsValidURL(t *testing.T) {
 		{"URL with double quote", "http://example.com\"onclick", false},
 
 		// Edge cases
-		{"very long URL over limit", strings.Repeat("a", MaxURLLength+1), false},
-		{"URL at max length", strings.Repeat("a", MaxURLLength), true},
-		{"data URL too long", "data:text/plain;base64," + strings.Repeat("A", MaxDataURILength+1), false},
+		{"very long URL over limit", strings.Repeat("a", maxURLLength+1), false},
+		{"URL at max length", strings.Repeat("a", maxURLLength), true},
+		{"data URL too long", "data:text/plain;base64," + strings.Repeat("A", maxDataURILength+1), false},
 		{"data URL with invalid char", "data:text/plain;base64,\x00invalid", false},
-		// data: URLs are exempt from the flat MaxURLLength gate and bounded by
-		// MaxDataURILength instead (C-2): a base64 image between the two
+		// data: URLs are exempt from the flat maxURLLength gate and bounded by
+		// maxDataURILength instead (C-2): a base64 image between the two
 		// ceilings is valid — before the exemption every real inline image
 		// died at the gate while the DOM sanitizer kept it.
-		{"data URL above MaxURLLength within MaxDataURILength", "data:image/png;base64," + strings.Repeat("A", MaxURLLength), true},
+		{"data URL above maxURLLength within maxDataURILength", "data:image/png;base64," + strings.Repeat("A", maxURLLength), true},
 		// The ceiling itself is inclusive (the +1 row above pins the reject
 		// side of the same boundary).
-		{"data URL at exactly MaxDataURILength", "data:image/png;base64," + strings.Repeat("A", MaxDataURILength-22), true},
+		{"data URL at exactly maxDataURILength", "data:image/png;base64," + strings.Repeat("A", maxDataURILength-22), true},
 
 		// Path traversal
 		{"path traversal /../", "/../etc/passwd", false},
 		{"path traversal ././", "././etc/passwd", false},
+		// The backslash spellings: the '/' branch rejected them while the '.'
+		// branch accepted "..\..." (one traversal intent, two answers).
+		{"path traversal ../ backslash", "..\\etc\\passwd", false},
+		{"path traversal .\\..\\ backslash", ".\\..\\etc\\passwd", false},
+		// Current-directory backslash form stays accepted, mirroring "./file".
+		{"current dir .\\file", ".\\file.html", true},
+		// The '/' branch's pre-existing rule also rejects "/./…" (url[2]=='/');
+		// pinned here so widening either branch is a conscious change.
+		{"current dir /./file", "/./file.html", false},
 		{"protocol relative dangerous", "//javascript:alert(1)", false},
 		{"protocol relative vbscript", "//vbscript:alert(1)", false},
 		{"protocol relative file", "//file:///etc/passwd", false},
@@ -831,37 +745,29 @@ func TestGetTextContentSkipsScriptStyle(t *testing.T) {
 	}
 }
 
-// TestIsBoundaryChar pins the two boundary character sets at their edges: the
-// digits-included standard set (menu3 must still match the "menu" pattern) and
-// the CSS-specific set, plus the unrecognized-set default.
+// TestIsBoundaryChar pins the boundary character set at its edges — the
+// digits-included set (menu3 must still match the "menu" pattern).
 func TestIsBoundaryChar(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name string
 		c    byte
-		set  boundaryCharSet
 		want bool
 	}{
-		{"standard hyphen", '-', boundaryStandard, true},
-		{"standard underscore", '_', boundaryStandard, true},
-		{"standard space", ' ', boundaryStandard, true},
-		{"standard tab", '\t', boundaryStandard, true},
-		{"standard digit", '3', boundaryStandard, true},
-		{"standard letter is not a boundary", 'a', boundaryStandard, false},
-		{"css semicolon", ';', boundaryCSS, true},
-		{"css colon", ':', boundaryCSS, true},
-		{"css brace open", '{', boundaryCSS, true},
-		{"css quote", '"', boundaryCSS, true},
-		{"css hyphen is not a css boundary", '-', boundaryCSS, false},
-		{"unknown set defaults to false", '-', boundaryCharSet(99), false},
+		{"standard hyphen", '-', true},
+		{"standard underscore", '_', true},
+		{"standard space", ' ', true},
+		{"standard tab", '\t', true},
+		{"standard digit", '3', true},
+		{"standard letter is not a boundary", 'a', false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			if got := isBoundaryChar(tt.c, tt.set); got != tt.want {
-				t.Errorf("isBoundaryChar(%q, %d) = %v, want %v", tt.c, tt.set, got, tt.want)
+			if got := isBoundaryChar(tt.c); got != tt.want {
+				t.Errorf("isBoundaryChar(%q) = %v, want %v", tt.c, got, tt.want)
 			}
 		})
 	}
@@ -1053,22 +959,15 @@ func TestUnsafeConversionsEmpty(t *testing.T) {
 	if got := BytesToString([]byte{}); got != "" {
 		t.Errorf("BytesToString(empty) = %q, want empty", got)
 	}
-	if got := StringToBytes(""); got != nil {
-		t.Errorf("StringToBytes(\"\") = %v, want nil", got)
-	}
-
 	// Round-trip on non-empty input.
 	s := "héllo 世界"
-	if got := string(StringToBytes(s)); got != s {
-		t.Errorf("StringToBytes round-trip = %q, want %q", got, s)
-	}
 	if got := BytesToString([]byte(s)); got != s {
 		t.Errorf("BytesToString round-trip = %q, want %q", got, s)
 	}
 }
 
 // ---------------------------------------------------------------------------
-// TextContentLength equivalence oracle (from textlength_test.go)
+// TextContentLength equivalence oracle
 // ---------------------------------------------------------------------------
 
 // textLengthCorpus holds documents chosen to hit every branch where
@@ -1147,6 +1046,41 @@ func TestTextContentLengthEmptyInput(t *testing.T) {
 	}
 }
 
+// TestTextContentHelpersSkipRawTextRoots pins the AD-002 fast-path fix: a
+// bare <script>/<style>/<noscript> root must return ""/0 on EVERY path. The
+// single-text-child fast path previously skipped the raw-text check the
+// general path applies, so the same input returned its body through the fast
+// path and "" through the general path — the divergence the general-path skip
+// exists to prevent after the "evil()click" link-title leak. This is a direct
+// behavioral assertion, not an equivalence check: the equivalence oracle
+// cannot catch this class, because both functions shared the same faulty fast
+// path and agreed with each other while both diverged from the skip contract.
+func TestTextContentHelpersSkipRawTextRoots(t *testing.T) {
+	for _, tt := range []struct{ doc, tag string }{
+		// No normalization needed: hits the single-text-child fast path.
+		{`<script>alert(1)</script>`, "script"},
+		{`<style>.x{color:red}</style>`, "style"},
+		{`<noscript>fallback</noscript>`, "noscript"},
+		// Interior space forces textNeedsNormalization: hits the general path.
+		{`<script>alert(1) more</script>`, "script"},
+	} {
+		root, err := html.Parse(strings.NewReader(tt.doc))
+		if err != nil {
+			t.Fatalf("parse %q: %v", tt.doc, err)
+		}
+		raw := FindElementByTag(root, tt.tag)
+		if raw == nil {
+			t.Fatalf("%q: %s element not found", tt.doc, tt.tag)
+		}
+		if got := GetTextContent(raw); got != "" {
+			t.Errorf("GetTextContent(%q root) = %q, want \"\"", tt.doc, got)
+		}
+		if got := TextContentLength(raw); got != 0 {
+			t.Errorf("TextContentLength(%q root) = %d, want 0", tt.doc, got)
+		}
+	}
+}
+
 // nodeKind labels a node for failure messages.
 func nodeKind(n *html.Node) string {
 	switch n.Type {
@@ -1163,4 +1097,336 @@ func nodeKind(n *html.Node) string {
 	default:
 		return "other"
 	}
+}
+
+// ============================================================================
+// Entity Handling (merged from entity_test.go)
+// ============================================================================
+
+// TestComprehensiveHTMLEntityConversion is a comprehensive test that verifies
+// all HTML entities are converted to their actual characters correctly.
+func TestComprehensiveHTMLEntityConversion(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name           string
+		html           string
+		mustContain    []string
+		mustNotContain []string
+		explanation    string
+	}{
+		// Non-breaking space variants are pinned exactly (all four forms) by
+		// TestHTMLEntityByteRepresentation rows nbsp_to_space/nbsp_160_to_space/
+		// nbsp_a0_to_space, so they are not repeated here as substring checks.
+
+		// Basic XML entities
+		{
+			name:           "basic_xml_entities",
+			html:           "&amp;&lt;&gt;&quot;&apos;",
+			mustContain:    []string{"&", "<", ">", "\"", "'"},
+			mustNotContain: []string{"&amp;", "&lt;", "&gt;", "&quot;", "&apos;"},
+			explanation:    "Basic XML entities should convert to their characters",
+		},
+
+		// Typographic entities
+		{
+			name:           "typographic_dashes",
+			html:           "&mdash;&ndash;",
+			mustContain:    []string{"—", "–"},
+			mustNotContain: []string{"&mdash;", "&ndash;"},
+			explanation:    "Em dash and en dash should convert correctly",
+		},
+		{
+			name:           "typographic_quotes",
+			html:           "&lsquo;&rsquo;&ldquo;&rdquo;",
+			mustContain:    []string{"\u2018", "\u2019", "\u201c", "\u201d"}, // Unicode smart quotes
+			mustNotContain: []string{"&lsquo;", "&rsquo;", "&ldquo;", "&rdquo;"},
+			explanation:    "Smart quotes should convert to their Unicode characters (U+2018, U+2019, U+201C, U+201D)",
+		},
+		{
+			name:           "ellipsis",
+			html:           "&hellip;",
+			mustContain:    []string{"…"},
+			mustNotContain: []string{"&hellip;"},
+			explanation:    "Ellipsis should convert to …",
+		},
+
+		// Copyright and trademarks
+		{
+			name:           "copyright_trademarks",
+			html:           "&copy;&reg;&trade;",
+			mustContain:    []string{"©", "®", "™"},
+			mustNotContain: []string{"&copy;", "&reg;", "&trade;"},
+			explanation:    "Copyright and trademark symbols should convert",
+		},
+
+		// Currency symbols
+		{
+			name:           "currency_symbols",
+			html:           "&euro;&pound;&yen;&cent;&curren;",
+			mustContain:    []string{"€", "£", "¥", "¢", "¤"},
+			mustNotContain: []string{"&euro;", "&pound;", "&yen;", "&cent;", "&curren;"},
+			explanation:    "Currency symbols should convert",
+		},
+
+		// Mathematical symbols
+		{
+			name:           "math_symbols",
+			html:           "&plusmn;&times;&divide;&deg;&frac12;&frac14;&frac34;",
+			mustContain:    []string{"±", "×", "÷", "°", "½", "¼", "¾"},
+			mustNotContain: []string{"&plusmn;", "&times;", "&divide;", "&deg;", "&frac12;", "&frac14;", "&frac34;"},
+			explanation:    "Mathematical symbols should convert",
+		},
+
+		// Other common symbols
+		{
+			name:           "other_symbols",
+			html:           "&sect;&para;&middot;&bull;&micro;&prime;&Prime;",
+			mustContain:    []string{"§", "¶", "·", "•", "µ", "′", "″"},
+			mustNotContain: []string{"&sect;", "&para;", "&middot;", "&bull;", "&micro;", "&prime;", "&Prime;"},
+			explanation:    "Other common symbols should convert (prime/prime are mathematical symbols, not quotes)",
+		},
+
+		// Numeric entities - decimal
+		{
+			name:           "numeric_decimal_entities",
+			html:           "&#169;&#8364;&#162;&#163;&#165;",
+			mustContain:    []string{"©", "€", "¢", "£", "¥"},
+			mustNotContain: []string{"&#169;", "&#8364;", "&#162;", "&#163;", "&#165;"},
+			explanation:    "Decimal numeric entities should convert",
+		},
+
+		// Numeric entities - hexadecimal
+		{
+			name:           "numeric_hex_entities",
+			html:           "&#xa9;&#x20ac;&#xa2;&#xa3;&#xa5;",
+			mustContain:    []string{"©", "€", "¢", "£", "¥"},
+			mustNotContain: []string{"&#xa9;", "&#x20ac;", "&#xa2;", "&#xa3;", "&#xa5;"},
+			explanation:    "Hexadecimal numeric entities should convert",
+		},
+
+		// Mixed case hexadecimal
+		{
+			name:           "mixed_case_hex",
+			html:           "&#xA9;&#x20AC;&#xA2;&#xA3;&#xA5;",
+			mustContain:    []string{"©", "€", "¢", "£", "¥"},
+			mustNotContain: []string{"&#xA9;"},
+			explanation:    "Uppercase hexadecimal entities should work",
+		},
+
+		// Special characters that might cause issues
+		{
+			name:           "soft_hyphen",
+			html:           "A&shy;B",
+			mustContain:    []string{"A\u00adB"}, // Soft hyphen is preserved as U+00AD
+			mustNotContain: []string{"&shy;"},
+			explanation:    "Soft hyphen is converted to U+00AD (soft hyphen character)",
+		},
+
+		// Edge cases - multiple entities
+		{
+			name:           "multiple_entities_sequence",
+			html:           "&nbsp;&amp;&nbsp;&lt;&nbsp;&gt;",
+			mustContain:    []string{"& < >"}, // Leading nbsp is trimmed by TrimSpace
+			mustNotContain: []string{"\u00a0", "&nbsp;", "&amp;", "&lt;", "&gt;"},
+			explanation:    "Multiple entities convert, but GetTextContent trims leading/trailing whitespace",
+		},
+
+		// Superscripts and subscripts
+		{
+			name:           "superscripts_subscripts",
+			html:           "&sup1;&sup2;&sup3;&frac12;",
+			mustContain:    []string{"¹", "²", "³", "½"},
+			mustNotContain: []string{"&sup1;", "&sup2;", "&sup3;", "&frac12;"},
+			explanation:    "Superscript numbers should convert",
+		},
+
+		// Dagger symbols
+		{
+			name:           "dagger_symbols",
+			html:           "&dagger;&Dagger;&permil;",
+			mustContain:    []string{"†", "‡", "‰"},
+			mustNotContain: []string{"&dagger;", "&Dagger;", "&permil;"},
+			explanation:    "Dagger and permil symbols should convert",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Parse HTML
+			doc, err := html.Parse(strings.NewReader(tc.html))
+			if err != nil {
+				t.Fatalf("Failed to parse HTML: %v", err)
+			}
+
+			// Extract text using GetTextContent
+			result := GetTextContent(doc)
+
+			// Check for required characters
+			for _, mustHave := range tc.mustContain {
+				if !strings.Contains(result, mustHave) {
+					t.Errorf("Expected output to contain %q (% x), got %q (% x)\nExplanation: %s",
+						mustHave, mustHave, result, result, tc.explanation)
+				}
+			}
+
+			// Check for strings that must NOT appear
+			for _, mustNotHave := range tc.mustNotContain {
+				if strings.Contains(result, mustNotHave) {
+					t.Errorf("Output should NOT contain %q, got %q\nExplanation: %s",
+						mustNotHave, result, tc.explanation)
+				}
+			}
+
+			// Special check: no non-breaking spaces should ever remain
+			if strings.Contains(result, "\u00a0") {
+				t.Errorf("Output contains non-breaking space (U+00A0 / % x): %q\nExplanation: %s",
+					"\u00a0", result, tc.explanation)
+			}
+
+			// Verify byte representation for spaces
+			if strings.Contains(tc.html, "&nbsp;") ||
+				strings.Contains(tc.html, "&#160;") ||
+				strings.Contains(tc.html, "&#xa0;") ||
+				strings.Contains(tc.html, "&#xA0;") {
+				// Should have regular space (0x20), not non-breaking space (0xc2 0xa0)
+				if strings.Contains(result, "\u00a0") {
+					t.Errorf("Non-breaking space detected in bytes: % x", result)
+				}
+				// Should have regular space
+				if !strings.Contains(result, " ") {
+					t.Errorf("Expected regular space (0x20) not found in: %q", result)
+				}
+			}
+		})
+	}
+}
+
+// TestHTMLEntityByteRepresentation verifies the byte-level representation
+// of converted entities to ensure they're correct UTF-8.
+func TestHTMLEntityByteRepresentation(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		entity   string
+		expected string // The expected character
+	}{
+		{"nbsp_to_space", "A&nbsp;B", "A B"},
+		{"nbsp_160_to_space", "A&#160;B", "A B"},
+		{"nbsp_a0_to_space", "A&#xa0;B", "A B"},
+		{"amp", "A&amp;B", "A&B"},
+		{"lt", "A&lt;B", "A<B"},
+		{"gt", "A&gt;B", "A>B"},
+		{"quot", "&quot;test&quot;", "\"test\""},
+		{"apos", "It&apos;s", "It's"},
+		{"copy", "&copy;2025", "©2025"},
+		{"euro", "&euro;100", "€100"},
+		{"mdash", "Hello&mdash;World", "Hello—World"},
+		{"hellip", "Wait&hellip;", "Wait…"},
+
+		// Cases merged from the former TestGetTextContentHTMLEntities: these assert
+		// exact equality (and therefore correct UTF-8 bytes) for multi-entity and
+		// paragraph inputs that substring-based checks cannot pin down. GetTextContent
+		// trims leading/trailing whitespace, so the expected values are trimmed.
+		{"multiple_nbsp", "A&nbsp;&nbsp;B", "A  B"},
+		{"mixed_entities", "&nbsp;&copy;&nbsp;&euro;&nbsp;", "© €"},
+		{"numeric_nbsp", "A&#160;B&#xa0;C", "A B C"},
+		{"complex_paragraph", "<p>&nbsp;&copy; 2025&nbsp;&mdash;&nbsp;All rights reserved&nbsp;</p>", "© 2025 — All rights reserved"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := html.Parse(strings.NewReader(tc.entity))
+			if err != nil {
+				t.Fatalf("Failed to parse HTML: %v", err)
+			}
+
+			result := GetTextContent(doc)
+
+			// In Go, string equality is byte-for-byte equality, so this single
+			// check pins both the decoded characters and their UTF-8 bytes.
+			if result != tc.expected {
+				t.Errorf("Entity %q converted to %q (% x), expected %q (% x)",
+					tc.entity, result, result, tc.expected, tc.expected)
+			}
+		})
+	}
+}
+
+// TestExtractTextWithStructureHTMLEntities tests the extractTextWithStructureOptimized
+// function for HTML entity conversion.
+func TestExtractTextWithStructureHTMLEntities(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		html        string
+		contains    []string // Strings that should be in the result
+		notContains []string // Strings that should NOT be in the result
+	}{
+		{
+			name:        "paragraph_with_nbsp",
+			html:        `<p>Hello&nbsp;World</p>`,
+			contains:    []string{"Hello World"},
+			notContains: []string{"\u00a0", "&nbsp;"},
+		},
+		{
+			name:        "div_with_entities",
+			html:        `<div>&copy; 2025 &mdash; Test</div>`,
+			contains:    []string{"©", "2025", "—", "Test"},
+			notContains: []string{"&copy;", "&mdash;"},
+		},
+		{
+			name:        "multiple_paragraphs",
+			html:        `<p>First&nbsp;para</p><p>Second&nbsp;para</p>`,
+			contains:    []string{"First para", "Second para"},
+			notContains: []string{"\u00a0"},
+		},
+		{
+			name:        "table_with_nbsp",
+			html:        `<table><tr><td>A&nbsp;B</td><td>&copy;</td></tr></table>`,
+			contains:    []string{"A B", "©"},
+			notContains: []string{"\u00a0"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc, err := html.Parse(strings.NewReader(tt.html))
+			if err != nil {
+				t.Fatalf("Failed to parse HTML: %v", err)
+			}
+
+			tb := table.NewTrackedBuilder()
+			ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+			result := CleanText(tb.String())
+
+			for _, mustContain := range tt.contains {
+				if !strings.Contains(result, mustContain) {
+					t.Errorf("Expected result to contain %q, got %q", mustContain, result)
+				}
+			}
+
+			for _, mustNotContain := range tt.notContains {
+				if strings.Contains(result, mustNotContain) {
+					t.Errorf("Result should NOT contain %q, got %q", mustNotContain, result)
+				}
+			}
+
+			// Always check for non-breaking spaces
+			if strings.Contains(result, "\u00a0") {
+				t.Errorf("Result contains non-breaking space (U+00A0): %q", result)
+			}
+		})
+	}
+}
+
+// ExampleGetTextContent demonstrates the GetTextContent function with HTML entities.
+func ExampleGetTextContent() {
+	markup := `<p>&nbsp;&copy; 2025 &mdash; All rights reserved&nbsp;</p>`
+	doc, _ := html.Parse(strings.NewReader(markup))
+	result := GetTextContent(doc)
+	fmt.Println(result)
+	// Output:  © 2025 — All rights reserved
 }

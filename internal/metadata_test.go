@@ -151,3 +151,33 @@ func TestScriptTextLimits(t *testing.T) {
 		t.Error("comment child was not skipped")
 	}
 }
+
+// TestMetaPropertyPredicates table-drives the exported meta-property
+// predicates sharing isMetaProperty: matching is case-insensitive and
+// whitespace-trimming on both sides. IsCanonicalProperty exists for links.go's
+// base-URL inference only — CollectMetadata deliberately does not treat it as
+// a CanonicalURL source — so this is the pin for that narrow contract.
+func TestMetaPropertyPredicates(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		val              string
+		ogURL, canonical bool
+	}{
+		{"og:url", true, false},
+		{" OG:URL ", true, false},
+		{"canonical", false, true},
+		{"Canonical", false, true},
+		{" canonical ", false, true},
+		{"canonical-x", false, false},
+		{"", false, false},
+	}
+	for _, tt := range tests {
+		if got := IsOgURLProperty(tt.val); got != tt.ogURL {
+			t.Errorf("IsOgURLProperty(%q) = %v, want %v", tt.val, got, tt.ogURL)
+		}
+		if got := IsCanonicalProperty(tt.val); got != tt.canonical {
+			t.Errorf("IsCanonicalProperty(%q) = %v, want %v", tt.val, got, tt.canonical)
+		}
+	}
+}

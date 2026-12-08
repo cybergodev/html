@@ -120,15 +120,6 @@ func TestExtractFromFile(t *testing.T) {
 		testutil.AssertTrue(t, result == nil, "Result should be nil on error")
 	})
 
-	t.Run("empty path returns error", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		result, err := p.ExtractFromFile("")
-		testutil.AssertError(t, err, "Should return error for empty path")
-		testutil.AssertTrue(t, result == nil, "Result should be nil")
-	})
-
 	t.Run("with custom config", func(t *testing.T) {
 		cfg := html.DefaultConfig()
 		cfg.PreserveImages = true
@@ -214,22 +205,6 @@ func TestExtractTextFromFile(t *testing.T) {
 		testutil.AssertContains(t, text, "first paragraph", "Text content")
 	})
 
-	t.Run("non-existent file returns error", func(t *testing.T) {
-		text, err := html.ExtractTextFromFile("/non/existent/file.html")
-		testutil.AssertError(t, err, "Should return error")
-		testutil.AssertEqual(t, text, "", "Text should be empty on error")
-	})
-
-	t.Run("empty file returns empty result", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		tmpFile := testutil.CreateTempHTML(t, "")
-		text, err := p.ExtractTextFromFile(tmpFile)
-		testutil.AssertNoError(t, err, "Empty file should not error")
-		testutil.AssertEqual(t, text, "", "Text should be empty")
-	})
-
 	t.Run("strips HTML tags", func(t *testing.T) {
 		htmlContent := `<html><body><div><span><p>Nested content</p></span></div></body></html>`
 		tmpFile := testutil.CreateTempHTML(t, htmlContent)
@@ -288,25 +263,6 @@ func TestExtractAllLinksFromFile(t *testing.T) {
 		testutil.AssertTrue(t, len(links) >= 2, "Should extract at least 2 links")
 	})
 
-	t.Run("non-existent file returns error", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		links, err := p.ExtractAllLinksFromFile("/non/existent/file.html")
-		testutil.AssertError(t, err, "Should return error")
-		testutil.AssertTrue(t, links == nil, "Links should be nil on error")
-	})
-
-	t.Run("empty file returns empty slice", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		tmpFile := testutil.CreateTempHTML(t, "")
-		links, err := p.ExtractAllLinksFromFile(tmpFile)
-		testutil.AssertNoError(t, err, "Empty file should not error")
-		testutil.AssertEqual(t, len(links), 0, "Should have no links")
-	})
-
 	t.Run("filters by config", func(t *testing.T) {
 		// Create processor with custom link extraction config
 		cfg := html.DefaultConfig()
@@ -332,15 +288,89 @@ func TestExtractAllLinksFromFile(t *testing.T) {
 				"Should not include external link")
 		}
 	})
+}
 
-	t.Run("path traversal blocked", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
+// TestFromFileWrapperInputBoundaries table-drives the shared input-boundary
+// contract of the Extract*FromFile wrapper families: every wrapper rejects a
+// non-existent file, an empty path, a traversal-shaped path, and a directory
+// path with an error, and accepts an empty file and a non-ASCII filename
+// without one. The package-level wrappers construct a processor internally
+// and forward to the same processor methods, so these rows cover both forms;
+// per-wrapper happy paths live in the tests above.
+func TestFromFileWrapperInputBoundaries(t *testing.T) {
+	t.Parallel()
 
-		links, err := p.ExtractAllLinksFromFile("../../../etc/passwd")
-		testutil.AssertError(t, err, "Should block path traversal")
-		testutil.AssertTrue(t, links == nil, "Links should be nil")
-	})
+	scenarios := []struct {
+		name     string
+		path     func(t *testing.T) string
+		wantErr  bool
+		sentinel error
+		emptyOK  func(t *testing.T, err error)
+	}{
+		{
+			name: "non-existent file", wantErr: true,
+			path: func(t *testing.T) string { return filepath.Join(t.TempDir(), "missing.html") },
+		},
+		{
+			name: "empty path", wantErr: true, sentinel: html.ErrInvalidFilePath,
+			path: func(t *testing.T) string { return "" },
+		},
+		{
+			name: "traversal path", wantErr: true,
+			path: func(t *testing.T) string { return "../../../etc/passwd" },
+		},
+		{
+			name: "directory path", wantErr: true,
+			path: func(t *testing.T) string { return t.TempDir() },
+		},
+		{
+			name:    "empty file",
+			path:    func(t *testing.T) string { return testutil.CreateTempHTML(t, "") },
+			emptyOK: func(t *testing.T, err error) { testutil.AssertNoError(t, err, "empty file should not error") },
+		},
+		{
+			name: "unicode filename",
+			path: func(t *testing.T) string {
+				p := filepath.Join(t.TempDir(), "页面-test.html")
+				if err := os.WriteFile(p, []byte("<html><body><p>内容 content</p></body></html>"), 0o644); err != nil {
+					t.Fatalf("write unicode-named file: %v", err)
+				}
+				return p
+			},
+			emptyOK: func(t *testing.T, err error) { testutil.AssertNoError(t, err, "unicode filename should not error") },
+		},
+	}
+
+	wrappers := []struct {
+		name string
+		call func(path string) error
+	}{
+		{"ExtractFromFile", func(path string) error { _, err := html.ExtractFromFile(path); return err }},
+		{"ExtractTextFromFile", func(path string) error { _, err := html.ExtractTextFromFile(path); return err }},
+		{"ExtractAllLinksFromFile", func(path string) error { _, err := html.ExtractAllLinksFromFile(path); return err }},
+		{"ExtractToMarkdownFromFile", func(path string) error { _, err := html.ExtractToMarkdownFromFile(path); return err }},
+		{"ExtractToJSONFromFile", func(path string) error { _, err := html.ExtractToJSONFromFile(path); return err }},
+	}
+
+	for _, sc := range scenarios {
+		for _, w := range wrappers {
+			t.Run(sc.name+"/"+w.name, func(t *testing.T) {
+				t.Parallel()
+
+				err := w.call(sc.path(t))
+				if sc.wantErr {
+					testutil.AssertError(t, err, sc.name+" should be rejected")
+					if sc.sentinel != nil && !errors.Is(err, sc.sentinel) {
+						t.Errorf("%s: err = %v, want errors.Is %v", sc.name, err, sc.sentinel)
+					}
+					return
+				}
+				if sc.emptyOK != nil {
+					sc.emptyOK(t, err)
+				}
+			})
+		}
+	}
 }
 
 // ============================================================================
@@ -386,16 +416,6 @@ func TestExtractToMarkdownFromFile(t *testing.T) {
 		testutil.AssertContains(t, markdown, "![Photo](photo.png)", "Should have markdown image")
 	})
 
-	t.Run("non-existent file returns error", func(t *testing.T) {
-		cfg := html.MarkdownConfig()
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-
-		markdown, err := p.ExtractToMarkdownFromFile("/non/existent/file.html")
-		testutil.AssertError(t, err, "Should return error")
-		testutil.AssertEqual(t, markdown, "", "Markdown should be empty on error")
-	})
-
 	t.Run("with custom config preserving images", func(t *testing.T) {
 		cfg := html.MarkdownConfig()
 		cfg.PreserveImages = true
@@ -430,7 +450,7 @@ func TestExtractToJSONFromFile(t *testing.T) {
 		testutil.AssertNoError(t, err, "ExtractToJSONFromFile failed")
 
 		// Verify it's valid JSON
-		var result map[string]interface{}
+		var result map[string]any
 		err = json.Unmarshal(jsonData, &result)
 		testutil.AssertNoError(t, err, "JSON should be valid")
 
@@ -452,15 +472,6 @@ func TestExtractToJSONFromFile(t *testing.T) {
 		err = json.Unmarshal(jsonData, &result)
 		testutil.AssertNoError(t, err, "JSON should parse into Result")
 		testutil.AssertTrue(t, len(result.Links) > 0, "Should have links")
-	})
-
-	t.Run("non-existent file returns error", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		jsonData, err := p.ExtractToJSONFromFile("/non/existent/file.html")
-		testutil.AssertError(t, err, "Should return error")
-		testutil.AssertTrue(t, jsonData == nil, "JSON should be nil on error")
 	})
 
 	t.Run("JSON contains all fields", func(t *testing.T) {
@@ -518,7 +529,10 @@ func TestExtractToJSONFromFile(t *testing.T) {
 // Edge Cases and Error Handling
 // ============================================================================
 
-func TestFileIOEdgeCases(t *testing.T) {
+// TestFileContentEdgeCases covers file-content and path-shape edges of the
+// from-file entry points: large, empty, and whitespace-only documents, and
+// paths carrying spaces or only whitespace.
+func TestFileContentEdgeCases(t *testing.T) {
 	t.Parallel()
 
 	t.Run("large file handled", func(t *testing.T) {
@@ -528,7 +542,7 @@ func TestFileIOEdgeCases(t *testing.T) {
 		// Create a moderately large HTML file (1MB)
 		var sb strings.Builder
 		sb.WriteString(`<html><body>`)
-		for i := 0; i < 10000; i++ {
+		for range 10000 {
 			sb.WriteString(`<p>Paragraph number `)
 			sb.WriteString(strings.Repeat("x", 50))
 			sb.WriteString(`</p>`)
@@ -560,6 +574,16 @@ func TestFileIOEdgeCases(t *testing.T) {
 		testutil.AssertEqual(t, result.Text, "", "Text should be empty")
 	})
 
+	t.Run("whitespace only path rejected", func(t *testing.T) {
+		// Path validation, not content: a blank path names no file, so it fails
+		// as not-found (moved from html_test.go's TestFileExtraction; only the
+		// truly empty path trips the ErrInvalidFilePath guard).
+		_, err := html.ExtractFromFile("   ")
+		if !errors.Is(err, html.ErrFileNotFound) {
+			t.Errorf("ExtractFromFile(whitespace path) = %v, want ErrFileNotFound", err)
+		}
+	})
+
 	t.Run("special characters in path", func(t *testing.T) {
 		p, _ := html.New()
 		defer func() { _ = p.Close() }()
@@ -589,7 +613,7 @@ func TestConcurrentFileOperations(t *testing.T) {
 		const numGoroutines = 10
 		errCh := make(chan error, numGoroutines)
 
-		for i := 0; i < numGoroutines; i++ {
+		for range numGoroutines {
 			go func() {
 				result, err := html.ExtractFromFile(tmpFile)
 				if err != nil {
@@ -606,7 +630,7 @@ func TestConcurrentFileOperations(t *testing.T) {
 			}()
 		}
 
-		for i := 0; i < numGoroutines; i++ {
+		for range numGoroutines {
 			err := <-errCh
 			testutil.AssertNoError(t, err, "Concurrent read failed")
 		}
@@ -621,7 +645,7 @@ func TestConcurrentFileOperations(t *testing.T) {
 		const numGoroutines = 5
 		errCh := make(chan error, numGoroutines)
 
-		for i := 0; i < numGoroutines; i++ {
+		for range numGoroutines {
 			go func() {
 				result, err := p.ExtractFromFile(tmpFile)
 				if err != nil {
@@ -636,7 +660,7 @@ func TestConcurrentFileOperations(t *testing.T) {
 			}()
 		}
 
-		for i := 0; i < numGoroutines; i++ {
+		for range numGoroutines {
 			err := <-errCh
 			testutil.AssertNoError(t, err, "Concurrent read with shared processor failed")
 		}
@@ -799,4 +823,60 @@ func TestExtractFromFile_AllowedBaseDir_Symlink(t *testing.T) {
 		testutil.AssertNoError(t, err, "legitimate file inside AllowedBaseDir should be readable")
 		testutil.AssertContains(t, result.Text, "allowed content", "extracted text")
 	})
+}
+
+// ============================================================================
+// AllowedBaseDir Containment Boundary Conditions
+// ============================================================================
+
+// TestReadContainedBoundaryErrors pins the readContained error branches: a
+// missing file inside the base reports ErrFileNotFound, and a missing base
+// directory reports an invalid-base error — both without leaking filesystem
+// layout into the message.
+func TestReadContainedBoundaryErrors(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	missingBase := filepath.Join(t.TempDir(), "does-not-exist")
+	missingFile := filepath.Join(base, "nope.html")
+
+	// Existing base, missing file: os.Open fails first → ErrFileNotFound.
+	p, err := html.New(func() html.Config {
+		c := html.DefaultConfig()
+		c.AllowedBaseDir = base
+		return c
+	}())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	_, err = p.ExtractFromFile(missingFile)
+	if !errors.Is(err, html.ErrFileNotFound) {
+		t.Errorf("missing file inside base: err = %v, want ErrFileNotFound", err)
+	}
+	_ = p.Close()
+
+	// Missing base directory with an EXISTING target file: the target opens
+	// fine, then resolving the base fails → invalid base error (readContained
+	// opens the target before resolving the base, so a missing file would
+	// short-circuit to ErrFileNotFound first).
+	existing := filepath.Join(t.TempDir(), "real.html")
+	if err := os.WriteFile(existing, []byte("<p>real content</p>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p2, err := html.New(func() html.Config {
+		c := html.DefaultConfig()
+		c.AllowedBaseDir = missingBase
+		return c
+	}())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p2.Close() }()
+
+	_, err = p2.ExtractFromFile(existing)
+	if err == nil || errors.Is(err, html.ErrFileNotFound) {
+		t.Errorf("missing base dir: err = %v, want a base-resolution error", err)
+	}
 }

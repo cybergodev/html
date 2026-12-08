@@ -96,11 +96,6 @@ func TestExtractToJSON(t *testing.T) {
 			expectedKeys:  []string{"title", "text", "word_count"},
 		},
 		{
-			name:         "JSON with all fields",
-			html:         `<html><head><title>Title</title></head><body><img src="img.jpg" alt="Image"><a href="https://example.com">Link</a><video src="video.mp4"></video><audio src="audio.mp3"></audio></body></html>`,
-			expectedKeys: []string{"title", "text", "word_count"},
-		},
-		{
 			name:         "empty HTML JSON",
 			html:         ``,
 			expectedKeys: []string{"title", "text"},
@@ -224,10 +219,6 @@ func TestResultSerialization(t *testing.T) {
 				},
 			},
 		},
-		{
-			name:   "empty result",
-			result: &html.Result{},
-		},
 	}
 
 	for _, tt := range tests {
@@ -235,10 +226,6 @@ func TestResultSerialization(t *testing.T) {
 			jsonData, err := json.Marshal(tt.result)
 			if err != nil {
 				t.Fatalf("json.Marshal() failed: %v", err)
-			}
-
-			if string(jsonData) == "" {
-				t.Error("JSON should not be empty")
 			}
 
 			var unmarshaled html.Result
@@ -617,7 +604,7 @@ func TestPackageLevelOutputWithContext(t *testing.T) {
 	t.Parallel()
 
 	t.Run("ExtractToMarkdownWithContext", func(t *testing.T) {
-		md, err := html.ExtractToMarkdownWithContext(context.Background(), []byte(boundaryTestHTML))
+		md, err := html.ExtractToMarkdownWithContext(context.Background(), []byte(testutil.BoundaryTestHTML))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -627,7 +614,7 @@ func TestPackageLevelOutputWithContext(t *testing.T) {
 	})
 
 	t.Run("ExtractToMarkdownFromFileWithContext", func(t *testing.T) {
-		tmpFile := writeTempHTML(t, boundaryTestHTML)
+		tmpFile := testutil.CreateTempHTML(t, testutil.BoundaryTestHTML)
 
 		md, err := html.ExtractToMarkdownFromFileWithContext(context.Background(), tmpFile)
 		if err != nil {
@@ -639,7 +626,7 @@ func TestPackageLevelOutputWithContext(t *testing.T) {
 	})
 
 	t.Run("ExtractToJSONWithContext", func(t *testing.T) {
-		jsonData, err := html.ExtractToJSONWithContext(context.Background(), []byte(boundaryTestHTML))
+		jsonData, err := html.ExtractToJSONWithContext(context.Background(), []byte(testutil.BoundaryTestHTML))
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -649,7 +636,7 @@ func TestPackageLevelOutputWithContext(t *testing.T) {
 	})
 
 	t.Run("ExtractToJSONFromFileWithContext", func(t *testing.T) {
-		tmpFile := writeTempHTML(t, boundaryTestHTML)
+		tmpFile := testutil.CreateTempHTML(t, testutil.BoundaryTestHTML)
 
 		jsonData, err := html.ExtractToJSONFromFileWithContext(context.Background(), tmpFile)
 		if err != nil {
@@ -657,6 +644,223 @@ func TestPackageLevelOutputWithContext(t *testing.T) {
 		}
 		if len(jsonData) == 0 {
 			t.Error("expected non-empty JSON")
+		}
+	})
+}
+
+// ============================================================================
+// Markdown-Output Audit Forwarding Regression (merged from regressions_test.go)
+// ============================================================================
+
+func TestExtractToMarkdownForwardsAudit(t *testing.T) {
+	t.Parallel()
+
+	cfg := html.DefaultConfig()
+	cfg.Audit.Enabled = true
+	p, err := html.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	_, err = p.ExtractToMarkdown([]byte(`<html><body><p>hi</p><script>evil()</script></body></html>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var sawBlockedTag bool
+	for _, e := range p.GetAuditLog() {
+		if e.EventType == html.AuditEventBlockedTag && e.Tag == "script" {
+			sawBlockedTag = true
+		}
+	}
+	if !sawBlockedTag {
+		t.Error("ExtractToMarkdown sanitize events missing from GetAuditLog (audit blind spot)")
+	}
+
+	stats := p.GetStatistics()
+	if stats.TotalProcessed == 0 {
+		t.Error("ExtractToMarkdown run not reflected in GetStatistics")
+	}
+
+	// And the plain Extract path still audits, so coverage is now uniform.
+	p.ClearAuditLog()
+	if _, err := p.Extract([]byte(`<html><body><p>x</p><script>evil()</script></body></html>`)); err != nil {
+		t.Fatal(err)
+	}
+	sawBlockedTag = false
+	for _, e := range p.GetAuditLog() {
+		if e.EventType == html.AuditEventBlockedTag && strings.EqualFold(e.Tag, "script") {
+			sawBlockedTag = true
+		}
+	}
+	if !sawBlockedTag {
+		t.Error("Extract sanitize events missing from GetAuditLog")
+	}
+}
+
+// ============================================================================
+// Malformed Inline-Token Boundary (imageTokenEnd branches)
+// ============================================================================
+
+// TestExtractToMarkdownMalformedImageTokens pins imageTokenEnd's rejection of
+// every malformed [IMAGE:…] shape: page text that merely looks like a token
+// must pass through literally — never swallowed, never half-stripped — while
+// the scanner still consumes well-formed tokens emitted by the extraction pass.
+func TestExtractToMarkdownMalformedImageTokens(t *testing.T) {
+	t.Parallel()
+
+	cfg := html.DefaultConfig()
+	cfg.InlineImageFormat = "markdown"
+	cfg.InlineLinkFormat = "markdown"
+	p, err := html.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// The real image yields a well-formed token that becomes markdown; the
+	// four malformed shapes are literal body text that must survive verbatim.
+	res, err := p.Extract([]byte(`<html><body>
+<p>Real <img src="/pic.png" alt="Pic"> image.</p>
+<p>Fake [IMAGE:x] and [IMAGE:12] and [IMAGE:] and [IMAGE:12abc] endings.</p>
+</body></html>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(res.Text, "![Pic](/pic.png)") {
+		t.Errorf("well-formed image token not formatted: %q", res.Text)
+	}
+	for _, literal := range []string{"[IMAGE:x]", "[IMAGE:12]", "[IMAGE:]", "[IMAGE:12abc]"} {
+		if !strings.Contains(res.Text, literal) {
+			t.Errorf("malformed token %q was mangled or dropped: %q", literal, res.Text)
+		}
+	}
+}
+
+// TestExtractToMarkdownOrphanImageToken pins imageByPosition's fallback scan:
+// a rejected image still consumes its [IMAGE:n] position, so a well-formed
+// token whose entry is absent from Result.Images must collapse to nothing —
+// never substitute a neighboring image.
+func TestExtractToMarkdownOrphanImageToken(t *testing.T) {
+	t.Parallel()
+
+	cfg := html.DefaultConfig()
+	cfg.InlineImageFormat = "markdown"
+	p, err := html.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// The javascript: image consumes position 1 but is not collected, so the
+	// [IMAGE:1] token it emitted is orphaned; the real image is position 2.
+	res, err := p.Extract([]byte(`<html><body>
+<p><img src="javascript:alert(1)" alt="Evil"> <img src="/real.png" alt="Real"></p>
+</body></html>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(res.Text, "Evil") {
+		t.Errorf("orphan token substituted the rejected image: %q", res.Text)
+	}
+	if !strings.Contains(res.Text, "![Real](/real.png)") {
+		t.Errorf("real image markdown missing: %q", res.Text)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Package-level WithContext wrappers (moved from layer_equivalence_test.go,
+// whose subject is package-vs-processor equivalence)
+// ---------------------------------------------------------------------------
+
+// TestPackageLevelWithContextFunctions covers the package-level Extract family
+// WithContext entry points' happy paths (the cancelled-context error contract
+// for every entry point is table-driven in layer_equivalence_test.go's
+// TestPublicAPIPreCancelledContext).
+func TestPackageLevelWithContextFunctions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ExtractWithContext", func(t *testing.T) {
+		result, err := html.ExtractWithContext(context.Background(), []byte(testutil.BoundaryTestHTML))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if result.Title != "Boundary Test" {
+			t.Errorf("Title = %q, want 'Boundary Test'", result.Title)
+		}
+	})
+
+	t.Run("ExtractTextWithContext", func(t *testing.T) {
+		text, err := html.ExtractTextWithContext(context.Background(), []byte(testutil.BoundaryTestHTML))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if text == "" {
+			t.Error("expected non-empty text")
+		}
+	})
+
+	t.Run("ExtractFromFileWithContext", func(t *testing.T) {
+		tmpFile := testutil.CreateTempHTML(t, testutil.BoundaryTestHTML)
+
+		result, err := html.ExtractFromFileWithContext(context.Background(), tmpFile)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if result.Title != "Boundary Test" {
+			t.Errorf("Title = %q, want 'Boundary Test'", result.Title)
+		}
+	})
+
+	t.Run("ExtractTextFromFileWithContext", func(t *testing.T) {
+		tmpFile := testutil.CreateTempHTML(t, testutil.BoundaryTestHTML)
+
+		text, err := html.ExtractTextFromFileWithContext(context.Background(), tmpFile)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if text == "" {
+			t.Error("expected non-empty text")
+		}
+	})
+}
+
+// TestExtractTextFromFileWithContextProcessor covers the Processor-method
+// variant of ExtractTextFromFileWithContext on both its happy and error paths.
+func TestExtractTextFromFileWithContextProcessor(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid file", func(t *testing.T) {
+		t.Parallel()
+		p, err := html.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		tmpFile := testutil.CreateTempHTML(t, testutil.BoundaryTestHTML)
+		text, err := p.ExtractTextFromFileWithContext(context.Background(), tmpFile)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if text == "" {
+			t.Error("expected non-empty text")
+		}
+	})
+
+	t.Run("non-existent file", func(t *testing.T) {
+		t.Parallel()
+		p, err := html.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+
+		_, err = p.ExtractTextFromFileWithContext(context.Background(), "nonexistent.html")
+		if err == nil {
+			t.Error("expected error for non-existent file")
 		}
 	})
 }

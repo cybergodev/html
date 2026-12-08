@@ -22,6 +22,7 @@ func main() {
 			<head>
 				<base href="https://example.com/blog/">
 				<link rel="stylesheet" href="/assets/style.css">
+				<link rel="icon" href="/favicon.ico">
 			</head>
 			<body>
 				<nav>
@@ -63,12 +64,14 @@ func main() {
 
 	fmt.Printf("Found %d links:\n", len(links))
 
-	// Categorize links
+	// Categorize links (results are sorted by URL, so the order is stable)
 	for _, link := range links {
 		icon := "•"
 		switch link.Type {
 		case "css":
 			icon = "🎨"
+		case "icon":
+			icon = "⭐"
 		case "link":
 			// Distinguish external links (https and not our base host)
 			// from internal ones; otherwise the external case below never fires.
@@ -137,40 +140,34 @@ func main() {
 	fmt.Println("\nPart 4: Filter Links by Type")
 	fmt.Println("----------------------------")
 
-	filterCfg := html.DefaultConfig()
-	filterCfg.IncludeCSS = false
-	filterCfg.IncludeJS = false
-	filterProcessor, err := html.New(filterCfg)
-	if err != nil {
-		log.Fatal(err)
+	// Mind the external/internal split: "external" means ABSOLUTE http/https,
+	// NOT "different domain than BaseURL". IncludeExternalLinks=false drops
+	// every absolute link regardless of host (golang.org and
+	// partner.example.org); IncludeContentLinks=false drops only the RELATIVE
+	// <a> links — each gate owns half of the <a> set.
+	scenarios := []struct {
+		label string
+		set   func(*html.Config)
+	}{
+		{"no CSS/JS", func(c *html.Config) { c.IncludeCSS = false; c.IncludeJS = false }},
+		{"no external (absolute) links", func(c *html.Config) { c.IncludeExternalLinks = false }},
+		{"no internal (relative) <a> links", func(c *html.Config) { c.IncludeContentLinks = false }},
+		{"no media URLs (img/video/audio)", func(c *html.Config) {
+			c.IncludeImages = false
+			c.IncludeVideos = false
+			c.IncludeAudios = false
+		}},
+		{"no icons", func(c *html.Config) { c.IncludeIcons = false }},
 	}
-	defer func() { _ = filterProcessor.Close() }()
 
-	filteredLinks, _ := filterProcessor.ExtractAllLinks([]byte(htmlContent))
-	fmt.Printf("Content links only (CSS/JS excluded): %d\n", len(filteredLinks))
-
-	// Internal links only. Mind the semantics: IncludeExternalLinks=false
-	// drops every ABSOLUTE link regardless of host ("external" means
-	// absolute http/https, NOT "different domain than BaseURL"); relative
-	// references survive. The fixture's absolute links — golang.org and
-	// partner.example.org — disappear from the result.
-	internalCfg := html.DefaultConfig()
-	internalCfg.IncludeExternalLinks = false
-	internalProcessor, err := html.New(internalCfg)
-	if err != nil {
-		log.Fatal(err)
+	unfiltered, _ := html.ExtractAllLinks([]byte(htmlContent))
+	fmt.Printf("  %-32s: %d\n", "unfiltered", len(unfiltered))
+	for _, s := range scenarios {
+		cfg := html.DefaultConfig()
+		s.set(&cfg)
+		filtered, _ := html.ExtractAllLinks([]byte(htmlContent), cfg)
+		fmt.Printf("  %-32s: %d\n", s.label, len(filtered))
 	}
-	defer func() { _ = internalProcessor.Close() }()
-
-	internalLinks, _ := internalProcessor.ExtractAllLinks([]byte(htmlContent))
-	hasExternal := false
-	for _, l := range internalLinks {
-		if strings.Contains(l.URL, "golang.org") {
-			hasExternal = true
-		}
-	}
-	fmt.Printf("Internal links only (external excluded): %d (golang.org present: %v)\n",
-		len(internalLinks), hasExternal)
 
 	// ============================================================
 	// PART 5: Image extraction
@@ -182,7 +179,7 @@ func main() {
 	for i, img := range result.Images {
 		fmt.Printf("  %d. %s\n", i+1, img.URL)
 		fmt.Printf("     Alt: %q, Size: %sx%s\n", img.Alt, img.Width, img.Height)
-		if img.Alt == "" {
+		if strings.TrimSpace(img.Alt) == "" {
 			fmt.Printf("     ⚠ Missing alt text (bad for accessibility)\n")
 		}
 	}

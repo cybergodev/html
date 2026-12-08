@@ -6,6 +6,7 @@
 // switch. (The historical RendererRegistry was removed: its only methods were
 // unexported, so the "extension point" its comment described was never
 // actually reachable from outside the package.)
+
 package table
 
 // Renderer defines the interface for table rendering implementations.

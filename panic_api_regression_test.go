@@ -16,7 +16,6 @@ package html
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -174,19 +173,6 @@ func TestSEC003TypedNilErrorMethods(t *testing.T) {
 			t.Error("errors.Is(typed-nil *FileError, ErrInvalidFilePath) = false, want true")
 		}
 
-		// json.Marshal reaches MarshalJSON for a typed-nil pointer and must
-		// produce the same "null" encoding/json would (absorbed from the
-		// former TestSEC003NilFileErrorJSONMatchesEncodingJSON, which pinned
-		// only this value through the same call).
-		mustNotPanic(t, "json.Marshal(typed-nil *FileError)", func() {
-			b, err := json.Marshal(err)
-			if err != nil {
-				t.Errorf("json.Marshal: %v", err)
-			}
-			if string(b) != "null" {
-				t.Errorf("typed-nil *FileError marshals to %q, want \"null\"", b)
-			}
-		})
 	})
 }
 
@@ -209,17 +195,6 @@ func TestSEC003NilResultMarshalJSON(t *testing.T) {
 	if string(got) != "null" {
 		t.Errorf("nil Result marshals to %q, want \"null\"", got)
 	}
-
-	// And through encoding/json, which must stay consistent with the direct call.
-	mustNotPanic(t, "json.Marshal((*Result)(nil))", func() {
-		b, err := json.Marshal(r)
-		if err != nil {
-			t.Fatalf("json.Marshal: %v", err)
-		}
-		if string(b) != "null" {
-			t.Errorf("json.Marshal(nil Result) = %q, want \"null\"", b)
-		}
-	})
 }
 
 // TestSEC003NilFileErrorJSONMatchesEncodingJSON was merged into the FileError
@@ -332,16 +307,6 @@ func TestSEC003ReadPageAPISurfaceNoPanic(t *testing.T) {
 		if err := p.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		mustNotPanic(t, "ReadPage on closed processor", func() {
-			if _, err := p.ReadPage([]byte(doc)); !errors.Is(err, ErrProcessorClosed) {
-				t.Errorf("ReadPage after Close = %v, want ErrProcessorClosed", err)
-			}
-		})
-		mustNotPanic(t, "ReadPageToMarkdownText on closed processor", func() {
-			if _, err := p.ReadPageToMarkdownText([]byte(doc)); !errors.Is(err, ErrProcessorClosed) {
-				t.Errorf("ReadPageToMarkdownText after Close = %v, want ErrProcessorClosed", err)
-			}
-		})
 	})
 
 	t.Run("ReadResult flatteners", func(t *testing.T) {

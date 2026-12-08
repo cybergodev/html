@@ -581,3 +581,58 @@ func TestIsValidMediaType(t *testing.T) {
 		})
 	}
 }
+
+// TestIsEmbedVideoURL pins the AND-composition its doc comment promises keeps
+// links.go's extractEmbedLinks and media.go's parse{Iframe,Embed}Node in
+// agreement: a source qualifies an embed element only when it is both a
+// usable URL and a recognized video source.
+func TestIsEmbedVideoURL(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		url  string
+		want bool
+	}{
+		{"https://www.youtube.com/embed/abc123", true},
+		{"http://example.com/video.mp4", true},
+		// The extension scan reads the URL path only: a .webm in the query
+		// string does not qualify the source.
+		{"https://example.com/watch?v=x.webm", false},
+		{"", false},                              // not a usable URL
+		{"javascript:alert(1).mp4", false},       // video-shaped but unsafe URL
+		{"https://example.com/page.html", false}, // usable URL, not a video
+		{"player.vimeo.com/video/98765", true},   // embed-host pattern
+	}
+	for _, tt := range tests {
+		if got := IsEmbedVideoURL(tt.url); got != tt.want {
+			t.Errorf("IsEmbedVideoURL(%q) = %v, want %v", tt.url, got, tt.want)
+		}
+	}
+}
+
+// TestEmbedPlatformName pins the boundary-checked platform labels: the known
+// embed hosts map to their human-readable names, and — mirroring the
+// hasEmbedPattern discipline — a host merely CONTAINING a platform token
+// (notyoutube.com) must not be titled.
+func TestEmbedPlatformName(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		url  string
+		want string
+	}{
+		{"https://www.youtube.com/embed/abc", "YouTube"},
+		{"https://www.youtube-nocookie.com/embed/abc", "YouTube"},
+		{"HTTPS://WWW.YOUTUBE.COM/EMBED/ABC", "YouTube"}, // ToLower path
+		{"https://player.vimeo.com/video/123", "Vimeo"},
+		{"https://www.dailymotion.com/embed/video/x", "Dailymotion"},
+		{"https://notyoutube.com/embed/abc", ""},
+		{"https://example.com/watch?v=abc", ""},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		if got := EmbedPlatformName(tt.url); got != tt.want {
+			t.Errorf("EmbedPlatformName(%q) = %q, want %q", tt.url, got, tt.want)
+		}
+	}
+}

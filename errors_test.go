@@ -130,12 +130,13 @@ func TestConfigError(t *testing.T) {
 		tests := []struct {
 			name  string
 			field string
-			value interface{}
+			value any
 		}{
 			{"int value", "MaxDepth", 100},
 			{"string value", "Encoding", "utf-8"},
 			{"negative int", "MaxInputSize", -1},
 			{"zero int", "WorkerPoolSize", 0},
+			{"nil value", "Scorer", nil},
 		}
 
 		for _, tt := range tests {
@@ -255,6 +256,7 @@ func TestSentinelErrors(t *testing.T) {
 		{"ErrProcessingTimeout", ErrProcessingTimeout, "timeout"},
 		{"ErrFileNotFound", ErrFileNotFound, "not found"},
 		{"ErrInvalidFilePath", ErrInvalidFilePath, "path"},
+		{"ErrInternalPanic", ErrInternalPanic, "panic"},
 	}
 
 	for _, tt := range sentinelErrors {
@@ -270,65 +272,6 @@ func TestSentinelErrors(t *testing.T) {
 			}
 		})
 	}
-}
-func TestErrorIsUsage(t *testing.T) {
-	t.Parallel()
-
-	t.Run("errors.Is with InputError", func(t *testing.T) {
-		err := newInputError("Extract", 10000, 5000, nil)
-		if !errors.Is(err, ErrInputTooLarge) {
-			t.Error("errors.Is should match ErrInputTooLarge")
-		}
-	})
-
-	t.Run("errors.Is with ConfigError", func(t *testing.T) {
-		err := newConfigError("Field", "value", "message")
-		if !errors.Is(err, ErrInvalidConfig) {
-			t.Error("errors.Is should match ErrInvalidConfig")
-		}
-	})
-
-	t.Run("errors.Is with FileError and nil inner error", func(t *testing.T) {
-		err := newFileError("Op", "path", nil)
-		if !errors.Is(err, ErrInvalidFilePath) {
-			t.Error("errors.Is should match ErrInvalidFilePath for nil inner error")
-		}
-	})
-
-	t.Run("errors.Is with FileError unwraps to inner error", func(t *testing.T) {
-		innerErr := errors.New("test")
-		err := newFileError("Op", "path", innerErr)
-		if !errors.Is(err, innerErr) {
-			t.Error("errors.Is should match inner error")
-		}
-	})
-
-	t.Run("errors.Is negative case", func(t *testing.T) {
-		err := newConfigError("Field", "value", "message")
-		if errors.Is(err, ErrInputTooLarge) {
-			t.Error("ConfigError should not match ErrInputTooLarge")
-		}
-	})
-}
-
-func TestErrInternalPanic(t *testing.T) {
-	t.Parallel()
-
-	t.Run("sentinel error exists", func(t *testing.T) {
-		if ErrInternalPanic == nil {
-			t.Error("ErrInternalPanic should not be nil")
-		}
-		if ErrInternalPanic.Error() == "" {
-			t.Error("ErrInternalPanic should have a message")
-		}
-	})
-
-	t.Run("error message contains expected text", func(t *testing.T) {
-		msg := ErrInternalPanic.Error()
-		if !strings.Contains(msg, "panic") {
-			t.Errorf("ErrInternalPanic message should contain 'panic': %s", msg)
-		}
-	})
 }
 
 // TestFileErrorMarshalJSON covers FileError.MarshalJSON (previously 0% coverage)
@@ -418,25 +361,85 @@ func TestFileErrorEmptyPathPlaceholder(t *testing.T) {
 	}
 }
 
-// TestPathTraversalMatchesErrInvalidFilePath pins the sentinel wrap: the
-// traversal rejection is the one FileError whose underlying error is ad-hoc,
-// and before the wrap it matched no sentinel — errors.Is was false for both
-// ErrFileNotFound and ErrInvalidFilePath, leaving string-matching on Error()
-// as the only programmatic detection.
+// TestPathTraversalMatchesErrInvalidFilePath pins the sentinel wrap across
+// traversal shapes: the traversal rejection is the one FileError whose
+// underlying error is ad-hoc, and before the wrap it matched no sentinel —
+// errors.Is was false for both ErrFileNotFound and ErrInvalidFilePath,
+// leaving string-matching on Error() as the only programmatic detection.
 func TestPathTraversalMatchesErrInvalidFilePath(t *testing.T) {
 	t.Parallel()
 
-	_, err := ExtractFromFile(`../escape.html`)
-	if err == nil {
-		t.Fatal("ExtractFromFile accepted a parent-directory path")
+	tests := []struct {
+		name    string
+		path    string
+		wantMsg bool // assert the "path traversal" rejection message
+	}{
+		{"parent reference", `../escape.html`, true},
+		{"deep parent reference", "subdir/../../escape.html", true},
+		// On Windows this is a traversal; on POSIX the backslash names no real
+		// file, so it is rejected as not-found — either way it must not succeed.
+		{"windows-style parent reference", `..\escape.html`, false},
 	}
-	if !strings.Contains(err.Error(), "path traversal") {
-		t.Fatalf("error = %v, want a path-traversal rejection", err)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := ExtractFromFile(tt.path)
+			if err == nil {
+				t.Fatalf("ExtractFromFile(%q) succeeded, want rejection", tt.path)
+			}
+			if tt.wantMsg && !strings.Contains(err.Error(), "path traversal") {
+				t.Errorf("error = %v, want a path-traversal rejection", err)
+			}
+			if !errors.Is(err, ErrInvalidFilePath) {
+				t.Errorf("errors.Is(%q, ErrInvalidFilePath) = false, want true", tt.path)
+			}
+			if errors.Is(err, ErrFileNotFound) {
+				t.Errorf("errors.Is(%q, ErrFileNotFound) = true, want false", tt.path)
+			}
+		})
 	}
-	if !errors.Is(err, ErrInvalidFilePath) {
-		t.Errorf("errors.Is(traversal, ErrInvalidFilePath) = false, want true")
-	}
-	if errors.Is(err, ErrFileNotFound) {
-		t.Errorf("errors.Is(traversal, ErrFileNotFound) = true, want false")
-	}
+}
+
+// TestErrorJSONSerialization pins the default JSON surface of InputError and
+// ConfigError: they carry only exported fields, and callers that serialize
+// errors across an API boundary must find the diagnostic fields (not the
+// formatted message) under the struct field names. FileError's custom
+// MarshalJSON is pinned separately by TestFileErrorMarshalJSON.
+func TestErrorJSONSerialization(t *testing.T) {
+	t.Parallel()
+
+	t.Run("InputError", func(t *testing.T) {
+		data, err := json.Marshal(&InputError{Op: "Extract", Size: 20, MaxSize: 10})
+		if err != nil {
+			t.Fatalf("Marshal(InputError): %v", err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatalf("Unmarshal back: %v (data %s)", err, data)
+		}
+		for _, key := range []string{"Op", "Size", "MaxSize"} {
+			if _, ok := got[key]; !ok {
+				t.Errorf("serialized InputError %s missing key %q: %s", "Op/Size/MaxSize", key, data)
+			}
+		}
+	})
+
+	t.Run("ConfigError", func(t *testing.T) {
+		data, err := json.Marshal(newConfigError("MaxDepth", -1, "must be positive"))
+		if err != nil {
+			t.Fatalf("Marshal(ConfigError): %v", err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatalf("Unmarshal back: %v (data %s)", err, data)
+		}
+		if got["Field"] != "MaxDepth" || got["Message"] != "must be positive" {
+			t.Errorf("serialized ConfigError = %s, want Field=MaxDepth and Message", data)
+		}
+		if _, ok := got["Value"]; !ok {
+			t.Errorf("serialized ConfigError missing Value key: %s", data)
+		}
+	})
 }

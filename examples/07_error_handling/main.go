@@ -185,6 +185,13 @@ func main() {
 		}
 	}
 
+	// A batch larger than the fixed 10,000-item cap is rejected wholesale:
+	// no document is extracted and every Errors[i] carries ErrBatchTooLarge.
+	oversize := processor2.ExtractBatch(make([][]byte, 10001))
+	if len(oversize.Errors) > 0 && errors.Is(oversize.Errors[0], html.ErrBatchTooLarge) {
+		fmt.Printf("\n✓ %d-item batch → ErrBatchTooLarge (rejected wholesale)\n", len(oversize.Errors))
+	}
+
 	fmt.Println("\n✓ Continue processing on individual failures")
 	fmt.Println("✓ Track and report aggregate results")
 	fmt.Println("✓ Results[i] is nil ⇔ Errors[i] is non-nil (same index)")

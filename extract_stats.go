@@ -1,6 +1,5 @@
-// extract_stats.go holds result statistics and metadata parsing: word
-// counting (incl. CJK), reading time, extraction confidence, and
-// published-time layouts.
+// extract_stats.go holds result statistics and metadata parsing: word counting (incl. CJK),
+// reading time, extraction confidence, and published-time layouts.
 
 package html
 
@@ -12,7 +11,8 @@ import (
 
 // asciiWordSpace marks the ASCII bytes that end a word for countWords: the
 
-// four whitespace bytes that separate words. A table lookup replaces the
+// four whitespace bytes that separate words.
+// A table lookup replaces the
 
 // four-way comparison chain in the per-byte loop (countWords was a profiled
 
@@ -27,13 +27,15 @@ var asciiWordSpace = [256]bool{
 
 // countWords counts whitespace-separated words, additionally counting each
 
-// CJK ideograph, kana, or Hangul syllable as one word. CJK text is
+// CJK ideograph, kana, or Hangul syllable as one word.
+// CJK text is
 
 // conventionally written without inter-word spaces, so a whitespace-only
 
 // scan reported a whole paragraph as a single word and skewed WordCount and
 
-// ReadingTime for CJK documents. The cjk return value counts those CJK
+// ReadingTime for CJK documents.
+// The cjk return value counts those CJK
 
 // characters so calculateReadingTime can apply a per-script reading rate.
 
@@ -45,8 +47,8 @@ func (p *Processor) countWords(text string) (words, cjk int) {
 	count := 0
 	inWord := false
 	for i := 0; i < n; {
-		// Skip ATX heading markers ("# " … "###### ") at the start of a line:
-		// the structured text pass emits them, and structure is not a word.
+		// Skip ATX heading markers ("# " … "###### ") at the start of a line: the structured text pass emits them,
+		// and structure is not a word.
 		// A '#' not followed by a space ("#hashtag") is content and counts.
 		if text[i] == '#' && (i == 0 || text[i-1] == '\n') {
 			j := i
@@ -76,8 +78,7 @@ func (p *Processor) countWords(text string) (words, cjk int) {
 			cjk++
 			inWord = false
 		} else if !inWord {
-			// Non-CJK multi-byte scripts (Cyrillic, Greek, accented Latin,
-			// emoji, ...) follow the same run-of-non-space rule as ASCII.
+			// Non-CJK multi-byte scripts (Cyrillic, Greek, accented Latin, emoji, ...) follow the same run-of-non-space rule as ASCII.
 			inWord = true
 			count++
 		}
@@ -108,7 +109,8 @@ func isCJKRune(r rune) bool {
 
 // CJK characters (countWords already folded each CJK character into words,
 
-// so the CJK share is split out here). CJK reading speed is conventionally
+// so the CJK share is split out here).
+// CJK reading speed is conventionally
 
 // quoted in characters per minute, and it is roughly 1.75× the English
 
@@ -123,7 +125,8 @@ func (p *Processor) calculateReadingTime(wordCount, cjkChars int) time.Duration 
 	return time.Duration(minutes * float64(time.Minute))
 }
 
-// lowConfidencePhrases are consent-wall and paywall boilerplate markers. A
+// lowConfidencePhrases are consent-wall and paywall boilerplate markers.
+// A
 
 // short extraction whose opening text matches one of them almost certainly
 
@@ -169,9 +172,9 @@ func computeExtractionConfidence(method, text string, bodyTextLen int) float64 {
 	}
 
 	if method == extractionMethodListing {
-		// A listing's card list is the page's real content, but consumers
-		// treat articles and listings differently; the paywall check below
-		// still applies to listings trapped behind a wall.
+		// A listing's card list is the page's real content,
+		// but consumers treat articles and listings differently;
+		// the paywall check below still applies to listings trapped behind a wall.
 		if textLen < paywallTextMaxChars && containsLowConfidencePhrase(text) {
 			return 0.4
 		}
@@ -182,9 +185,8 @@ func computeExtractionConfidence(method, text string, bodyTextLen int) float64 {
 		return 0.4
 	}
 
-	// A sane article covers a reasonable share of the page's visible text. A
-	// body with no text (or no <body> at all) makes the ratio vacuous — treat
-	// it as satisfied rather than penalizing every extraction from it.
+	// A sane article covers a reasonable share of the page's visible text.
+	// A body with no text (or no <body> at all) makes the ratio vacuous — treat it as satisfied rather than penalizing every extraction from it.
 	ratioOK := bodyTextLen <= 0 || float64(textLen) >= confidentBodyRatio*float64(bodyTextLen)
 
 	if method == extractionMethodArticle {

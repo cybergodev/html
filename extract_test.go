@@ -5,45 +5,10 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/net/html"
 )
-
-// TestContainsASCIIFold pins the boundary behavior of the unexported
-// containsASCIIFold helper. The function ASCII-case-folds the *haystack* and
-// compares against the needle verbatim, so per its sole production caller
-// (extract.go, needle "nofollow") the needle must be supplied lower-case. These
-// cases exercise that contract at its edges: case folding, no-match, and the
-// empty / over-long needle boundaries.
-func TestContainsASCIIFold(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name   string
-		s      string
-		substr string
-		want   bool
-	}{
-		{"exact lowercase match", "rel=nofollow", "nofollow", true},
-		{"mixed-case haystack", "rel=NoFollow", "nofollow", true},
-		{"uppercase haystack", "REL=NOFOLLOW", "nofollow", true},
-		{"substring embedded", "a nofollow b", "nofollow", true},
-		{"no match different word", "rel=dofollow", "nofollow", false},
-		{"needle longer than haystack", "nf", "nofollow", false},
-		{"empty needle matches anywhere", "anything", "", true},
-		{"empty haystack empty needle", "", "", true},
-		{"empty haystack non-empty needle", "", "x", false},
-		{"ascii prefix before multibyte tail", "caf\xc3\xa9", "caf", true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := containsASCIIFold(tt.s, tt.substr); got != tt.want {
-				t.Errorf("containsASCIIFold(%q, %q) = %v, want %v", tt.s, tt.substr, got, tt.want)
-			}
-		})
-	}
-}
 
 // TestPackageLevelWrappers_ConfigErrors drives the two shared error branches
 // that all package-level Extract*/ExtractText* convenience wrappers funnel
@@ -373,10 +338,12 @@ func TestContainsLowConfidencePhrase(t *testing.T) {
 // Position lookup and body-length boundaries ([FIX-001] boundary additions)
 // ---------------------------------------------------------------------------
 
-// TestLinkByPositionBoundaries pins linkByPosition's guard and fallback
+// TestLinkByPositionBoundaries pins linkByPosition's guard and lookup
 // branches: non-positive positions stay not-found, skipped positions in an
-// ascending slice miss, and a non-ascending (hand-built) slice takes the
-// last-wins linear scan instead of the binary search.
+// ascending slice miss, and a non-ascending (hand-built) slice is routed to
+// linkByPositionLinear by formatInlineLinks' linksAscending check — the
+// last-wins contract itself is pinned on the linear lookup in
+// TestLinkByPositionLinear, since linkByPosition is binary-search-only.
 func TestLinkByPositionBoundaries(t *testing.T) {
 	t.Parallel()
 
@@ -400,16 +367,28 @@ func TestLinkByPositionBoundaries(t *testing.T) {
 		}
 	}
 
+	// A hand-built non-ascending slice routes through linkByPositionLinear
+	// (selected once per formatInlineLinks call). These rows only survive the
+	// binary search by coincidence of the data; the linear contract is pinned
+	// separately below.
 	manual := []LinkInfo{
 		{URL: "first", Position: 2},
 		{URL: "second", Position: 1},
 		{URL: "dup-late", Position: 2},
 	}
-	if l, ok := linkByPosition(manual, 2); !ok || l.URL != "dup-late" {
-		t.Errorf("linkByPosition(non-ascending, 2) = (%v, %v), want last-wins (dup-late, true)", l.URL, ok)
+	if linksAscending(manual) {
+		t.Fatal("manual slice must be non-ascending for this test to exercise the linear fallback routing")
 	}
-	if _, ok := linkByPosition(manual, 3); ok {
-		t.Error("linkByPosition(non-ascending, 3) = found, want not-found")
+	if l, ok := linkByPositionLinear(manual, 2); !ok || l.URL != "dup-late" {
+		t.Errorf("linkByPositionLinear(non-ascending, 2) = (%v, %v), want last-wins (dup-late, true)", l.URL, ok)
+	}
+	if _, ok := linkByPositionLinear(manual, 3); ok {
+		t.Error("linkByPositionLinear(non-ascending, 3) = found, want not-found")
+	}
+	for _, pos := range []int{0, -1} {
+		if _, ok := linkByPositionLinear(manual, pos); ok {
+			t.Errorf("linkByPositionLinear(non-ascending, %d) = found, want not-found for non-positive positions", pos)
+		}
 	}
 }
 
@@ -440,14 +419,14 @@ func TestBodyTextLengthBoundaries(t *testing.T) {
 }
 
 // TestExtractInlineDataURLImage pins C-2 end to end: a base64 inline image
-// between MaxURLLength and MaxDataURILength is collected. IsValidURL's flat
-// MaxURLLength gate used to reject every real inline image before its data:
+// between maxURLLength and maxDataURILength is collected. IsValidURL's flat
+// maxURLLength gate used to reject every real inline image before its data:
 // branch (and its 100KB ceiling) could ever run, silently dropping it from
 // Result.Images while the DOM sanitizer kept the attribute.
 func TestExtractInlineDataURLImage(t *testing.T) {
 	t.Parallel()
 
-	src := "data:image/png;base64," + strings.Repeat("A", 3000) // > MaxURLLength (2000), < MaxDataURILength (100000)
+	src := "data:image/png;base64," + strings.Repeat("A", 3000) // > maxURLLength (2000), < maxDataURILength (100000)
 	doc := `<html><body><article><h1>Title</h1><img src="` + src + `" alt="chart"><p>Body text long enough for stable article selection by the scoring pass.</p></article></body></html>`
 
 	res, err := Extract([]byte(doc))
@@ -455,7 +434,7 @@ func TestExtractInlineDataURLImage(t *testing.T) {
 		t.Fatalf("Extract: %v", err)
 	}
 	if len(res.Images) != 1 {
-		t.Fatalf("images = %d, want 1 (a data URL within MaxDataURILength must be collected)", len(res.Images))
+		t.Fatalf("images = %d, want 1 (a data URL within maxDataURILength must be collected)", len(res.Images))
 	}
 	if res.Images[0].URL != src {
 		t.Fatalf("image URL = %.40s…, want the data URL verbatim", res.Images[0].URL)
@@ -522,5 +501,178 @@ func TestExtractTableTemplateRowsNotRendered(t *testing.T) {
 	}
 	if !strings.Contains(md, "RealRow") {
 		t.Fatalf("token path lost the real row: %q", md)
+	}
+}
+
+// TestExtractSkipsInvisibleUIText pins the AD-002 skip-policy fix: <template>
+// boilerplate (row templates, menu templates — inert in a browser) must not
+// reach Result.Text on the default config, and the same must hold for
+// <svg>/<math> text when EnableSanitization is disabled — the extraction pass
+// skips ExtractionSkipTag subtrees itself instead of relying on SanitizeDOM
+// having removed them, matching the scoring pass (metricsSkipTags) and the
+// image/link collector.
+func TestExtractSkipsInvisibleUIText(t *testing.T) {
+	t.Parallel()
+
+	doc := `<!DOCTYPE html><html><head><title>T</title></head><body><article>
+		<h1>H</h1><p>Para one with words.</p>
+		<template><p>template-only boilerplate</p></template>
+		<p>Para two.</p></article></body></html>`
+
+	res, err := Extract([]byte(doc), DefaultConfig())
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	if strings.Contains(res.Text, "template-only boilerplate") {
+		t.Fatalf("template content leaked into Text: %q", res.Text)
+	}
+	if !strings.Contains(res.Text, "Para two.") {
+		t.Fatalf("Text lost real content: %q", res.Text)
+	}
+
+	nosanitize := `<!DOCTYPE html><html><body><article><h1>H</h1>
+		<p>Para one with words.</p>
+		<svg><text>svg badge label</text></svg>
+		<p>Para two.</p></article></body></html>`
+	cfg := DefaultConfig()
+	cfg.EnableSanitization = false
+	res2, err := Extract([]byte(nosanitize), cfg)
+	if err != nil {
+		t.Fatalf("Extract with sanitization off: %v", err)
+	}
+	if strings.Contains(res2.Text, "svg badge label") {
+		t.Fatalf("svg text leaked into Text with sanitization disabled: %q", res2.Text)
+	}
+	if !strings.Contains(res2.Text, "Para two.") {
+		t.Fatalf("Text lost real content with sanitization disabled: %q", res2.Text)
+	}
+}
+
+// TestExtractBodyModeExcludesHead pins the AD-002 body-mode fix: with
+// ExtractArticle disabled, extraction runs on <body> (the mode's documented
+// contract, examples/01_quick_start), so the page <title> — metadata every
+// real page declares — must not be prepended to Text or inflate
+// WordCount/ReadingTime. Result.Title still resolves from <title>.
+func TestExtractBodyModeExcludesHead(t *testing.T) {
+	t.Parallel()
+
+	doc := `<!DOCTYPE html><html><head><title>My Secret Page Title</title></head><body>
+		<h1>Real Heading</h1><p>Real body paragraph with content.</p></body></html>`
+
+	cfg := DefaultConfig()
+	cfg.ExtractArticle = false
+	res, err := Extract([]byte(doc), cfg)
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	if strings.Contains(res.Text, "My Secret Page Title") {
+		t.Fatalf("page <title> leaked into body-mode Text: %q", res.Text)
+	}
+	if !strings.Contains(res.Text, "Real body paragraph") {
+		t.Fatalf("body-mode Text lost real content: %q", res.Text)
+	}
+	// "My Secret Page Title" is five words; the body text is seven. Pinning
+	// the count catches the leak through WordCount even if a future Text
+	// assertion is loosened.
+	if res.WordCount != 7 {
+		t.Fatalf("WordCount = %d, want 7 (the five title words must not inflate the count)", res.WordCount)
+	}
+	if res.Title != "My Secret Page Title" {
+		t.Fatalf("Title = %q, want the page title (title resolution is unaffected)", res.Title)
+	}
+}
+
+// ============================================================================
+// Timeout Watchdog Ceiling Boundary
+// ============================================================================
+
+// TestMaxTimeoutWatchdogsGuard pins the goroutine-leak guard: with the
+// watchdog census at its ceiling, a timed extraction must be rejected with
+// ErrTooManyConcurrentOps instead of spawning another watchdog goroutine.
+// Serial on purpose: it manipulates the shared activeTimeoutGoroutines
+// counter (restored on cleanup); serial tests cannot interleave with
+// suspended parallel tests.
+func TestMaxTimeoutWatchdogsGuard(t *testing.T) {
+	prev := activeTimeoutGoroutines.Load()
+	t.Cleanup(func() { activeTimeoutGoroutines.Store(prev) })
+	activeTimeoutGoroutines.Store(int64(maxTimeoutGoroutines))
+
+	cfg := DefaultConfig()
+	cfg.ProcessingTimeout = time.Second
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	_, err = p.Extract([]byte("<p>must be rejected by the watchdog ceiling</p>"))
+	if !errors.Is(err, ErrTooManyConcurrentOps) {
+		t.Fatalf("watchdog ceiling: err = %v, want ErrTooManyConcurrentOps", err)
+	}
+}
+
+// ============================================================================
+// Processing-Deadline Mid-Pipeline Boundary
+// ============================================================================
+
+// TestProcessingDeadlineInterruptsMidPipeline drives an already-expired
+// processing deadline (ProcessingTimeout=1ns) through the three extraction
+// pipelines. The cooperative cancellation checks that sit BETWEEN the early
+// entry guards and the parse (covered only when the deadline expires after
+// encoding detection) execute here — either in-line or in the straggler
+// goroutine, both of which record coverage.
+func TestProcessingDeadlineInterruptsMidPipeline(t *testing.T) {
+	// Serial: spawns watchdog straggler goroutines that touch shared counters.
+	doc := []byte(strings.Repeat("<html><body><p>Deadline fires before this paragraph is processed. </p>", 4000) + "</body></html>")
+
+	newTimed := func() *Processor {
+		cfg := DefaultConfig()
+		cfg.ProcessingTimeout = time.Nanosecond
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("Extract", func(t *testing.T) {
+		p := newTimed()
+		defer func() { _ = p.Close() }()
+		_, err := p.Extract(doc)
+		if !errors.Is(err, ErrProcessingTimeout) {
+			t.Fatalf("err = %v, want ErrProcessingTimeout", err)
+		}
+	})
+
+	t.Run("ExtractAllLinks", func(t *testing.T) {
+		p := newTimed()
+		defer func() { _ = p.Close() }()
+		_, err := p.ExtractAllLinks(doc)
+		if !errors.Is(err, ErrProcessingTimeout) {
+			t.Fatalf("err = %v, want ErrProcessingTimeout", err)
+		}
+	})
+
+	t.Run("ReadPage", func(t *testing.T) {
+		p := newTimed()
+		defer func() { _ = p.Close() }()
+		_, err := p.ReadPage(doc)
+		if !errors.Is(err, ErrProcessingTimeout) {
+			t.Fatalf("err = %v, want ErrProcessingTimeout", err)
+		}
+	})
+}
+
+// ============================================================================
+// Parser Micro-Boundaries (white-box, unreachable via public API)
+// ============================================================================
+
+// TestExtractTitleNilDocument pins extractTitle's nil-document guard, which
+// the public pipeline cannot reach (processContentWithContext always passes a
+// parsed document) but a future caller could trip over.
+func TestExtractTitleNilDocument(t *testing.T) {
+	p := &Processor{}
+	if got := p.extractTitle(nil, nil, ""); got != "" {
+		t.Errorf("extractTitle(nil) = %q, want empty", got)
 	}
 }

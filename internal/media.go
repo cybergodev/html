@@ -116,6 +116,16 @@ func IsVideoURL(url string) bool {
 	return detectVideoType(lowerURL) != "" || hasEmbedPattern(lowerURL)
 }
 
+// IsEmbedVideoURL reports whether src qualifies an iframe/embed/object element
+// as a video source: a usable URL that IsVideoURL accepts. It is the single
+// source for links.go's extractEmbedLinks and media.go's parse{Iframe,Embed}Node
+// — the predicate was previously composed independently in both files and
+// agreed only by manual discipline, so any one-sided change would have made
+// ExtractAllLinks and Result.Videos disagree about the same element.
+func IsEmbedVideoURL(src string) bool {
+	return IsValidURL(src) && IsVideoURL(src)
+}
+
 // DetectVideoType detects the video MIME type from a URL
 func DetectVideoType(url string) string {
 	lowerURL := strings.ToLower(url)
@@ -184,20 +194,57 @@ func detectAudioType(url string) string {
 // embed videos.
 func hasEmbedPattern(url string) bool {
 	for _, pattern := range embedPatterns {
-		start := 0
-		for {
-			idx := strings.Index(url[start:], pattern)
-			if idx < 0 {
-				break
-			}
-			idx += start
-			if idx == 0 || url[idx-1] == '/' || url[idx-1] == '.' {
-				return true
-			}
-			start = idx + 1
+		if embedPatternAtBoundary(url, pattern) {
+			return true
 		}
 	}
 	return false
+}
+
+// embedPatternAtBoundary reports whether pattern occurs in url at a domain
+// boundary (start-of-string, '/', or '.'); see hasEmbedPattern. Factored out
+// so EmbedPlatformName can classify WHICH platform matched without a bare
+// substring test.
+func embedPatternAtBoundary(url, pattern string) bool {
+	start := 0
+	for {
+		idx := strings.Index(url[start:], pattern)
+		if idx < 0 {
+			return false
+		}
+		idx += start
+		if idx == 0 || url[idx-1] == '/' || url[idx-1] == '.' {
+			return true
+		}
+		start = idx + 1
+	}
+}
+
+// embedPlatformLabels maps the embed-host patterns of the supported embed platforms
+// (the only ones the embed title fallback ever named) to their labels. Kept
+// in sync with embedPatterns by construction: both lists are lowercase host
+// paths, and the label lookup runs the same boundary-checked match.
+var embedPlatformLabels = [...]struct{ pattern, label string }{
+	{"youtube.com/embed/", "YouTube"},
+	{"youtube-nocookie.com/embed/", "YouTube"},
+	{"player.vimeo.com/video/", "Vimeo"},
+	{"dailymotion.com/embed/", "Dailymotion"},
+}
+
+// EmbedPlatformName returns the human-readable platform label ("YouTube",
+// "Vimeo", "Dailymotion") when url points at that platform's known embed
+// host, or "" otherwise. Exported for links.go's embed title fallback, whose
+// bare-substring form titled a URL on ANY host containing "youtube"
+// (notyoutube.com included); the boundary-checked match here is the same
+// discipline hasEmbedPattern applies to classification.
+func EmbedPlatformName(url string) string {
+	lowerURL := strings.ToLower(url)
+	for _, p := range embedPlatformLabels {
+		if embedPatternAtBoundary(lowerURL, p.pattern) {
+			return p.label
+		}
+	}
+	return ""
 }
 
 // HasMediaReference reports whether content contains a byte sequence that could

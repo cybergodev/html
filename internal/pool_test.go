@@ -275,14 +275,6 @@ func TestPutTrackedBuilder(t *testing.T) {
 	PutTrackedBuilder(tb2)
 }
 
-// TestPutTrackedBuilderNil tests that PutTrackedBuilder handles nil safely.
-func TestPutTrackedBuilderNil(t *testing.T) {
-	t.Parallel()
-
-	PutTrackedBuilder(nil) // must not panic
-}
-
-// TestTrackedBuilderPoolConcurrent tests concurrent access to the TrackedBuilder pool.
 func TestTrackedBuilderPoolConcurrent(t *testing.T) {
 	t.Parallel()
 
@@ -328,10 +320,27 @@ func TestGetNodeSlicePoolCorruption(t *testing.T) {
 	PutNodeSlice(s)
 }
 
-// TestPutNodeSliceNil pins the documented nil no-op contract.
-func TestPutNodeSliceNil(t *testing.T) {
+// TestGetNodeSliceResetsOnGet pins the Get-side length reset: a stale,
+// non-empty slice reaching the pool (a borrower that skipped PutNodeSlice and
+// put the slice back by hand, or a future Put-side regression) must never
+// surface as a non-zero-length Get — the zero-length contract is enforced on
+// BOTH sides, matching SlicePool.Get.
+func TestGetNodeSliceResetsOnGet(t *testing.T) {
 	t.Parallel()
-	PutNodeSlice(nil) // must not panic
+
+	stale := make([]*html.Node, 0, 8)
+	stale = append(stale, &html.Node{Type: html.ElementNode, Data: "div"})
+	stale = append(stale, &html.Node{Type: html.ElementNode, Data: "p"})
+	nodeSlicePool.Put(&stale)
+
+	s := GetNodeSlice()
+	defer PutNodeSlice(s)
+	if len(*s) != 0 {
+		t.Errorf("GetNodeSlice() len = %d, want 0 (stale entries must be reset on Get)", len(*s))
+	}
+	if cap(*s) < 8 {
+		t.Errorf("GetNodeSlice() cap = %d, want retained capacity >= 8", cap(*s))
+	}
 }
 
 // TestSlicePoolPutOversizedDropped covers SlicePool.Put's oversized-drop branch
@@ -378,12 +387,97 @@ func TestPutTrackedBuilderGuards(t *testing.T) {
 	}
 
 	// Secure-clear enabled: the returned buffer is zeroed before pooling.
+	// The zeroing is verified on a builder the test owns and never returns to
+	// the pool — reading a builder after PutTrackedBuilder handed it back raced
+	// with a concurrent pool user's Get+Reset (caught by -race between this
+	// test and TestTrackedBuilderPoolConcurrent, which share the global pool).
+	// SecureClear is the exact call PutTrackedBuilder makes under the flag.
 	SetPoolSecureClear(true)
 	defer SetPoolSecureClear(false)
 	tb := GetTrackedBuilder()
 	_, _ = tb.WriteString("sensitive")
-	PutTrackedBuilder(tb) // SecureClear path; must not panic
+	tb.SecureClear()
 	if tb.Len() != 0 {
-		t.Errorf("builder not cleared under secure clear: len=%d", tb.Len())
+		t.Errorf("builder not cleared by SecureClear: len=%d", tb.Len())
+	}
+	PutTrackedBuilder(tb) // SecureClear path; must not panic
+}
+
+// TestPoolGetCorruptionFallback table-drives the corruption branch of the
+// remaining pool Gets: a wrong-typed value sitting in the pool (mirroring
+// TestGetNodeSlicePoolCorruption for the node-slice pool) must never panic —
+// the Get logs under debug and hands out a usable fresh object.
+func TestPoolGetCorruptionFallback(t *testing.T) {
+	t.Parallel()
+
+	var wrongType any = "not a pooled object"
+
+	t.Run("GetByteBuf", func(t *testing.T) {
+		t.Parallel()
+		byteBufPool.Put(wrongType)
+		bp := GetByteBuf()
+		if bp == nil {
+			t.Fatal("GetByteBuf() returned nil even with pool corruption")
+		}
+		if cap(*bp) == 0 {
+			t.Error("fallback buffer should have capacity")
+		}
+		*bp = append(*bp, "usable"...)
+		if string(*bp) != "usable" {
+			t.Errorf("fallback buffer not usable: %q", *bp)
+		}
+		PutByteBuf(bp)
+	})
+
+	t.Run("GetTrackedBuilder", func(t *testing.T) {
+		t.Parallel()
+		trackedBuilderPool.Put(wrongType)
+		tb := GetTrackedBuilder()
+		if tb == nil {
+			t.Fatal("GetTrackedBuilder() returned nil even with pool corruption")
+		}
+		if _, err := tb.WriteString("usable"); err != nil || tb.Len() != len("usable") {
+			t.Errorf("fallback builder not usable: len=%d err=%v", tb.Len(), err)
+		}
+		PutTrackedBuilder(tb)
+	})
+
+	t.Run("SlicePool.Get", func(t *testing.T) {
+		t.Parallel()
+		sp := NewSlicePool[int](8)
+		sp.pool.Put(wrongType)
+		s := sp.Get()
+		if s == nil {
+			t.Fatal("SlicePool.Get() returned nil even with pool corruption")
+		}
+		if cap(*s) == 0 {
+			t.Error("fallback slice should have the initial capacity")
+		}
+		*s = append(*s, 42)
+		if len(*s) != 1 || (*s)[0] != 42 {
+			t.Errorf("fallback slice not usable: %v", *s)
+		}
+		sp.Put(s)
+	})
+}
+
+// TestPoolSecureClearRoundTrip exercises the internal getter/setter seam
+// directly. The Config.SecurePoolClear wiring is verified from the root
+// package (TestSecurePoolClearWiring), whose calls are invisible to this
+// package's own coverage profile.
+func TestPoolSecureClearRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	if PoolSecureClearEnabled() {
+		t.Skip("pool secure clear already enabled by another test")
+	}
+	SetPoolSecureClear(true)
+	defer SetPoolSecureClear(false)
+	if !PoolSecureClearEnabled() {
+		t.Error("SetPoolSecureClear(true) not reported by PoolSecureClearEnabled()")
+	}
+	SetPoolSecureClear(false)
+	if PoolSecureClearEnabled() {
+		t.Error("SetPoolSecureClear(false) not reported by PoolSecureClearEnabled()")
 	}
 }

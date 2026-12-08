@@ -1,5 +1,6 @@
 // extraction.go provides content extraction, table processing, and text manipulation
 // functionality that is not part of the public API.
+
 package internal
 
 import (
@@ -74,7 +75,12 @@ func extractTextWithStructure(node *html.Node, tb *table.TrackedBuilder, imageCo
 		if node.Type == html.ElementNode && IsRawTextElement(node.Data) {
 			return
 		}
-	} else if isSkipElement(node) {
+	} else if isSkipElement(node) ||
+		// ExtractionSkipTag mirrors the collector's content-mode pruning so
+		// both passes observe the same node set: template/svg/math/head/title
+		// carry no browser-visible text, and skipping them here (rather than
+		// relying on SanitizeDOM) keeps that true with sanitization disabled.
+		(node.Type == html.ElementNode && ExtractionSkipTag(node.Data)) {
 		return
 	}
 	if node.Type == html.TextNode {
@@ -221,7 +227,12 @@ func extractTextWithStructure(node *html.Node, tb *table.TrackedBuilder, imageCo
 						if useTokens {
 							text = cellText(child)
 						} else {
-							text = GetTextContent(child)
+							// Visible-text variant: the plain path skips
+							// ExtractionSkipTag subtrees exactly as the token
+							// path's cellText does (template in a caption must
+							// not render while its anchors are pruned from
+							// Result.Links).
+							text = GetVisibleTextContent(child)
 						}
 						if text != "" {
 							if tb.Len() > 0 && tb.LastChar != '\n' {
@@ -390,10 +401,9 @@ func pendingListMarkerLine(tb *table.TrackedBuilder) bool {
 // Alignment contract: it increments the counters for exactly the anchors the
 // section-wide collector numbers — in chrome mode the collector prunes
 // raw-text subtrees (IsRawTextElement, template included), so the emitter
-// skips them too; in content mode the collector counts everything, and the
-// emitter mirrors GetTextContent's skip set (script/style/noscript carry no
-// anchor elements after parsing; template content is real parsed nodes and
-// is included).
+// skips them too; in content mode the collector prunes ExtractionSkipTag
+// (template/svg/math/head/title) and the emitter skips the same set, keeping
+// both passes on one node set without depending on SanitizeDOM.
 //
 // Unlike the linear text pass, this flattener never emits newlines (a
 // markdown table row is one line); whitespace between fragments collapses to
@@ -428,11 +438,13 @@ func writeTokenText(bp *[]byte, node *html.Node, imageCounter, linkCounter *int,
 		switch node.Data {
 		case "script", "style", "noscript":
 			return
-		case "template":
-			// Chrome mode: the collector prunes it, so skip entirely.
-			// Content mode: real parsed children — include, matching
-			// GetTextContent and the unpruned collector.
-			if chromeMode {
+		case "template", "svg", "math", "head", "title":
+			// Skip exactly the subtrees the section-wide collector prunes, per
+			// mode: chrome mode prunes raw-text elements (template included);
+			// content mode prunes ExtractionSkipTag (all five). In chrome mode
+			// svg/math/head/title stay in the collector's node set, so they
+			// must keep emitting here or positions would desync.
+			if !chromeMode || node.Data == "template" {
 				return
 			}
 		case "a":

@@ -47,6 +47,7 @@ func FuzzExtract(f *testing.F) {
 
 // FuzzEncodingDetection tests encoding detection robustness.
 func FuzzEncodingDetection(f *testing.F) {
+	f.Add([]byte(nil)) // empty input: the detection entry guard
 	seeds := [][]byte{
 		[]byte(`<meta charset="utf-8"><body>Test</body>`),
 		[]byte(`<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">`),
@@ -129,11 +130,6 @@ func FuzzExtractAllLinks(f *testing.F) {
 		htmlContent := `<html><body>` + input + `</body></html>`
 		_, err = p.ExtractAllLinks([]byte(htmlContent))
 
-		// Should handle any input without panic
-		if err != nil {
-			// Error is acceptable for malformed input
-			t.Logf("Got error (acceptable): %v", err)
-		}
 	})
 }
 

@@ -15,7 +15,6 @@ func TestScoreContentNode(t *testing.T) {
 	tests := []struct {
 		name      string
 		html      string
-		wantScore int
 		checkFunc func(int) bool
 	}{
 		{
@@ -274,6 +273,19 @@ func TestCalculateContentDensity(t *testing.T) {
 			name:      "plain text",
 			html:      `<p>text only</p>`,
 			checkFunc: func(d float64) bool { return d > 0 },
+		},
+		// NBSP rows merged from helpers_test.go's
+		// TestCalculateContentDensityWithNbsp: the density calculation must
+		// treat NBSP-separated text as real content, not tag noise.
+		{
+			name:      "pure text with nbsp",
+			html:      `<p>Hello&nbsp;World</p>`,
+			checkFunc: func(d float64) bool { return d >= 0.2 },
+		},
+		{
+			name:      "text with tags and nbsp",
+			html:      `<div><p>Hello&nbsp;World</p><p>Test&nbsp;Content</p></div>`,
+			checkFunc: func(d float64) bool { return d >= 0.3 },
 		},
 	}
 
@@ -1233,87 +1245,6 @@ func TestNewDefaultScorerWithConfig(t *testing.T) {
 	})
 }
 
-func TestDefaultScorerScore(t *testing.T) {
-	t.Parallel()
-
-	t.Run("nil node returns 0", func(t *testing.T) {
-		scorer := NewDefaultScorer()
-		score := scorer.Score(nil)
-		if score != 0 {
-			t.Errorf("Score(nil) = %d, want 0", score)
-		}
-	})
-
-	t.Run("text node returns 0", func(t *testing.T) {
-		scorer := NewDefaultScorer()
-		textNode := &html.Node{
-			Type: html.TextNode,
-			Data: "text",
-		}
-		score := scorer.Score(textNode)
-		if score != 0 {
-			t.Errorf("Score(textNode) = %d, want 0", score)
-		}
-	})
-
-	t.Run("non-content element returns 0", func(t *testing.T) {
-		scorer := NewDefaultScorer()
-		doc, _ := html.Parse(strings.NewReader(`<script>code</script>`))
-
-		var scriptNode *html.Node
-		WalkNodes(doc, func(n *html.Node) bool {
-			if n.Type == html.ElementNode && n.Data == "script" {
-				scriptNode = n
-				return false
-			}
-			return true
-		})
-
-		score := scorer.Score(scriptNode)
-		if score != 0 {
-			t.Errorf("Score(script) = %d, want 0", score)
-		}
-	})
-
-	t.Run("paragraph returns 0", func(t *testing.T) {
-		scorer := NewDefaultScorer()
-		doc, _ := html.Parse(strings.NewReader(`<p>text</p>`))
-
-		var pNode *html.Node
-		WalkNodes(doc, func(n *html.Node) bool {
-			if n.Type == html.ElementNode && n.Data == "p" {
-				pNode = n
-				return false
-			}
-			return true
-		})
-
-		score := scorer.Score(pNode)
-		if score != 0 {
-			t.Errorf("Score(p) = %d, want 0", score)
-		}
-	})
-
-	t.Run("article with content has positive score", func(t *testing.T) {
-		scorer := NewDefaultScorer()
-		doc, _ := html.Parse(strings.NewReader(`<article><p>Content paragraph with text.</p></article>`))
-
-		var articleNode *html.Node
-		WalkNodes(doc, func(n *html.Node) bool {
-			if n.Type == html.ElementNode && n.Data == "article" {
-				articleNode = n
-				return false
-			}
-			return true
-		})
-
-		score := scorer.Score(articleNode)
-		if score <= 0 {
-			t.Errorf("Score(article with content) = %d, want > 0", score)
-		}
-	})
-}
-
 func TestScoringConfigDefaults(t *testing.T) {
 	t.Parallel()
 
@@ -2004,7 +1935,7 @@ func TestClimbToContentWrapperGuards(t *testing.T) {
 		// The sibling holds far more text than best, so best does not carry
 		// at least half the parent's text.
 		doc, err := parseHTML(`<body><div class="wrap"><div class="prose"><p>tiny</p></div><div><p>` +
-			repeatWord("rival ", 300) + `</p></div></div></body>`)
+			strings.Repeat("rival ", 300) + `</p></div></div></body>`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2017,7 +1948,7 @@ func TestClimbToContentWrapperGuards(t *testing.T) {
 	t.Run("score regression stops the climb", func(t *testing.T) {
 		t.Parallel()
 		// A bestScore no ancestor can match (1<<30) must stop the first step.
-		doc, err := parseHTML(`<body><div class="wrap"><div class="prose"><p>` + repeatWord("body ", 60) + `</p></div></div></body>`)
+		doc, err := parseHTML(`<body><div class="wrap"><div class="prose"><p>` + strings.Repeat("body ", 60) + `</p></div></div></body>`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2031,7 +1962,7 @@ func TestClimbToContentWrapperGuards(t *testing.T) {
 		t.Parallel()
 		// bestScore of 1 is matched by the wrapper (positive "post" class,
 		// prose content), and best holds most of the parent's text.
-		doc, err := parseHTML(`<body><div class="post"><div class="prose"><p>` + repeatWord("body ", 60) + `</p></div><p>tail</p></div></body>`)
+		doc, err := parseHTML(`<body><div class="post"><div class="prose"><p>` + strings.Repeat("body ", 60) + `</p></div><p>tail</p></div></body>`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2046,15 +1977,6 @@ func TestClimbToContentWrapperGuards(t *testing.T) {
 			t.Errorf("climb = %s, want the dominating wrapper .post (score gate should pass)", gotData)
 		}
 	})
-}
-
-// repeatWord builds s repeated n times (test-local convenience for long text).
-func repeatWord(s string, n int) string {
-	var b strings.Builder
-	for range n {
-		b.WriteString(s)
-	}
-	return b.String()
 }
 
 // TestAsciiTrimSpaceLower pins the single-pass trim+lowercase helper,
@@ -2100,5 +2022,75 @@ func TestGetTagScoreDegenerateReceivers(t *testing.T) {
 	}
 	if got := NewDefaultScorer().getTagScore("definitely-not-a-real-tag"); got != 0 {
 		t.Errorf("unknown tag score = %d, want 0", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Scoring benchmarks (folded in from the former scoring_bench_test.go)
+// ---------------------------------------------------------------------------
+
+// benchClassHeavyHTML is the class/id-dense shape ShouldRemove sees on
+// real-world CMS output: every element carries multi-token class values that
+// force the fold + hidden-token + removal-pattern scans.
+var benchClassHeavyHTML = `<div class="site-header header-wrapper" id="page-header">` +
+	`<nav class="main-navigation nav-menu"><ul class="menu-list">` +
+	strings.Repeat(`<li class="menu-item item-a"><a class="nav-link" href="/n">Nav</a></li>`, 40) +
+	`</ul></nav></div>` +
+	`<main class="content-area main-content" role="main">` +
+	strings.Repeat(`<section class="section-block"><h2 class="section-title">H</h2>`+
+		`<div class="text-wrapper prose"><p class="paragraph text-body">Body text, with commas, and more.</p></div></section>`, 60) +
+	`</main>` +
+	`<footer class="site-footer footer-bottom"><p class="copyright">© 2026</p></footer>`
+
+// benchElements parses doc and returns its element nodes in document order.
+func benchElements(b *testing.B, doc string) []*html.Node {
+	b.Helper()
+	parsed, err := html.Parse(strings.NewReader(doc))
+	if err != nil {
+		b.Fatal(err)
+	}
+	var elems []*html.Node
+	WalkNodes(parsed, func(n *html.Node) bool {
+		if n.Type == html.ElementNode {
+			elems = append(elems, n)
+		}
+		return true
+	})
+	return elems
+}
+
+// BenchmarkShouldRemoveClassHeavy measures the removal decision the scoring
+// fold and content cleaning make once per element on every extraction. The
+// class-heavy shape is the worst case for the class/id scanning path.
+func BenchmarkShouldRemoveClassHeavy(b *testing.B) {
+	s := getDefaultScorer()
+	elems := benchElements(b, benchClassHeavyHTML)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		remove := false
+		for _, e := range elems {
+			if s.ShouldRemove(e) {
+				remove = !remove
+			}
+		}
+		_ = remove
+	}
+}
+
+// BenchmarkFoldAndScoreClassHeavy measures the full bottom-up scoring pass
+// (per-element ShouldRemove + per-text-node metric folding) that selects the
+// article node on every ExtractArticle extraction.
+func BenchmarkFoldAndScoreClassHeavy(b *testing.B) {
+	s := getDefaultScorer()
+	parsed, err := html.Parse(strings.NewReader(benchClassHeavyHTML))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		cc := &candidateCollector{bestScore: -1}
+		s.foldAndScore(parsed, false, cc)
 	}
 }

@@ -1,4 +1,5 @@
 // url.go provides URL parsing and resolution utilities.
+
 package internal
 
 import "strings"

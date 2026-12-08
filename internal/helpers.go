@@ -2,40 +2,20 @@ package internal
 
 import (
 	"bytes"
-	"regexp"
 	"strconv"
 	"strings"
 
 	"golang.org/x/net/html"
 )
 
-// Pre-compiled regex patterns for text processing.
-// These are compile-time constants and will panic on initialization if invalid.
-var (
-	paddingLeftRegex = regexp.MustCompile(`padding-left:\s*(\d+(?:\.\d+)?)\s*pt`)
-)
-
-// boundaryCharSets defines different character sets for word boundary detection
-type boundaryCharSet int
-
-const (
-	// boundaryStandard uses standard word boundary characters (-, _, space, tab)
-	// and digits (0-9). Digit boundaries let patterns match CSS tokens with
-	// numeric suffixes such as menu3, nav2, content1.
-	boundaryStandard boundaryCharSet = iota
-	// boundaryCSS uses CSS-specific boundary characters (;, :, space, tab, {, }, ")
-	boundaryCSS
-)
-
 // hasWordBoundary checks if a pattern appears with proper word boundaries.
-// The allowed boundary characters are determined by the boundaryCharSet parameter.
 // It scans ALL occurrences of pattern in text, returning true if any occurrence
 // has valid boundary characters (or string edges) on both sides. The previous
 // implementation checked only the first occurrence, which missed valid matches
 // when an earlier non-bounded occurrence existed — e.g. "submenu level-3-menu"
 // never matched "menu" because strings.Index found "menu" inside "submenu"
 // (no boundary before it) and stopped, ignoring the valid "menu" in "level-3-menu".
-func hasWordBoundary(text, pattern string, charSet boundaryCharSet) bool {
+func hasWordBoundary(text, pattern string) bool {
 	textLen := len(text)
 	patLen := len(pattern)
 	if patLen == 0 || patLen > textLen {
@@ -53,14 +33,14 @@ func hasWordBoundary(text, pattern string, charSet boundaryCharSet) bool {
 		// Check character before the match
 		beforeOK := idx == 0
 		if !beforeOK {
-			beforeOK = isBoundaryChar(text[idx-1], charSet)
+			beforeOK = isBoundaryChar(text[idx-1])
 		}
 
 		// Check character after the match
 		endIdx := idx + patLen
 		afterOK := endIdx >= textLen
 		if !afterOK {
-			afterOK = isBoundaryChar(text[endIdx], charSet)
+			afterOK = isBoundaryChar(text[endIdx])
 		}
 
 		if beforeOK && afterOK {
@@ -88,43 +68,36 @@ func hasWordBoundaryAt(text string, i int, pattern string) bool {
 	if text[i:i+patLen] != pattern {
 		return false
 	}
-	if i > 0 && !isBoundaryChar(text[i-1], boundaryStandard) {
+	if i > 0 && !isBoundaryChar(text[i-1]) {
 		return false
 	}
-	if end := i + patLen; end < len(text) && !isBoundaryChar(text[end], boundaryStandard) {
+	if end := i + patLen; end < len(text) && !isBoundaryChar(text[end]) {
 		return false
 	}
 	return true
 }
 
-// isBoundaryChar checks if a character is a valid boundary character.
-// For boundaryStandard, digits (0-9) are treated as boundary characters in
-// addition to -, _, space, and tab. CSS class/id naming conventions frequently
-// append numeric suffixes to semantic tokens (menu3, nav2, sidebar2, content1),
-// and these should still match their base patterns. Without digits as boundaries,
-// "nv-menu3-container" escapes the "menu" removal pattern even though it is
-// unmistakably a navigation menu element.
-func isBoundaryChar(c byte, charSet boundaryCharSet) bool {
-	switch charSet {
-	case boundaryCSS:
-		return c == ';' || c == ':' || c == ' ' || c == '\t' ||
-			c == '{' || c == '}' || c == '"'
-	case boundaryStandard:
-		return c == '-' || c == '_' || c == ' ' || c == '\t' ||
-			(c >= '0' && c <= '9')
-	default:
-		return false
-	}
+// isBoundaryChar checks if a character is a valid boundary character:
+// -, _, space, and tab, plus digits (0-9). CSS class/id naming conventions
+// frequently append numeric suffixes to semantic tokens (menu3, nav2,
+// sidebar2, content1), and these should still match their base patterns.
+// Without digits as boundaries, "nv-menu3-container" escapes the "menu"
+// removal pattern even though it is unmistakably a navigation menu element.
+func isBoundaryChar(c byte) bool {
+	return c == '-' || c == '_' || c == ' ' || c == '\t' ||
+		(c >= '0' && c <= '9')
 }
 
-// trimASCIISpaceAndNBSP trims leading/trailing ASCII whitespace (' ', '\t',
-// '\n', '\r') and NBSP (UTF-8 0xC2 0xA0) from s — the exact trim class of
-// GetTextContent's general path. The fast path previously used
-// strings.TrimSpace, whose wider Unicode White_Space set (\v, \f, U+2028, …)
-// made single-child subtrees trim differently than the same text reached
-// through the general path.
-func trimASCIISpaceAndNBSP(s string) string {
-	start := 0
+// asciiSpaceAndNBSPBounds returns the [start, end) bounds of s with leading
+// and trailing ASCII whitespace (' ', '\t', '\n', '\r') and NBSP (UTF-8
+// 0xC2 0xA0) removed — the exact trim class of GetTextContent's general path.
+// The three trim sites (trimASCIISpaceAndNBSP, textContentImpl,
+// TextContentLength) share one definition so their bounds cannot drift; the
+// earlier inline copies spelled the backward NBSP guard two ways (end-1 >
+// start vs end > start) — unreachable in practice, because the forward scan
+// never leaves a complete NBSP pair at start, but a drift hazard nonetheless.
+func asciiSpaceAndNBSPBounds(s string) (start, end int) {
+	start = 0
 	for start < len(s) {
 		c := s[start]
 		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
@@ -135,7 +108,7 @@ func trimASCIISpaceAndNBSP(s string) string {
 			break
 		}
 	}
-	end := len(s)
+	end = len(s)
 	for end > start {
 		c := s[end-1]
 		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
@@ -146,6 +119,17 @@ func trimASCIISpaceAndNBSP(s string) string {
 			break
 		}
 	}
+	return start, end
+}
+
+// trimASCIISpaceAndNBSP trims leading/trailing ASCII whitespace (' ', '\t',
+// '\n', '\r') and NBSP (UTF-8 0xC2 0xA0) from s — the exact trim class of
+// GetTextContent's general path. The fast path previously used
+// strings.TrimSpace, whose wider Unicode White_Space set (\v, \f, U+2028, …)
+// made single-child subtrees trim differently than the same text reached
+// through the general path.
+func trimASCIISpaceAndNBSP(s string) string {
+	start, end := asciiSpaceAndNBSPBounds(s)
 	return s[start:end]
 }
 
@@ -505,11 +489,57 @@ func FindElementByTag(doc *html.Node, tagName string) *html.Node {
 	return result
 }
 
+// rawTextSkipTag reports whether the element's subtree is raw text (script/
+// style/noscript) whose contents are code, not visible text. It is the skip
+// GetTextContent and TextContentLength apply on BOTH the fast and the general
+// path — the fast path must check it too, or <script>alert(1)</script> would
+// return its body on one shape and "" on another (the divergence the general
+// path's skip exists to prevent after the "evil()click" link-title leak).
+func rawTextSkipTag(tag string) bool {
+	switch tag {
+	case "script", "style", "noscript":
+		return true
+	}
+	return false
+}
+
 // GetTextContent returns the concatenated text of node and its descendants
 // with surrounding whitespace trimmed. It returns "" for a nil node.
 func GetTextContent(node *html.Node) string {
+	return textContentImpl(node, false)
+}
+
+// GetVisibleTextContent is GetTextContent with the full ExtractionSkipTag
+// policy applied: template/svg/math/head/title subtrees are skipped in
+// addition to script/style/noscript. It is the text source for plain-path
+// table cells and captions: the token path skips those subtrees in
+// writeTokenText and the content collector prunes them, so the plain path
+// (inline formats "none") must skip them too — otherwise inert template
+// markup leaks into a rendered cell while its anchors vanish from
+// Result.Links (text without a matching URL, exactly what the lockstep
+// design prevents). Title extraction keeps plain GetTextContent (<title>
+// text is wanted there).
+func GetVisibleTextContent(node *html.Node) string {
+	return textContentImpl(node, true)
+}
+
+// textContentImpl is the shared collector behind GetTextContent (skipVisible
+// false: raw text only) and GetVisibleTextContent (skipVisible true: raw text
+// plus ExtractionSkipTag). Every skip point — root guard, fast path, walk —
+// must consult the same predicate, or the two paths disagree (the divergence
+// the raw-text root guard exists to prevent).
+func textContentImpl(node *html.Node, skipVisible bool) string {
 	if node == nil {
 		return ""
+	}
+
+	// Skipped roots return "" on every path; the check must precede the fast
+	// path below or a bare <script>alert(1)</script> root would return its
+	// body here and "" through the general path.
+	if node.Type == html.ElementNode {
+		if raw := rawTextSkipTag(node.Data); raw || (skipVisible && ExtractionSkipTag(node.Data)) {
+			return ""
+		}
 	}
 
 	// Fast path: an element whose only child is a single text node that needs no
@@ -544,8 +574,7 @@ func GetTextContent(node *html.Node) string {
 		// into the title ("evil()click") on the unsanitized ExtractAllLinks
 		// path.
 		if n.Type == html.ElementNode {
-			switch n.Data {
-			case "script", "style", "noscript":
+			if raw := rawTextSkipTag(n.Data); raw || (skipVisible && ExtractionSkipTag(n.Data)) {
 				return false
 			}
 		}
@@ -557,42 +586,20 @@ func GetTextContent(node *html.Node) string {
 			}
 
 			// Single-pass: trim, normalize NBSP+newlines (entities are left
-			// alone — the HTML parser already decoded them once).
-			// Find first non-whitespace and last non-whitespace in one scan
-			// Whitespace includes: space, tab, newline, CR, and NBSP (0xC2 0xA0)
-			start := 0
-			for start < dataLen {
-				c := data[start]
-				if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-					start++
-				} else if c == 0xC2 && start+1 < dataLen && data[start+1] == 0xA0 {
-					start += 2
-				} else {
-					break
-				}
-			}
-			if start >= dataLen {
+			// alone — the HTML parser already decoded them once). The trim
+			// bounds come from the shared scan (see asciiSpaceAndNBSPBounds).
+			start, endEx := asciiSpaceAndNBSPBounds(data)
+			if start >= endEx {
 				prevEndedWithSpace = true
 				return true
-			}
-			end := dataLen - 1
-			for end > start {
-				c := data[end]
-				if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-					end--
-				} else if c == 0xA0 && end > start && data[end-1] == 0xC2 {
-					end -= 2
-				} else {
-					break
-				}
 			}
 
 			// Track leading/trailing spaces for inter-node spacing
 			startedWithSpace := start > 0
-			endedWithSpace := end < dataLen-1
+			endedWithSpace := endEx < dataLen
 
 			// Extract trimmed content and apply normalizations in one pass
-			trimmed := data[start : end+1]
+			trimmed := data[start:endEx]
 
 			// textNeedsNormalization checks exactly the two triggers the
 			// per-byte loop it replaced tests for (newline/CR, NBSP); a false
@@ -655,6 +662,12 @@ func TextContentLength(node *html.Node) int {
 		return 0
 	}
 
+	// Raw-text roots return 0 on every path, mirroring GetTextContent's guard
+	// before its fast path (same divergence, same fix).
+	if node.Type == html.ElementNode && rawTextSkipTag(node.Data) {
+		return 0
+	}
+
 	// Fast path: mirror GetTextContent's single-text-child fast path.
 	if node.Type == html.ElementNode {
 		if c := node.FirstChild; c != nil && c.NextSibling == nil && c.Type == html.TextNode {
@@ -668,11 +681,8 @@ func TextContentLength(node *html.Node) int {
 	prevEndedWithSpace := false
 
 	WalkNodes(node, func(n *html.Node) bool {
-		if n.Type == html.ElementNode {
-			switch n.Data {
-			case "script", "style", "noscript":
-				return false
-			}
+		if n.Type == html.ElementNode && rawTextSkipTag(n.Data) {
+			return false
 		}
 		if n.Type == html.TextNode {
 			data := n.Data
@@ -681,41 +691,20 @@ func TextContentLength(node *html.Node) int {
 				return true
 			}
 
-			start := 0
-			for start < dataLen {
-				c := data[start]
-				if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-					start++
-				} else if c == 0xC2 && start+1 < dataLen && data[start+1] == 0xA0 {
-					start += 2
-				} else {
-					break
-				}
-			}
-			if start >= dataLen {
+			start, endEx := asciiSpaceAndNBSPBounds(data)
+			if start >= endEx {
 				prevEndedWithSpace = true
 				return true
 			}
-			end := dataLen - 1
-			for end > start {
-				c := data[end]
-				if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-					end--
-				} else if c == 0xA0 && end > start && data[end-1] == 0xC2 {
-					end -= 2
-				} else {
-					break
-				}
-			}
 
 			startedWithSpace := start > 0
-			endedWithSpace := end < dataLen-1
+			endedWithSpace := endEx < dataLen
 
 			// trimmed is nonempty and starts/ends with non-whitespace bytes
-			// (the loops above stopped there), so its normalized form is never
+			// (the shared scan stopped there), so its normalized form is never
 			// empty — mirroring GetTextContent's `if text != ""` guard, which
 			// is therefore always true here, kept as a defensive mirror.
-			textLen := normalizedLength(data[start : end+1])
+			textLen := normalizedLength(data[start:endEx])
 			if textLen > 0 {
 				needsSpace := prevEndedWithSpace
 				if !needsSpace && total > 0 {
@@ -767,14 +756,14 @@ func IsValidURL(url string) bool {
 	if urlLen == 0 {
 		return false
 	}
-	// data: URLs are exempt from the MaxURLLength gate: they carry their own,
-	// much larger ceiling (MaxDataURILength) inside the data: branch below,
-	// and legitimate base64 images routinely exceed MaxURLLength. This mirrors
+	// data: URLs are exempt from the maxURLLength gate: they carry their own,
+	// much larger ceiling (maxDataURILength) inside the data: branch below,
+	// and legitimate base64 images routinely exceed maxURLLength. This mirrors
 	// isSafeURIWithAudit's exemption (sanitize.go); before it, this gate made
-	// the MaxDataURILength check unreachable and every real inline base64
+	// the maxDataURILength check unreachable and every real inline base64
 	// image was silently dropped at collection while the sanitizer kept it.
 	isDataURL := urlLen >= 5 && strings.EqualFold(url[:5], "data:")
-	if urlLen > MaxURLLength && !isDataURL {
+	if urlLen > maxURLLength && !isDataURL {
 		return false
 	}
 
@@ -808,7 +797,7 @@ func IsValidURL(url string) bool {
 	// test let "DATA:text/html,…" skip the whitelist while "DATA:image/png"
 	// images were rejected.
 	if isDataURL {
-		if urlLen > MaxDataURILength {
+		if urlLen > maxDataURILength {
 			return false
 		}
 		// commaIdx <= 5 covers a missing comma and "data:,…" (empty media part).
@@ -872,8 +861,12 @@ func IsValidURL(url string) bool {
 		return true
 	}
 	if firstChar == '.' {
-		// Block directory traversal
-		if strings.HasPrefix(url, "./.") || strings.HasPrefix(url, "../") {
+		// Block directory traversal in both separator spellings: the '/' branch
+		// above rejects ".."- and backslash-led forms, so this branch blocks
+		// their counterparts ("../", "..\", and the ".\..\" spelling of the
+		// same parent walk) for the same traversal intent.
+		if strings.HasPrefix(url, "./.") || strings.HasPrefix(url, "../") ||
+			strings.HasPrefix(url, "..\\") || strings.HasPrefix(url, ".\\..\\") {
 			return false
 		}
 		return true
@@ -913,26 +906,6 @@ func imgHasValidSrc(n *html.Node) bool {
 	return hasSrc
 }
 
-// SelectBestCandidate returns the candidate node with the highest score, or nil
-// if candidates is empty. Ties are resolved by map iteration order, so the
-// result is not reproducible across runs on exact ties. It has no production
-// caller: the custom-Scorer fallback in the root package tracks its best
-// candidate inline in walk order (first-wins ties). Like
-// ScoreArticleCandidates, it is kept as the map-based comparison anchor the
-// scoring tests assert against.
-func SelectBestCandidate(candidates map[*html.Node]int) *html.Node {
-	var bestNode *html.Node
-	bestScore := -1
-
-	for node, score := range candidates {
-		if score > bestScore {
-			bestScore = score
-			bestNode = node
-		}
-	}
-	return bestNode
-}
-
 // extractPaddingLeft extracts the padding-left value from an HTML element's style attribute.
 // It parses the CSS style attribute and returns the padding-left value in points (pt).
 // Returns 0 if padding-left is not found or cannot be parsed.
@@ -940,6 +913,7 @@ func SelectBestCandidate(candidates map[*html.Node]int) *html.Node {
 // Examples:
 //   - "padding-left:18pt" → 18
 //   - "padding-left:63pt;" → 63
+//   - "PADDING-LEFT: 30pt" → 30 (the shared declaration matcher folds case)
 //   - "padding-left: 1.5em" → 0 (only pt is supported)
 //   - "" → 0
 func extractPaddingLeft(node *html.Node) int {
@@ -960,18 +934,21 @@ func extractPaddingLeft(node *html.Node) int {
 		return 0
 	}
 
-	matches := paddingLeftRegex.FindStringSubmatch(styleAttr)
-	if len(matches) < 2 {
+	// The shared declaration matcher (cssDeclarationValue) replaces the
+	// former case-sensitive regex, which silently dropped the indentation of
+	// "PADDING-LEFT: 30pt" while text-align's matcher accepted the uppercase
+	// form — one inline style, two normalization rules.
+	value, ok := cssDeclarationValue(styleAttr, "padding-left")
+	if !ok {
 		return 0
 	}
-
-	// Parse the numeric value
-	value, err := strconv.ParseFloat(matches[1], 64)
+	// Only the pt unit feeds the indentation levels; TrimSuffix keeps the
+	// regex's accepted set (a bare number was already rejected).
+	number, err := strconv.ParseFloat(strings.TrimSuffix(strings.ToLower(value), "pt"), 64)
 	if err != nil {
 		return 0
 	}
-
-	return int(value)
+	return int(number)
 }
 
 // getIndentLevel returns the indentation level (0-3) based on padding-left value.

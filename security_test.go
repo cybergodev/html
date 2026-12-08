@@ -513,21 +513,6 @@ func TestProtocolRelativeURLSafety(t *testing.T) {
 	}
 }
 
-// TestBenchmarkDoSPrevention benchmarks DoS prevention overhead
-func BenchmarkDoSPreventionChecks(b *testing.B) {
-	cfg := html.DefaultConfig()
-	p, _ := html.New(cfg)
-	defer func() { _ = p.Close() }()
-
-	// Normal HTML content
-	htmlContent := []byte(`<html><body><h1>Normal Content</h1><p>Test paragraph</p></body></html>`)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = p.Extract(htmlContent)
-	}
-}
-
 // TestHighSecurityConfig tests the high-security configuration
 func TestHighSecurityConfig(t *testing.T) {
 	t.Parallel()

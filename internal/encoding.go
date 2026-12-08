@@ -1,6 +1,7 @@
 // encoding.go provides character encoding detection and conversion functionality.
 // It supports 15+ encodings including Unicode variants, Western European,
 // and East Asian character sets, with intelligent auto-detection capabilities.
+
 package internal
 
 import (
@@ -111,10 +112,9 @@ var charsetAliases = map[string]string{
 	"big5-hkscs": "big5",
 }
 
-// extractCharsetFromBytes extracts charset from HTML bytes using fast byte operations.
-// extractCharsetFromBytes scans raw bytes (the first 1KB) for a
-// <meta charset=...> declaration. It is byte-based to avoid materializing a
-// string for the ASCII fast path in DetectCharsetBasic; callers routinely
+// extractCharsetFromBytes scans raw bytes (the first 1KB) for a charset
+// declaration inside a <meta> element. It is byte-based to avoid materializing
+// a string for the ASCII fast path in DetectCharsetBasic; callers routinely
 // pass non-ASCII data (the scan simply looks for ASCII patterns in it), and
 // the extracted value is allocated as a string on a hit.
 func extractCharsetFromBytes(data []byte) string {
@@ -124,41 +124,56 @@ func extractCharsetFromBytes(data []byte) string {
 	}
 
 	// Limit search area to first 1024 bytes
-	maxSearch := min(dataLen, 1024)
+	window := data[:min(dataLen, 1024)]
 
-	// Look for <meta charset="..."> using byte comparison. HTML5 allows ASCII
-	// whitespace around the '=', so skip any between the attribute name and
-	// the '=' before requiring the separator.
-	if idx := asciiIndexIgnoreCaseBytes(data[:maxSearch], []byte("<meta charset")); idx >= 0 {
-		pos := idx + 13
-		for pos < maxSearch && (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\n' || data[pos] == '\r') {
-			pos++
-		}
-		// Bounds check: ensure we have enough bytes after the separator
-		if pos < maxSearch && data[pos] == '=' && pos+1 < maxSearch {
-			rest := data[pos+1 : maxSearch]
-			if charset := extractAttributeValueBytes(rest); charset != "" {
-				return charset
-			}
-		}
-	}
-
-	// Look for charset= anywhere in the first 1KB — unlike the <meta-prefixed
-	// scan above and the regex backstops below, this byte scan carries no tag
-	// context, so a literal "charset=" in early title/body text matches too.
-	remaining := data[:maxSearch]
-	for len(remaining) > 8 {
-		idx := asciiIndexIgnoreCaseBytes(remaining, []byte("charset="))
+	// Honor charset declarations only inside <meta ...> tag spans — the same
+	// scoping browsers' prescan uses: the earlier context-free "charset="
+	// byte scan also matched the literal text in early title/body content and
+	// forced a wrong legacy decode. Unlike the full WHATWG prescan, comments
+	// are not skipped here. Both declared forms pass through one in-tag scan
+	// — the charset attribute (<meta charset="x">) and the http-equiv
+	// Content-Type form (<meta http-equiv="Content-Type"
+	// content="text/html; charset=x">) put "charset=" inside the tag span.
+	for pos := 0; pos < len(window); {
+		idx := asciiIndexIgnoreCaseBytes(window[pos:], []byte("<meta"))
 		if idx < 0 {
 			break
 		}
-		rest := remaining[idx+8:]
-		if charset := extractAttributeValueBytes(rest); charset != "" {
+		tagStart := pos + idx
+		tagEnd := tagStart + 5
+		for tagEnd < len(window) && window[tagEnd] != '>' {
+			tagEnd++
+		}
+		if charset := extractCharsetFromMetaTag(window[tagStart:min(tagEnd+1, len(window))]); charset != "" {
 			return charset
 		}
-		remaining = remaining[idx+8:]
+		// Advance past this tag's span; an unterminated tag at the window end
+		// sets pos beyond the window and ends the loop.
+		pos = tagEnd + 1
 	}
+	return ""
+}
 
+// extractCharsetFromMetaTag extracts a charset value from one <meta> tag span
+// (everything from "<meta" through the closing '>' or the end of the search
+// window). Returns "" when the tag declares no charset. HTML5 allows ASCII
+// whitespace around the '=', so skip any between the attribute name and the
+// '=' before requiring the separator.
+func extractCharsetFromMetaTag(tag []byte) string {
+	idx := asciiIndexIgnoreCaseBytes(tag, []byte("charset"))
+	if idx < 0 {
+		return ""
+	}
+	pos := idx + 7
+	// The shared HTML5 whitespace predicate (all five bytes, \f included)
+	// matches the value-side skip in extractAttributeValueBytes, whose
+	// comment promises the name side accepts the same set.
+	for pos < len(tag) && IsHTML5ASCIIWhitespace(tag[pos]) {
+		pos++
+	}
+	if pos < len(tag) && tag[pos] == '=' && pos+1 < len(tag) {
+		return extractAttributeValueBytes(tag[pos+1:])
+	}
 	return ""
 }
 
@@ -198,10 +213,12 @@ func asciiIndexIgnoreCaseBytes(data, pattern []byte) int {
 	return -1
 }
 
-// isHTML5ASCIIWhitespace reports whether c is one of the five ASCII
+// IsHTML5ASCIIWhitespace reports whether c is one of the five ASCII
 // whitespace bytes HTML5 allows between markup tokens: space, tab, line
-// feed, form feed, carriage return.
-func isHTML5ASCIIWhitespace(c byte) bool {
+// feed, form feed, carriage return. Exported because the root package's raw
+// attribute scanners (media.go) must accept the same byte set as this file's
+// meta-charset scan — one definition, no per-site copies.
+func IsHTML5ASCIIWhitespace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
 }
 
@@ -217,7 +234,7 @@ func extractAttributeValueBytes(data []byte) string {
 	// name-side scan above accepts them between the attribute name and '=',
 	// and a newline after the '=' (legal markup) used to leak into the value.
 	start := 0
-	for start < dataLen && isHTML5ASCIIWhitespace(data[start]) {
+	for start < dataLen && IsHTML5ASCIIWhitespace(data[start]) {
 		start++
 	}
 	if start >= dataLen {
@@ -242,7 +259,7 @@ func extractAttributeValueBytes(data []byte) string {
 	end := 0
 	for end < dataLen {
 		c := data[end]
-		if isHTML5ASCIIWhitespace(c) || c == '>' || c == ';' || c == '"' || c == '\'' {
+		if IsHTML5ASCIIWhitespace(c) || c == '>' || c == ';' || c == '"' || c == '\'' {
 			break
 		}
 		end++
@@ -316,11 +333,11 @@ func (ed *EncodingDetector) DetectCharset(data []byte) string {
 	// below needs the basic answer when smart confidence lands under 80, and
 	// DetectCharsetSmart used to recompute it — full-document UTF-8 validation
 	// plus the BOM/meta scan — a second time on exactly that path.
-	basicCharset := ed.DetectCharsetBasic(data)
+	basicCharset, declared := ed.detectCharsetBasicFull(data)
 
 	// Use smart detection if enabled
 	if ed.EnableSmartDetection {
-		if match := ed.detectCharsetSmart(data, basicCharset); match.Confidence >= 80 {
+		if match := ed.detectCharsetSmart(data, basicCharset, declared); match.Confidence >= 80 {
 			return match.Charset
 		}
 	}
@@ -348,17 +365,39 @@ func detectBOMCharset(data []byte) string {
 
 // DetectCharsetBasic performs basic charset detection (BOM, meta tags, UTF-8 validation)
 // Optimized with fast path for pure ASCII/UTF-8 content to avoid string allocation.
+// DetectCharsetBasic performs basic charset detection: BOM, BOM-less UTF-16
+// signature, <meta> declaration, full-document UTF-8 validity, tolerant
+// UTF-8, then the windows-1252 default. See detectCharsetBasicFull for
+// verdict provenance.
 func (ed *EncodingDetector) DetectCharsetBasic(data []byte) string {
+	cs, _ := ed.detectCharsetBasicFull(data)
+	return cs
+}
+
+// detectCharsetBasicFull is DetectCharsetBasic with verdict provenance:
+// declared reports whether the verdict came from an explicit <meta>
+// declaration. The smart pass needs that signal to honor the declaration the
+// way browsers honor <meta> — a declared charset must not be overridden by a
+// statistical verdict unless its own decode is bad enough to fail even the
+// relaxed declared-charset gate.
+func (ed *EncodingDetector) detectCharsetBasicFull(data []byte) (charset string, declared bool) {
 	dataLen := len(data)
 	if dataLen == 0 {
-		return "utf-8"
+		return "utf-8", false
 	}
 
 	// Check for a byte-order mark. detectBOMCharset is shared with
 	// DetectCharsetSmart so the two paths cannot disagree on what a BOM
 	// declares.
 	if bom := detectBOMCharset(data); bom != "" {
-		return bom
+		return bom, false
+	}
+
+	// BOM-less UTF-16 prescan: for ASCII content the bytes are all < 0x80, so
+	// without this the pure-ASCII fast path below passes NUL-interleaved
+	// markup through as "utf-8" — complete garbage with a nil error.
+	if cs := detectBOMlessUTF16(data); cs != "" {
+		return cs, false
 	}
 
 	// Pre-compute sample size once
@@ -377,11 +416,11 @@ func (ed *EncodingDetector) DetectCharsetBasic(data []byte) string {
 			// usable declaration: returning "" as the detected charset would
 			// surface downstream as an "unsupported encoding \"\"" error.
 			if c := normalizeCharset(declaredCharset); c != "" {
-				return c
+				return c, true
 			}
 		}
 		// Pure ASCII with no usable charset declaration defaults to UTF-8
-		return "utf-8"
+		return "utf-8", false
 	}
 
 	// Data has non-ASCII bytes - need full UTF-8 validation
@@ -396,7 +435,7 @@ func (ed *EncodingDetector) DetectCharsetBasic(data []byte) string {
 		// had no observable effect: both its early return and this one
 		// produced "utf-8". Returning here also skips the sample string
 		// copy below on the hottest path.
-		return "utf-8"
+		return "utf-8", false
 	}
 
 	// Try to detect from meta tags using fast byte-based extraction. The
@@ -406,17 +445,40 @@ func (ed *EncodingDetector) DetectCharsetBasic(data []byte) string {
 	// regex fallbacks whose only reachable case was a quoted value truncated
 	// by the 1KB sampling window, where they returned a half value like
 	// "shi" that getEncoding rejected outright — worse than this fallback.)
+	//
+	// The declaration is consulted BEFORE the tolerant-UTF8 gate below so an
+	// explicit legacy declaration always wins: a mostly-ASCII document with a
+	// small GBK/Shift_JIS section can pass the tolerant gate's thresholds by
+	// accident, and flipping it to utf-8 would garble the legacy section the
+	// declaration exists to decode. Priority: declaration > statistical
+	// tolerance > legacy default — matching browsers, which honor <meta>
+	// declarations and only fall back to detection without one. (The fully
+	// valid UTF-8 branch above keeps its data-over-declaration policy, a
+	// deliberate, separately motivated choice.)
 	if declaredCharset := extractCharsetFromBytes(sample); declaredCharset != "" {
 		if c := normalizeCharset(declaredCharset); c != "" {
-			return c
+			return c, true
 		}
+	}
+
+	// Overwhelmingly valid UTF-8 keeps the utf-8 verdict even with a few
+	// invalid sequences (truncated multibyte characters from byte-level
+	// slicing are routine in scraped content): the convert step substitutes
+	// U+FFFD per bad sequence, matching browser degradation, while the old
+	// binary verdict re-decoded the entire document as a legacy charset —
+	// wholesale mojibake with a nil error — or failed the extraction outright.
+	// The tolerant gate needs substantial valid multi-byte content, so
+	// mostly-ASCII legacy documents (cp1252 smart quotes) still fall through
+	// to the windows-1252 default below and keep their correct characters.
+	if isTolerableUTF8(data) {
+		return "utf-8", false
 	}
 
 	// Default to windows-1252 for HTML (most common fallback for Western content).
 	// (isValidUTF8 need not be re-tested here: when it held, the valid-UTF-8
 	// block above already returned, because non-ASCII bytes are guaranteed at
 	// this point.)
-	return "windows-1252"
+	return "windows-1252", false
 }
 
 // sampleSizeOrDefault returns the configured statistical-analysis sample size,
@@ -437,15 +499,18 @@ func (ed *EncodingDetector) sampleSizeOrDefault() int {
 
 // DetectCharsetSmart performs intelligent charset detection using statistical analysis
 func (ed *EncodingDetector) DetectCharsetSmart(data []byte) EncodingMatch {
-	return ed.detectCharsetSmart(data, ed.DetectCharsetBasic(data))
+	cs, declared := ed.detectCharsetBasicFull(data)
+	return ed.detectCharsetSmart(data, cs, declared)
 }
 
 // detectCharsetSmart is DetectCharsetSmart with the caller-supplied basic-pass
-// result, so DetectCharset can run basic ONCE and share it: its low-confidence
-// fallback needs the basic answer, and re-running the whole basic pass —
-// full-document UTF-8 validation plus the BOM/meta scan — doubled the work on
-// exactly that path.
-func (ed *EncodingDetector) detectCharsetSmart(data []byte, basicCharset string) EncodingMatch {
+// result and its provenance, so DetectCharset can run basic ONCE and share
+// it: its low-confidence fallback needs the basic answer, and re-running the
+// whole basic pass — full-document UTF-8 validation plus the BOM/meta scan —
+// doubled the work on exactly that path. declared reports whether the basic
+// verdict came from an explicit <meta> declaration (see
+// detectCharsetBasicFull).
+func (ed *EncodingDetector) detectCharsetSmart(data []byte, basicCharset string, declared bool) EncodingMatch {
 	// Honor an explicit override first, mirroring DetectCharset. Without this a
 	// direct caller of DetectCharsetSmart with ForcedEncoding set got
 	// auto-detection instead; DetectAndConvert used to short-circuit this
@@ -478,12 +543,24 @@ func (ed *EncodingDetector) detectCharsetSmart(data []byte, basicCharset string)
 		}
 	}
 
-	// The basic pass result arrives as a parameter (see detectCharsetSmart).
+	// BOM-less UTF-16 is as deterministic as a BOM at the prescan level and is
+	// equally barred from the statistical gate below: no candidate encoding
+	// decodes NUL-interleaved markup into anything meaningful, and an 8-bit
+	// charset decoding of it can score as printable text (the trap documented
+	// on the BOM branch above).
+	if cs := detectBOMlessUTF16(data); cs != "" {
+		return EncodingMatch{
+			Charset:    cs,
+			Confidence: 100,
+			Score:      100,
+			Valid:      true,
+		}
+	}
 
-	// Step 1: Quick validation of basic detection. basicCharset carries no
-	// provenance — BOM detection has already returned by this point, so a
-	// "utf-8" here is either a meta declaration or the valid-UTF-8
-	// auto-detection, and both get the same treatment below.
+	// The basic pass result arrives as a parameter (see detectCharsetSmart),
+	// along with its provenance.
+
+	// Step 1: Quick validation of basic detection.
 	//
 	// Bound the statistical scoring to MaxSampleSize bytes, exactly as
 	// tryAllEncodings does below: scoring is statistical (printable/CJK/control
@@ -496,6 +573,24 @@ func (ed *EncodingDetector) detectCharsetSmart(data []byte, basicCharset string)
 		scoringSample = scoringSample[:maxSample]
 	}
 	score := ed.scoreEncodingMatch(scoringSample, basicCharset)
+
+	// An explicit declaration is honored the way browsers honor <meta>: at a
+	// lower bar than a heuristic verdict needs, because its own decode may
+	// carry a rare unmappable byte (a U+FFFD substitution in real legacy
+	// pages) without being wrong. Without this branch the tolerant-utf8
+	// scoring in tryAllEncodings scored ~100 and overrode a
+	// correctly-decoding declaration end-to-end — the basic pass honored it,
+	// then this pass threw it away. Fully valid UTF-8 data still overrides
+	// declarations upstream (see detectCharsetBasicFull); a declaration whose
+	// decode is genuinely bad (score < 70) still falls through to statistics.
+	if declared && score >= 70 {
+		return EncodingMatch{
+			Charset:    basicCharset,
+			Confidence: 95,
+			Score:      score,
+			Valid:      true,
+		}
+	}
 
 	if score >= 90 {
 		return EncodingMatch{
@@ -577,6 +672,84 @@ func stripUTF8BOM(data []byte) []byte {
 	return data
 }
 
+// Tolerance thresholds for near-valid UTF-8 documents. Both must hold for a
+// document to keep the utf-8 verdict despite invalid sequences: the ratio
+// bounds corrosion (truncated multibyte characters from byte-level slicing),
+// while the multi-byte floor keeps mostly-ASCII legacy documents (cp1252
+// smart quotes) on their correct legacy decoders instead of turning their
+// few special characters into U+FFFD.
+const (
+	// tolerantUTF8MaxInvalidRatio bounds corrupt bytes as a fraction of the
+	// document. Legacy encodings produce 25%+ invalid UTF-8 bytes on real
+	// content, so the gate separates cleanly from genuine legacy documents.
+	tolerantUTF8MaxInvalidRatio = 0.01
+	// tolerantUTF8MinValidMulti is the minimum number of bytes that must sit
+	// in valid multi-byte UTF-8 sequences for the verdict to be tolerable.
+	tolerantUTF8MinValidMulti = 32
+)
+
+// isTolerableUTF8 reports whether data, though not fully valid UTF-8, is
+// overwhelmingly valid: its invalid bytes are within the tolerated ratio and
+// it carries substantial valid multi-byte content. Such documents keep the
+// utf-8 verdict with U+FFFD substituted per bad sequence (browser
+// degradation); the old binary verdict re-decoded the whole document as a
+// legacy charset — wholesale mojibake with a nil error — or failed the
+// extraction outright, depending on where the single bad byte sat relative
+// to the detection sample.
+func isTolerableUTF8(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	invalid, validMulti := 0, 0
+	for i := 0; i < len(data); {
+		b := data[i]
+		if b < 0x80 {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(data[i:])
+		if r == utf8.RuneError && size == 1 {
+			invalid++
+		} else {
+			validMulti += size
+		}
+		i += size
+	}
+	return validMulti >= tolerantUTF8MinValidMulti &&
+		float64(invalid) <= tolerantUTF8MaxInvalidRatio*float64(len(data))
+}
+
+// detectBOMlessUTF16 reports the charset for BOM-less UTF-16 data by checking
+// the leading bytes for the NUL/ASCII alternation signature, the way
+// Blink/WebKit-style decoder heuristics detect it (the WHATWG encoding
+// prescan itself only honors BOMs). Returns "utf-16le" or "utf-16be", or ""
+// when the signature is absent. All-NUL data matches neither signature and
+// returns "". The 24-byte floor matches the effective minimum of the match
+// rules (12 hits over min(len/2, 32) pairs), so no dead zone exists below it.
+func detectBOMlessUTF16(data []byte) string {
+	if len(data) < 24 {
+		return ""
+	}
+	pairs := min(len(data)/2, 32)
+	le, be := 0, 0
+	for i := range pairs {
+		lo, hi := data[2*i], data[2*i+1]
+		if hi == 0x00 && lo != 0x00 {
+			le++
+		}
+		if lo == 0x00 && hi != 0x00 && hi < 0x80 {
+			be++
+		}
+	}
+	switch {
+	case le >= 12 && le*4 >= pairs*3:
+		return "utf-16le"
+	case be >= 12 && be*4 >= pairs*3:
+		return "utf-16be"
+	}
+	return ""
+}
+
 // ToUTF8 converts the given data from the detected charset to UTF-8
 func (ed *EncodingDetector) ToUTF8(data []byte, charset string) ([]byte, error) {
 	charset = normalizeCharset(charset)
@@ -636,6 +809,15 @@ func (ed *EncodingDetector) DetectAndConvert(data []byte) ([]byte, string, error
 		charset = ed.DetectCharsetSmart(data).Charset
 	} else {
 		charset = ed.DetectCharset(data)
+	}
+	// A detection verdict of utf-8 on data with rare invalid sequences
+	// substitutes U+FFFD per bad sequence (browser degradation) instead of
+	// letting ToUTF8 fail the whole extraction. ToUTF8's declared/forced
+	// strictness is preserved: substitution is gated on auto-detection (no
+	// ForcedEncoding) and on the tolerant ratio, so a heavily corrupt document
+	// — the "lying <meta charset=utf-8>" case — still surfaces the error.
+	if ed.ForcedEncoding == "" && normalizeCharset(charset) == "utf-8" && !utf8.Valid(data) && isTolerableUTF8(data) {
+		data = bytes.ToValidUTF8(data, []byte("�"))
 	}
 	converted, err := ed.ToUTF8(data, charset)
 	return converted, charset, err
@@ -766,7 +948,11 @@ func getEncoding(charset string) encoding.Encoding {
 	case "koi8-r":
 		return charmap.KOI8R // Cyrillic
 	case "iso-8859-1":
-		return charmap.ISO8859_1
+		// WHATWG maps the iso-8859-1/latin1 labels to the windows-1252 decoder;
+		// the strict ISO-8859-1 table turned the cp1252 range 0x80–0x9F (curly
+		// quotes, €, –) into invisible C1 control characters. The A0–FF range
+		// both tables share decodes identically.
+		return charmap.Windows1252
 	case "iso-8859-15":
 		return charmap.ISO8859_15 // Western European with Euro
 	case "iso-8859-2":
@@ -833,6 +1019,22 @@ func detectAndConvertToUTF8StringCore(data []byte, forcedEncoding string, safeCo
 
 	// Fast path: if no forced encoding, try quick ASCII/UTF-8 detection
 	if forcedEncoding == "" {
+		// BOM-less UTF-16 prescan must run before the pure-ASCII check below:
+		// for ASCII content UTF-16 bytes are all < 0x80 (0x00 is ASCII), so the
+		// fast path would pass NUL-interleaved markup through as "utf-8" —
+		// complete garbage with a nil error. The NUL/ASCII alternation check is
+		// the same Blink/WebKit-style heuristic detectBOMlessUTF16 documents.
+		if cs := detectBOMlessUTF16(data); cs != "" {
+			// ToUTF8 uses no detector state; a zero value is enough on this
+			// rare path without touching the detector pool the hot paths skip.
+			var ed EncodingDetector
+			if converted, err := ed.ToUTF8(data, cs); err == nil {
+				// NFC-normalized like the detector path below; pure-ASCII is
+				// the only path allowed to skip normalization.
+				return norm.NFC.String(string(converted)), cs, nil
+			}
+			// Decode failure falls through to the standard detection paths.
+		}
 		if isPureASCII(data) {
 			// ASCII needs no NFC pass: it contains no combining characters or
 			// multi-codepoint composites, so it is trivially in Normalization
@@ -869,7 +1071,12 @@ func detectAndConvertToUTF8StringCore(data []byte, forcedEncoding string, safeCo
 		}
 	}
 
-	// If not already processed as valid UTF-8, try encoding detection
+	// If not already processed as valid UTF-8, try encoding detection.
+	// The bare assertion is safe here — unlike the root package's pools, this
+	// one is unexported, its only Put site stores *EncodingDetector values
+	// from New, and no test exercises corruption by foreign types (see
+	// internal/pool.go's checked Gets for the pattern a reachable-corruption
+	// pool must use).
 	if result == "" {
 		ed := encodingDetectorPool.Get().(*EncodingDetector)
 		ed.ForcedEncoding = forcedEncoding
@@ -1062,9 +1269,13 @@ func (ed *EncodingDetector) tryAllEncodings(data []byte) []EncodingMatch {
 func (ed *EncodingDetector) scoreEncodingMatchOptimized(data []byte, charset string, isUTF8Valid bool) int {
 	normalizedCharset := normalizeCharset(charset)
 
-	// UTF-8 special case: use pre-computed validity
+	// UTF-8 special case: use pre-computed validity. A sample with rare
+	// invalid sequences (truncated multibyte characters) still scores: the old
+	// binary gate scored valid UTF-8 as 0 while every legacy candidate decodes
+	// any bytes cleanly, so windows-1252 won and the whole document came back
+	// as mojibake with a nil error.
 	if normalizedCharset == "utf-8" {
-		if !isUTF8Valid {
+		if !isUTF8Valid && !isTolerableUTF8(data) {
 			return 0
 		}
 		return ed.scoreUTF8(data)
@@ -1093,10 +1304,11 @@ func (ed *EncodingDetector) scoreEncodingMatch(data []byte, charset string) int 
 	return ed.scoreEncodingMatchOptimized(data, charset, utf8.Valid(data))
 }
 
-// scoreUTF8 scores UTF-8 data. Caller must ensure data is valid UTF-8.
+// scoreUTF8 scores UTF-8 data. Callers pass either fully valid data or
+// tolerance-gated data (see isTolerableUTF8): the validity component of the
+// score comes from calculateValidUTF8Ratio below, which handles both.
 func (ed *EncodingDetector) scoreUTF8(data []byte) int {
-	// Pre-condition: data is valid UTF-8 (verified by caller)
-	score := 40 // Base score for valid UTF-8
+	score := 40 // Base score for valid (or tolerance-gated) UTF-8
 
 	// Bonus for non-ASCII content (real UTF-8, not just ASCII)
 	if !isPureASCII(data) {

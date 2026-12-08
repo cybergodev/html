@@ -199,10 +199,24 @@ drain:
 	fmt.Printf("MultiSink: %d bytes to the full sink, %d bytes critical-only to the filtered one\n",
 		allBuf.Len(), criticalBuf.Len())
 
+	// FilteredSink applies a caller-defined predicate — here keeping only
+	// blocked-tag events regardless of severity (a severity cut is
+	// LevelFilteredSink's job, shown above).
+	var tagBuf bytes.Buffer
+	filterCfg := html.DefaultConfig()
+	filterCfg.Audit = html.HighSecurityAuditConfig() // enabled + every Log* category
+	filterCfg.Audit.Sink = html.NewFilteredSink(html.NewWriterAuditSink(&tagBuf),
+		func(e html.AuditEntry) bool { return e.EventType == html.AuditEventBlockedTag })
+	filterProcessor, err := html.New(filterCfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+	_, _ = filterProcessor.Extract([]byte(dangerousHTML))
+	_ = filterProcessor.Close()
+	fmt.Printf("FilteredSink (blocked_tag events only): %d bytes\n", tagBuf.Len())
+
 	fmt.Println("\nAlso available (set via AuditConfig.Sink):")
-	fmt.Println("  - LoggerAuditSink - the default sink; writes to the standard logger")
-	fmt.Println("  - FilteredSink    - filters entries with a custom predicate")
-	fmt.Println()
+	fmt.Println("  - LoggerAuditSink / NewLoggerAuditSinkWithWriter(w) - the default sink; logs via the standard logger or a writer you choose")
 	fmt.Println("Or use GetAuditLog()/ClearAuditLog() to read and reset the internal storage.")
 
 	// ============================================================
@@ -215,7 +229,7 @@ drain:
 	secureConfig := html.HighSecurityConfig()
 	// HighSecurityConfig enables audit by default; point its sink at a buffer
 	// (instead of the default stderr logger) so this section stays quiet —
-	// audit output is already demonstrated in sections 2 and 3 above.
+	// audit output is already demonstrated in sections 3 and 4 above.
 	var secureAuditBuf bytes.Buffer
 	secureConfig.Audit.Sink = html.NewWriterAuditSink(&secureAuditBuf)
 	fmt.Println("High Security Config:")
@@ -223,6 +237,7 @@ drain:
 	fmt.Printf("  EnableSanitization: %v\n", secureConfig.EnableSanitization)
 	fmt.Printf("  MaxDepth: %d\n", secureConfig.MaxDepth)
 	fmt.Printf("  ProcessingTimeout: %v\n", secureConfig.ProcessingTimeout)
+	fmt.Printf("  SecurePoolClear: %v\n", secureConfig.SecurePoolClear)
 	fmt.Printf("  Audit.Enabled: %v\n", secureConfig.Audit.Enabled)
 
 	secureProcessor, err := html.New(secureConfig)

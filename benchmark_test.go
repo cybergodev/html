@@ -621,3 +621,8 @@ func BenchmarkRealisticWithMedia(b *testing.B) {
 		}
 	}
 }
+
+// ============================================================================
+// DoS Prevention Benchmarks (merged from security_test.go — benchmarks live
+// with the other benchmarks, not in an assertion-test file)
+// ============================================================================
