@@ -1524,10 +1524,13 @@ func (c *cancelAfterCtx) Err() error {
 func (c *cancelAfterCtx) Value(any) any { return nil }
 
 // TestReadContentCooperativeCancellationStages pins that every cancellation
-// checkpoint in readContentWithContext (entry, pre-parse, post-parse,
-// post-sanitize) returns the caller's context error. Each row cancels after
-// exactly that many Done() probes, so all four selects are reached
-// deterministically.
+// checkpoint in readContentWithContext and readFromDocument (entry, pre-parse,
+// post-parse, post-sanitize, section loop, post-sections) returns the caller's
+// context error. The countdown counts only Done() probes — the explicit stage
+// selects — and the walks between them probe ctx.Err() without decrementing
+// it, so each row cancels at exactly one checkpoint; the final row guarantees
+// a cancellation during the last section's processing is reported, not
+// returned as a successful partial read.
 func TestReadContentCooperativeCancellationStages(t *testing.T) {
 	t.Parallel()
 
@@ -1538,7 +1541,7 @@ func TestReadContentCooperativeCancellationStages(t *testing.T) {
 	defer func() { _ = p.Close() }()
 
 	const doc = `<html><body><article><p>Body text.</p></article></body></html>`
-	stages := []string{"entry", "pre-parse", "post-parse", "post-sanitize"}
+	stages := []string{"entry", "pre-parse", "post-parse", "post-sanitize", "section-loop", "post-sections"}
 
 	for i, stage := range stages {
 		t.Run(stage, func(t *testing.T) {
@@ -1552,4 +1555,85 @@ func TestReadContentCooperativeCancellationStages(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ============================================================================
+// Image-Token Span Stripping Boundaries
+// ============================================================================
+
+// TestRemoveImageTokenSpansMalformed pins removeImageTokenSpans' boundary
+// contract: well-formed [IMAGE:<digits>] spans are stripped, while every
+// malformed shape is emitted literally so trailing content survives (an
+// opening marker with no well-formed close must not eat the rest of the
+// string).
+func TestRemoveImageTokenSpansMalformed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"well formed", "a [IMAGE:1] b", "a  b"},
+		{"well formed at both ends", "[IMAGE:12]tail", "tail"},
+		{"no tokens", "plain text", "plain text"},
+		{"non-digit payload literal", "[IMAGE:x] keep", "[IMAGE:x] keep"},
+		{"unclosed literal", "start [IMAGE:12 and more", "start [IMAGE:12 and more"},
+		{"empty payload literal", "[IMAGE:] keep", "[IMAGE:] keep"},
+		{"trailing junk literal", "[IMAGE:12abc] keep", "[IMAGE:12abc] keep"},
+		{"malformed then well formed", "[IMAGE:x] [IMAGE:2] end", "[IMAGE:x]  end"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := removeImageTokenSpans(tc.in); got != tc.want {
+				t.Errorf("removeImageTokenSpans(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// ---- Direct guards: renderer label fallback and reader-mode config ----
+
+// TestReaderDirectGuards covers two reader-mode branches the page-shaped
+// paths cannot reach: a non-empty section with an unknown Kind exercises the
+// label fallback in the shared render helper, and ExtractArticle=false must
+// short-circuit the article finder without panicking or dropping content.
+func TestReaderDirectGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unknown section kind renders via label fallback", func(t *testing.T) {
+		t.Parallel()
+		r := &ReadResult{Title: "T", Sections: []PageSection{
+			{Kind: SectionKind("mystery"), Text: "body prose", PlainText: "body prose"},
+		}}
+		md := r.Render()
+		if !strings.Contains(md, "# mystery") || !strings.Contains(md, "body prose") {
+			t.Errorf("Render() = %q, want the raw kind as label", md)
+		}
+		txt := r.RenderText()
+		if !strings.Contains(txt, "# mystery") {
+			t.Errorf("RenderText() = %q, want the raw kind as label", txt)
+		}
+	})
+
+	t.Run("ExtractArticle=false skips article finding", func(t *testing.T) {
+		t.Parallel()
+		cfg := DefaultConfig()
+		cfg.ExtractArticle = false
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+		res, err := p.ReadPage([]byte(
+			`<html><body><nav>menu</nav><main><h1>Head</h1><p>Body text follows here.</p></main></body></html>`))
+		if err != nil {
+			t.Fatalf("ReadPage: %v", err)
+		}
+		if !strings.Contains(res.Render(), "Body text") {
+			t.Errorf("ReadPage(ExtractArticle=false) lost body content: %+v", res)
+		}
+	})
 }

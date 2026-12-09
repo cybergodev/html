@@ -360,6 +360,111 @@ func BenchmarkHasMediaReference(b *testing.B) {
 	}
 }
 
+// hasMediaReferencePerByte is the reference implementation the dot-jump
+// HasMediaReference is differentially tested against: the former single pass
+// over every byte, dispatching each byte through the full signature table
+// (extensions and embed-host patterns alike). It is intentionally spelled
+// independently of the production tables so a future index bug cannot make the
+// comparison vacuous.
+func hasMediaReferencePerByte(content string) bool {
+	sigs := make([]string, 0, len(videoExtensions)+len(audioExtensions)+len(embedPatterns))
+	for ext := range videoExtensions {
+		sigs = append(sigs, ext)
+	}
+	for ext := range audioExtensions {
+		sigs = append(sigs, ext)
+	}
+	sigs = append(sigs, embedPatterns...)
+
+	for i := range len(content) {
+		for _, sig := range sigs {
+			if len(content)-i >= len(sig) && asciiFoldHasPrefix(content[i:], sig) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// TestHasMediaReferenceMatchesPerByteScan locks the production dot-jump +
+// embed-gate scan to the plain per-byte reference over the curated corpus,
+// structured compositions, and deterministic pseudo-random strings built from
+// signature fragments — the shapes where a jump-based scan most plausibly
+// misses a match (a signature split across fragment boundaries, uppercase
+// forms the ".com/" gate must still find, truncated signatures at the end of
+// content).
+func TestHasMediaReferenceMatchesPerByteScan(t *testing.T) {
+	t.Parallel()
+
+	corpus := []string{
+		"",
+		".",
+		"..",
+		"no media here, just words",
+		`<a href="page.html">x</a> <img src="a.jpg">`,
+		"version 1.2.3 and 3.14159",
+		`<video src="https://x.com/v.mp4">`,
+		"see HTTPS://X.COM/A.MP3 here",
+		"clip.webm",
+		"song.FLAC",
+		"blobv.mp4extra",
+		`<iframe src="https://www.youtube.com/embed/abc"></iframe>`,
+		"WWW.PLAYER.VIMEO.COM/VIDEO/123",
+		"player.bilibili.com/page",
+		"youtube-nocookie.com/embed/x",
+		"dailymotion.com/embed/y",
+		"player.youku.com/z",
+		"v.qq.com/w",
+		// ".com/" present but no embed signature follows it.
+		"see example.com/page for more",
+		"WWW.EXAMPLE.COM/PAGE",
+		// Media extension with mixed case and trailing content.
+		".MP4", ".Mp4!", "a.WMV", ".3GP", "x.oga", ".OPUS",
+		// Signatures truncated at the very end of the content.
+		"watch this .mp", "https://x.com/v.mp", "youtube.com/embe",
+		"player.vimeo.com/video", ".web", "embed at end bilibili.co",
+		// Extension-like dots that are not signatures, adjacent to real ones.
+		"a.b.c.mp4.d.e",
+		"notes...MKV...",
+		// CJK text with dots.
+		"这是中文文本。没有媒体。第二句. With a dot.",
+	}
+	// Signature fragments for pseudo-random composition: every proper prefix
+	// and suffix of every signature, plus filler bytes.
+	fragments := []string{" ", "<", ">", "\"", "=", "/", "a", "Z", "0", "."}
+	for _, sig := range append(
+		append(append([]string{}, keysOf(videoExtensions)...), keysOf(audioExtensions)...),
+		embedPatterns...) {
+		for i := 1; i < len(sig); i++ {
+			fragments = append(fragments, sig[:i], sig[i:])
+		}
+		fragments = append(fragments, strings.ToUpper(sig), sig)
+	}
+	rng := rand.New(rand.NewSource(20261209))
+	for range 500 {
+		var sb strings.Builder
+		for range rng.Intn(12) {
+			sb.WriteString(fragments[rng.Intn(len(fragments))])
+		}
+		corpus = append(corpus, sb.String())
+	}
+
+	for _, content := range corpus {
+		if got, want := HasMediaReference(content), hasMediaReferencePerByte(content); got != want {
+			t.Errorf("HasMediaReference(%q) = %v, per-byte reference = %v", content, got, want)
+		}
+	}
+}
+
+// keysOf lists the keys of an extension map (test helper for the corpus above).
+func keysOf(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
 // TestDetectMediaTypeByExtension covers the query/fragment stripping and the
 // case-sensitive HasSuffix contract of detectMediaTypeByExtension. The existing
 // detectVideoType/detectAudioType tests exercise this only incidentally through
@@ -580,4 +685,114 @@ func TestIsValidMediaType(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIsEmbedVideoURL pins the AND-composition its doc comment promises keeps
+// links.go's extractEmbedLinks and media.go's parse{Iframe,Embed}Node in
+// agreement: a source qualifies an embed element only when it is both a
+// usable URL and a recognized video source.
+func TestIsEmbedVideoURL(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		url  string
+		want bool
+	}{
+		{"https://www.youtube.com/embed/abc123", true},
+		{"http://example.com/video.mp4", true},
+		// The extension scan reads the URL path only: a .webm in the query
+		// string does not qualify the source.
+		{"https://example.com/watch?v=x.webm", false},
+		{"", false},                              // not a usable URL
+		{"javascript:alert(1).mp4", false},       // video-shaped but unsafe URL
+		{"https://example.com/page.html", false}, // usable URL, not a video
+		{"player.vimeo.com/video/98765", true},   // embed-host pattern
+	}
+	for _, tt := range tests {
+		if got := IsEmbedVideoURL(tt.url); got != tt.want {
+			t.Errorf("IsEmbedVideoURL(%q) = %v, want %v", tt.url, got, tt.want)
+		}
+	}
+}
+
+// TestEmbedPlatformName pins the boundary-checked platform labels: the known
+// embed hosts map to their human-readable names, and — mirroring the
+// hasEmbedPattern discipline — a host merely CONTAINING a platform token
+// (notyoutube.com) must not be titled.
+func TestEmbedPlatformName(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		url  string
+		want string
+	}{
+		{"https://www.youtube.com/embed/abc", "YouTube"},
+		{"https://www.youtube-nocookie.com/embed/abc", "YouTube"},
+		{"HTTPS://WWW.YOUTUBE.COM/EMBED/ABC", "YouTube"}, // ToLower path
+		{"https://player.vimeo.com/video/123", "Vimeo"},
+		{"https://www.dailymotion.com/embed/video/x", "Dailymotion"},
+		{"https://notyoutube.com/embed/abc", ""},
+		{"https://example.com/watch?v=abc", ""},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		if got := EmbedPlatformName(tt.url); got != tt.want {
+			t.Errorf("EmbedPlatformName(%q) = %q, want %q", tt.url, got, tt.want)
+		}
+	}
+}
+
+// ---- Direct guards: scanner registry and raw-scan boundaries ----
+
+// TestMediaScannerDirectGuards drives the media scanner's registry helpers
+// and entry guards that document-shaped input cannot reach: the upper-case
+// registration path, the empty-extension skip in the extension index, and
+// ScanMediaURLs' degenerate arguments.
+func TestMediaScannerDirectGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("registerDualCase indexes both ASCII cases", func(t *testing.T) {
+		t.Parallel()
+		var idx [256][]string
+		registerDualCase(&idx, "MP4")
+		if len(idx['M']) != 1 || len(idx['m']) != 1 {
+			t.Errorf("dual-case registration: M=%v m=%v, want both buckets filled", idx['M'], idx['m'])
+		}
+		// A digit-leading entry registers under its own byte only.
+		var digits [256][]string
+		registerDualCase(&digits, "4xl")
+		if len(digits['4']) != 1 || len(digits['X'])+len(digits['x']) != 0 {
+			t.Errorf("digit-leading entry misregistered: 4=%v X=%v x=%v", digits['4'], digits['X'], digits['x'])
+		}
+	})
+
+	t.Run("indexURLExtensions skips empty extensions", func(t *testing.T) {
+		t.Parallel()
+		idx := indexURLExtensions(map[string]string{
+			".":    "bogus",
+			"":     "bogus",
+			".mp4": "video/mp4",
+		})
+		saw := false
+		for _, bucket := range idx {
+			for _, entry := range bucket {
+				if entry == "" {
+					t.Error("empty extension registered in index")
+				}
+				if entry == "mp4" {
+					saw = true
+				}
+			}
+		}
+		if !saw {
+			t.Error("mp4 extension missing from index")
+		}
+	})
+
+	t.Run("ScanMediaURLs degenerate arguments are no-ops", func(t *testing.T) {
+		t.Parallel()
+		ScanMediaURLs(`<video src="https://x.example/a.mp4">`, true, 0, nil)
+		ScanMediaURLs(`<video src="https://x.example/a.mp4">`, true, -1, func(string) bool { return true })
+		ScanMediaURLs(`<video src="https://x.example/a.mp4">`, true, 10, nil)
+	})
 }

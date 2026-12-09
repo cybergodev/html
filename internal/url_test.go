@@ -502,3 +502,27 @@ func TestAsDirectoryBase(t *testing.T) {
 		})
 	}
 }
+
+// ---- Boundary: base-URL normalization trailing edges ----
+
+// TestNormalizeBaseURLSlashEdges pins the two slash-placement branches of
+// NormalizeBaseURL the resolved-base test matrix does not hit: a bare
+// authority with no path gains a trailing slash, and an already-slash-
+// terminated base passes through unchanged.
+func TestNormalizeBaseURLSlashEdges(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"authority only gains slash", "http://x.example", "http://x.example/"},
+		{"trailing slash preserved", "http://x.example/", "http://x.example/"},
+		{"path collapses to authority root", "http://x.example/a/b.html", "http://x.example/"},
+	}
+	for _, tt := range tests {
+		if got := NormalizeBaseURL(tt.in); got != tt.want {
+			t.Errorf("%s: NormalizeBaseURL(%q) = %q, want %q", tt.name, tt.in, got, tt.want)
+		}
+	}
+}

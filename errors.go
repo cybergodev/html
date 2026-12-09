@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// Sentinel errors for the `cybergodev/html` package.
+// Sentinel errors for the html package.
 // These errors can be used with errors.Is() for type checking.
 var (
 	// ErrInputTooLarge is returned when input exceeds MaxInputSize.
@@ -34,6 +34,10 @@ var (
 	// ErrInvalidFilePath is returned when file path validation fails.
 	ErrInvalidFilePath = errors.New("html: invalid file path")
 
+	// ErrNotRegularFile is returned when a file-read API targets an existing path that is neither a regular file nor a directory (FIFOs, devices, sockets).
+	// Such files are rejected before open, which would otherwise block indefinitely on a FIFO waiting for a writer.
+	ErrNotRegularFile = errors.New("html: not a regular file")
+
 	// ErrInternalPanic is returned when an unexpected panic occurs during processing.
 	// This error indicates an internal bug and should be reported to the library maintainers.
 	ErrInternalPanic = errors.New("html: internal panic recovered")
@@ -42,35 +46,39 @@ var (
 	// Package-level functions like Extract accept at most one optional Config.
 	ErrMultipleConfigs = errors.New("html: at most one Config may be provided")
 
-	// ErrBatchTooLarge is returned when a batch extraction is asked to process
-	// more items than the fixed maximum batch size. Split the batch and
-	// resubmit. (Previously this condition was only matchable by message
-	// string, inconsistent with every other batch failure mode.)
+	// ErrBatchTooLarge is returned when a batch extraction is asked to process more items than the fixed maximum batch size.
+	// Split the batch and resubmit.
 	ErrBatchTooLarge = errors.New("html: batch size exceeds maximum")
 
-	// ErrTooManyConcurrentOps is returned when a timed extraction is rejected
-	// because the cap on concurrently active timeout watchdogs is already
-	// reached — a "too busy" condition distinct from ErrProcessingTimeout,
-	// where nothing has timed out. Retry once in-flight operations drain.
+	// ErrTooManyConcurrentOps is returned when a timed extraction is rejected because the cap on concurrently active timeout watchdogs is already reached — a "too busy" condition distinct from ErrProcessingTimeout,
+	// where nothing has timed out.
+	// Retry once the in-flight operations drain.
 	ErrTooManyConcurrentOps = errors.New("html: too many concurrent operations")
 )
 
 // InputError provides context for input-related errors.
 // It supports errors.Is() checking against ErrInputTooLarge.
 type InputError struct {
-	Op       string // Operation that failed (e.g., "Extract", "ExtractFromFile")
-	Size     int    // Actual input size
-	MaxSize  int    // Maximum allowed size
-	InputErr error  // Underlying error, if any
+	// Op is the operation that failed (e.g., "Extract", "ExtractFromFile").
+	Op string
+	// Size is the actual input size.
+	Size int
+	// MaxSize is the maximum allowed size.
+	MaxSize int
+	// InputErr carries an underlying failure for hand-built instances;
+	// library-produced values always pass nil,
+	// so every *InputError the package creates is a pure oversize report.
+	// Unwrap returns ErrInputTooLarge regardless of InputErr;
+	// errors.Is(err, ErrInputTooLarge) therefore holds for every *InputError,
+	// including ones carrying another failure.
+	InputErr error
 }
 
 // Error returns a formatted error message.
 //
-// A nil *InputError yields a fixed message instead of panicking. Callers reach
-// these methods through the `error` interface, and a typed-nil pointer stored
-// in a non-nil interface (`var e *InputError; var err error = e`) passes the
-// `err != nil` test and then crashes any code that formats it — including
-// `log.Printf("%v", err)` and errors.Is. Public API must not panic (SEC-003),
+// A nil *InputError yields a fixed message instead of panicking.
+// Callers reach these methods through the `error` interface,
+// and a typed-nil pointer stored in a non-nil interface (`var e *InputError; var err error = e`) passes the `err != nil` test and then crashes any code that formats it — including `log.Printf("%v", err)` and errors.Is. Public API must not panic,
 // so each error type here is nil-safe.
 func (e *InputError) Error() string {
 	if e == nil {
@@ -83,11 +91,9 @@ func (e *InputError) Error() string {
 }
 
 // Unwrap returns the wrapped errors for errors.Is()/errors.As() support.
-// When an underlying InputErr is present it is returned alongside
-// ErrInputTooLarge, so errors.Is(err, ErrInputTooLarge) holds for every
-// *InputError — including ones carrying a read failure — matching the
-// type's documented contract. A nil receiver still unwraps to
-// ErrInputTooLarge so the typed-nil case never panics.
+// When an underlying InputErr is present it is returned alongside ErrInputTooLarge,
+// so errors.Is(err, ErrInputTooLarge) holds for every *InputError — including ones carrying a read failure — matching the type's documented contract.
+// A nil receiver still unwraps to ErrInputTooLarge so the typed-nil case never panics.
 func (e *InputError) Unwrap() []error {
 	if e == nil || e.InputErr == nil {
 		return []error{ErrInputTooLarge}
@@ -108,15 +114,17 @@ func newInputError(op string, size, maxSize int, err error) *InputError {
 // ConfigError provides context for configuration errors.
 // It supports errors.Is() checking against ErrInvalidConfig.
 type ConfigError struct {
-	Field   string // Configuration field that is invalid
-	Value   any    // The invalid value
-	Message string // Additional context about the error
+	// Field is the configuration field that is invalid.
+	Field string
+	// Value is the invalid value.
+	Value any
+	// Message is additional context about the error.
+	Message string
 }
 
 // Error returns a formatted error message.
 //
-// A nil *ConfigError yields a fixed message instead of panicking (see
-// InputError.Error for why the typed-nil case reaches public API).
+// A nil *ConfigError yields a fixed message instead of panicking (see InputError.Error for why the typed-nil case reaches public API).
 func (e *ConfigError) Error() string {
 	if e == nil {
 		return "html: invalid config"
@@ -139,26 +147,28 @@ func newConfigError(field string, value any, message string) *ConfigError {
 }
 
 // FileError provides context for file-related errors.
-// It supports errors.Is() checking against ErrFileNotFound or ErrInvalidFilePath.
+// Not-found and traversal-guarded paths wrap ErrFileNotFound or ErrInvalidFilePath, and non-regular files (FIFOs, devices, sockets) wrap ErrNotRegularFile,
+// so errors.Is() matches those sentinels; any other file-system error unwraps to the underlying os error (e.g. fs.ErrPermission).
 type FileError struct {
-	Op      string // Operation that failed (e.g., "ExtractFromFile", "ReadFile")
-	Path    string // File path that caused the error
-	FileErr error  // Underlying error from file system
+	// Op is the operation that failed (e.g., "ExtractFromFile", "ReadFile").
+	Op string
+	// Path is the file path that caused the error.
+	Path string
+	// FileErr is the underlying error from the file system.
+	FileErr error
 }
 
 // Error returns a formatted error message.
-// SECURITY: Path information is truncated to prevent information disclosure
-// in production environments. Use SafePath() for the full path when needed
-// for internal logging or audit purposes.
+// SECURITY: Path information is truncated to prevent information disclosure in production environments.
+// Use SafePath() for the full path when needed for internal logging or audit purposes.
 //
-// A nil *FileError yields a fixed message instead of panicking (see
-// InputError.Error for why the typed-nil case reaches public API).
+// A nil *FileError yields a fixed message instead of panicking (see InputError.Error for why the typed-nil case reaches public API).
 func (e *FileError) Error() string {
 	if e == nil {
 		return "html: file error"
 	}
-	// SECURITY: Truncate path in error message to prevent information disclosure
-	// Only show the base filename, not the full path
+	// SECURITY: Truncate the path in error messages to prevent information disclosure;
+	// only show the base filename, not the full path.
 	safePath := e.SafePath()
 	if safePath == "" {
 		safePath = "[file]"
@@ -178,11 +188,10 @@ func (e *FileError) SafePath() string {
 	return safeBaseName(e.Path)
 }
 
-// safeBaseName returns the portion of path after the last path separator
-// ('/' or '\\'), or path itself when it contains no separator. It backs both
-// FileError.SafePath and the audit subsystem's AuditEntry.Path sanitization,
-// keeping filesystem layouts out of error messages and audit logs while the
-// full raw value remains available through explicitly opt-in channels.
+// safeBaseName returns the portion of path after the last path separator ('/' or '\\'),
+// or path itself when it contains no separator.
+// It backs both FileError.SafePath and the audit subsystem's AuditEntry.Path sanitization,
+// keeping filesystem layouts out of error messages and audit logs while the full raw value remains available through explicitly opt-in channels.
 func safeBaseName(path string) string {
 	if path == "" {
 		return ""
@@ -195,8 +204,7 @@ func safeBaseName(path string) string {
 	return path
 }
 
-// sanitizeErrorMessage removes potentially sensitive path information from
-// the underlying error message while preserving error type information.
+// sanitizeErrorMessage removes potentially sensitive path information from the underlying error message while preserving error type information.
 func (e *FileError) sanitizeErrorMessage() error {
 	if e == nil || e.FileErr == nil {
 		return nil
@@ -204,15 +212,11 @@ func (e *FileError) sanitizeErrorMessage() error {
 	errStr := e.FileErr.Error()
 
 	// SECURITY: Preserve error type information while removing path details.
-	// This ensures that error messages still indicate the nature of the error
-	// (e.g., "path traversal detected", "not found") without exposing
-	// sensitive filesystem paths.
+	// This ensures that error messages still indicate the nature of the error (e.g., "path traversal detected", "not found") without exposing sensitive filesystem paths.
 
-	// Check for known error patterns and return sanitized versions. The
-	// Windows os package phrases itself differently ("The system cannot find
-	// the file specified", "Access is denied", "… is a directory"), so match
-	// those wordings too — they previously fell through to the generic
-	// "file operation failed" below.
+	// Check for known error patterns and return sanitized versions.
+	// The Windows os package phrases itself differently ("The system cannot find the file specified", "Access is denied", "… is a directory"),
+	// so match those wordings too — they previously fell through to the generic "file operation failed" below.
 	lowerErr := strings.ToLower(errStr)
 	if strings.Contains(lowerErr, "path traversal") {
 		return fmt.Errorf("path traversal detected")
@@ -231,8 +235,7 @@ func (e *FileError) sanitizeErrorMessage() error {
 		return fmt.Errorf("is a directory")
 	}
 
-	// Check if the error message contains what looks like a file path
-	// and sanitize it to prevent information disclosure
+	// Check if the error message contains what looks like a file path and sanitize it to prevent information disclosure
 	if strings.Contains(errStr, "/") || strings.Contains(errStr, "\\") {
 		return fmt.Errorf("file operation failed")
 	}
@@ -249,6 +252,9 @@ func (e *FileError) Unwrap() error {
 	if errors.Is(e.FileErr, ErrFileNotFound) {
 		return ErrFileNotFound
 	}
+	if errors.Is(e.FileErr, ErrNotRegularFile) {
+		return ErrNotRegularFile
+	}
 	if e.FileErr != nil {
 		return e.FileErr
 	}
@@ -256,11 +262,10 @@ func (e *FileError) Unwrap() error {
 }
 
 // MarshalJSON implements custom JSON marshaling for FileError.
-// The Path field is sanitized via SafePath() to prevent filesystem path
-// disclosure when errors are serialized to JSON for API responses.
+// The Path field is sanitized via SafePath() to prevent filesystem path disclosure when errors are serialized to JSON for API responses.
 //
-// A nil receiver marshals to null rather than panicking, matching
-// encoding/json's handling of nil pointers.
+// A nil receiver marshals to null rather than panicking,
+// matching encoding/json's handling of nil pointers.
 func (e *FileError) MarshalJSON() ([]byte, error) {
 	if e == nil {
 		return []byte("null"), nil

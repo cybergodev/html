@@ -1,99 +1,13 @@
 package internal
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/cybergodev/html/internal/table"
 	stdxhtml "golang.org/x/net/html"
 )
-
-func TestContainsWord(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		text string
-		word string
-		want bool
-	}{
-		{
-			name: "word at start",
-			text: "text-align:left",
-			word: "text-align",
-			want: true,
-		},
-		{
-			name: "word in middle",
-			text: "display:block;text-align:center",
-			word: "text-align",
-			want: true,
-		},
-		{
-			name: "word at end",
-			text: "color:red;text-align:left",
-			word: "left",
-			want: true,
-		},
-		{
-			name: "partial match should fail",
-			text: "textalign:left",
-			word: "text-align",
-			want: false,
-		},
-		{
-			name: "word without boundary",
-			text: "mytext-align:left",
-			word: "text",
-			want: false,
-		},
-		{
-			name: "hyphen is NOT a word boundary for align",
-			text: "text-align:left",
-			word: "align",
-			want: false, // Hyphen before align means text-align is a single word
-		},
-		{
-			name: "with space boundary",
-			text: "display block text",
-			word: "text",
-			want: true,
-		},
-		{
-			name: "with semicolon boundary",
-			text: "display:block;text",
-			word: "text",
-			want: true,
-		},
-		{
-			name: "with quote boundary",
-			text: `"text-align:left"`,
-			word: "left",
-			want: true,
-		},
-		{
-			name: "empty text",
-			text: "",
-			word: "test",
-			want: false,
-		},
-		{
-			name: "empty word",
-			text: "test",
-			word: "",
-			want: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := containsWord(tt.text, tt.word)
-			if result != tt.want {
-				t.Errorf("containsWord(%q, %q) = %v, want %v", tt.text, tt.word, result, tt.want)
-			}
-		})
-	}
-}
 
 func TestGetCellAlign(t *testing.T) {
 	t.Parallel()
@@ -159,6 +73,27 @@ func TestGetCellAlign(t *testing.T) {
 		{
 			name:      "uppercase style",
 			html:      `<table><tr><td style="TEXT-ALIGN:CENTER">Text</td></tr></table>`,
+			wantAlign: table.AlignCenter,
+		},
+		{
+			// CSS cascade: the last text-align declaration wins.
+			name:      "duplicate declaration last wins",
+			html:      `<table><tr><td style="text-align:left; text-align:center">Text</td></tr></table>`,
+			wantAlign: table.AlignCenter,
+		},
+		{
+			// An unrecognized last value ("inherit") must not shadow an
+			// earlier recognized alignment — the first-match form of the
+			// matcher returned AlignDefault here.
+			name:      "unrecognized last value skipped",
+			html:      `<table><tr><td style="text-align:inherit; text-align:center">Text</td></tr></table>`,
+			wantAlign: table.AlignCenter,
+		},
+		{
+			// ...but a recognized value followed only by unrecognized ones
+			// resolves to that recognized value.
+			name:      "recognized before unrecognized",
+			html:      `<table><tr><td style="text-align:center; text-align:inherit">Text</td></tr></table>`,
 			wantAlign: table.AlignCenter,
 		},
 	}
@@ -343,32 +278,43 @@ func TestGetCellSpan(t *testing.T) {
 	}
 }
 
-// TestASCIIFoldIndexWord pins the CSS-boundary word search used by getCellWidth
-// to reject "width:" inside "border-width:", "max-width:", and "min-width:".
-func TestASCIIFoldIndexWord(t *testing.T) {
+// TestCSSDeclarationValue pins the shared style-attribute matcher behind
+// getCellAlign, getCellWidth, extractPaddingLeft, and the sanitizer's
+// dangerous-property check: ASCII-case-insensitive property name at a name
+// boundary, CSS whitespace before the colon, "!important" stripped from the
+// value.
+func TestCSSDeclarationValue(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name   string
-		s      string
-		substr string
-		want   int
+		name  string
+		style string
+		prop  string
+		want  string
+		ok    bool
 	}{
-		{"empty substr matches at start", "width:100px", "", 0},
-		{"match at start", "width:100px", "width:", 0},
-		{"case-folded match", "WIDTH:100px", "width:", 0},
-		{"match after css boundary", "border:0;width:100px", "width:", 9},
-		{"substr rejected inside border-width", "border-width:3px", "width:", -1},
-		{"substr rejected inside max-width", "max-width:3px", "width:", -1},
-		{"no match", "height:50px", "width:", -1},
-		{"substr longer than s", "w", "width:", -1},
+		{"plain match", "width:100px", "width", "100px", true},
+		{"case-folded name", "WIDTH:100px", "width", "100px", true},
+		{"whitespace around colon", "width : 100px", "width", "100px", true},
+		{"whitespace after colon", "width:\n\t100px", "width", "100px", true},
+		{"important stripped with space", "width:100px !important", "width", "100px", true},
+		{"important stripped without space", "width:100px!important", "width", "100px", true},
+		{"value cut at semicolon", "color:red;width:100px;height:2px", "width", "100px", true},
+		{"rejected inside border-width", "border-width:3px", "width", "", false},
+		{"rejected inside max-width", "max-width:3px", "width", "", false},
+		{"value preserved as written", "text-align:Center", "text-align", "Center", true},
+		{"empty value", "width:;", "width", "", false},
+		{"absent property", "height:50px", "width", "", false},
+		{"prop longer than style", "w", "width", "", false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			if got := asciiFoldIndexWord(tt.s, tt.substr); got != tt.want {
-				t.Errorf("asciiFoldIndexWord(%q, %q) = %d, want %d", tt.s, tt.substr, got, tt.want)
+			got, ok := cssDeclarationValue(tt.style, tt.prop)
+			if got != tt.want || ok != tt.ok {
+				t.Errorf("cssDeclarationValue(%q, %q) = (%q, %v), want (%q, %v)",
+					tt.style, tt.prop, got, ok, tt.want, tt.ok)
 			}
 		})
 	}
@@ -476,90 +422,6 @@ func TestCellAlignmentConstantsUnique(t *testing.T) {
 // TABLE COLUMN WIDTH TESTS
 // ============================================================================
 
-func TestCollectColumnWidths(t *testing.T) {
-	t.Parallel()
-
-	testCases := []struct {
-		name        string
-		html        string
-		minCells    int
-		description string
-	}{
-		{
-			name: "table with width definitions",
-			html: `
-				<table>
-					<tr>
-						<td width="100px">Cell 1</td>
-						<td width="200px">Cell 2</td>
-						<td width="150px">Cell 3</td>
-					</tr>
-				</table>
-			`,
-			minCells:    3,
-			description: "Should extract row with 3 cells",
-		},
-		{
-			name: "table without width definitions",
-			html: `
-				<table>
-					<tr>
-						<td>Cell 1</td>
-						<td>Cell 2</td>
-					</tr>
-				</table>
-			`,
-			minCells:    2,
-			description: "Should extract row with 2 cells",
-		},
-		{
-			name: "mixed widths and percentages",
-			html: `
-				<table>
-					<tr>
-						<td width="100px">A</td>
-						<td width="50%">B</td>
-						<td>C</td>
-					</tr>
-				</table>
-			`,
-			minCells:    3,
-			description: "Should extract row with 3 cells",
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			doc, err := stdxhtml.Parse(strings.NewReader(tc.html))
-			if err != nil {
-				t.Fatalf("Failed to parse HTML: %v", err)
-			}
-
-			// Find table
-			tableNode := FindElementByTag(doc, "table")
-			if tableNode == nil {
-				t.Fatal("Table not found")
-			}
-
-			// Use the public API to extract table content
-			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(tableNode, tb, nil, nil, "markdown")
-
-			// Verify content was extracted
-			result := tb.String()
-			if result == "" {
-				t.Error("No table content extracted")
-			}
-
-			// Count cells by counting | characters in the output
-			cellCount := strings.Count(result, "|") / 2 // Each cell has | before and after
-			if cellCount < tc.minCells {
-				t.Errorf("%s: extracted %d cells, want at least %d", tc.description, cellCount, tc.minCells)
-			}
-		})
-	}
-}
-
 func TestTableStructureRowDetection(t *testing.T) {
 	t.Parallel()
 
@@ -607,7 +469,7 @@ func TestTableStructureRowDetection(t *testing.T) {
 
 			// Use the public API to extract table content
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(tableNode, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), tableNode, tb, nil, nil, "markdown")
 
 			// Count rows by counting lines with | characters
 			result := tb.String()
@@ -753,7 +615,7 @@ func TestTableColspanExpansion(t *testing.T) {
 
 			// Use the public API to extract table content
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(tableNode, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), tableNode, tb, nil, nil, "markdown")
 
 			// Verify the expected content is in the output
 			result := tb.String()
@@ -784,5 +646,30 @@ func TestHTMLCellAccessorNilGuards(t *testing.T) {
 	}
 	if got := a.GetTextContent(nil); got != "" {
 		t.Errorf("GetTextContent(nil) = %q, want empty", got)
+	}
+}
+
+// TestCSSDeclarationValueMalformedDecl pins the name-boundary matcher's
+// malformed-declaration handling: a property name followed by whitespace or
+// end-of-string instead of ':' must not yield a value, and the lookup must
+// not treat a longer property's suffix as a match.
+func TestCSSDeclarationValueMalformedDecl(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		style string
+		prop  string
+		want  bool
+	}{
+		{"space instead of colon", "width 100px", "width", false},
+		{"property at end without colon", "width", "width", false},
+		{"prefix of longer name rejected", "border-width: 2px", "width", false},
+		{"suffix match with own colon", "border-width: 2px; width: 5px", "width", true},
+	}
+	for _, tt := range tests {
+		_, ok := cssDeclarationValue(tt.style, tt.prop)
+		if ok != tt.want {
+			t.Errorf("%s: cssDeclarationValue(%q, %q) ok = %v, want %v", tt.name, tt.style, tt.prop, ok, tt.want)
+		}
 	}
 }

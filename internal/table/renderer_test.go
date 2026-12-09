@@ -2,6 +2,7 @@
 package table_test
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -280,9 +281,10 @@ func TestMarkdownRenderer(t *testing.T) {
 		r.Render(tableData, tb, 0)
 		output := tb.String()
 
-		// Empty table should produce empty or minimal output
-		if len(output) > 0 {
-			t.Logf("Empty table output: %q", output)
+		// An empty table must not fabricate table markup: no pipes (column
+		// skeletons), no separator rule.
+		if strings.Contains(output, "|") {
+			t.Errorf("empty table rendered pipe markup: %q", output)
 		}
 	})
 }
@@ -509,7 +511,7 @@ func TestProcessor(t *testing.T) {
 
 		tb := table.NewTrackedBuilder()
 
-		p.Extract(nil, tb, "markdown")
+		p.Extract(context.Background(), nil, tb, "markdown")
 
 		if tb.String() != "" {
 			t.Error("Extract with nil table should produce no output")
@@ -524,11 +526,13 @@ func TestProcessor(t *testing.T) {
 		tb := table.NewTrackedBuilder()
 
 		tableNode := &html.Node{Type: html.ElementNode, Data: "table"}
-		p.Extract(tableNode, tb, "markdown")
+		p.Extract(context.Background(), tableNode, tb, "markdown")
 
-		// Empty table should produce only blank lines
+		// An empty table node must render no cell content and no table markup.
 		output := tb.String()
-		t.Logf("Empty table output: %q", output)
+		if strings.Contains(output, "Cell") || strings.Contains(output, "|") {
+			t.Errorf("empty table leaked markup/content: %q", output)
+		}
 	})
 }
 
@@ -568,7 +572,7 @@ func TestProcessorWithRealHTML(t *testing.T) {
 
 		tb := table.NewTrackedBuilder()
 
-		processor.Extract(tableNode, tb, "markdown")
+		processor.Extract(context.Background(), tableNode, tb, "markdown")
 
 		output := tb.String()
 		t.Logf("Output: %s", output)
@@ -605,7 +609,7 @@ func TestProcessorWithRealHTML(t *testing.T) {
 
 		tb := table.NewTrackedBuilder()
 
-		processor.Extract(tableNode, tb, "markdown")
+		processor.Extract(context.Background(), tableNode, tb, "markdown")
 
 		output := tb.String()
 		t.Logf("Output: %s", output)
@@ -642,7 +646,7 @@ func TestProcessorWithRealHTML(t *testing.T) {
 
 		tb := table.NewTrackedBuilder()
 
-		processor.Extract(tableNode, tb, "html")
+		processor.Extract(context.Background(), tableNode, tb, "html")
 
 		output := tb.String()
 		t.Logf("Output: %s", output)
@@ -679,7 +683,7 @@ func TestProcessorWithRealHTML(t *testing.T) {
 
 		tb := table.NewTrackedBuilder()
 
-		processor.Extract(tableNode, tb, "markdown")
+		processor.Extract(context.Background(), tableNode, tb, "markdown")
 
 		output := tb.String()
 		t.Logf("Output: %s", output)
@@ -944,6 +948,13 @@ func TestTableWithDifferentWidths(t *testing.T) {
 		r.Render(tableData, tb, 2)
 		output := tb.String()
 
+		// The rendered table must carry both headers and both body cells, not
+		// merely emit pipes.
+		for _, want := range []string{"Short", "Medium Length Header", "A", "B"} {
+			if !strings.Contains(output, want) {
+				t.Errorf("rendered table missing %q:\n%s", want, output)
+			}
+		}
 		if !strings.Contains(output, "|") {
 			t.Error("Expected table pipe characters")
 		}

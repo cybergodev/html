@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -67,7 +68,7 @@ func TestExtractTextWithStructure(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			doc, _ := html.Parse(strings.NewReader(tt.html))
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 			result := strings.TrimSpace(tb.String())
 
 			if result != tt.want {
@@ -111,7 +112,7 @@ func TestExtractListMarkers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			doc, _ := html.Parse(strings.NewReader(tt.html))
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 			result := strings.TrimSpace(tb.String())
 
 			if result != tt.want {
@@ -140,7 +141,7 @@ func TestNestedTablesNotFlattened(t *testing.T) {
 		t.Fatalf("parse: %v", err)
 	}
 	tb := table.NewTrackedBuilder()
-	ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+	ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 
 	// ExtractTextWithStructureAndImages does not run CleanText, so column
 	// padding introduces runs of spaces. Collapse them for stable assertions.
@@ -222,7 +223,7 @@ func TestExtractTextWithStructureAndImages(t *testing.T) {
 			doc, _ := html.Parse(strings.NewReader(tt.html))
 			tb := table.NewTrackedBuilder()
 			imageCounter := 0
-			ExtractTextWithStructureAndImages(doc, tb, &imageCounter, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, &imageCounter, nil, "markdown")
 			result := strings.TrimSpace(tb.String())
 
 			if result != tt.wantText {
@@ -239,7 +240,7 @@ func TestExtractTextWithStructureAndImagesNil(t *testing.T) {
 	t.Parallel()
 
 	tb := table.NewTrackedBuilder()
-	ExtractTextWithStructureAndImages(nil, tb, nil, nil, "markdown")
+	ExtractTextWithStructureAndImages(context.Background(), nil, tb, nil, nil, "markdown")
 
 	if tb.Len() != 0 {
 		t.Error("ExtractTextWithStructureAndImages(nil) should not write anything")
@@ -288,7 +289,7 @@ func TestExtractTable(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			doc, _ := html.Parse(strings.NewReader(tt.html))
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 			result := tb.String()
 
 			if tt.wantRows > 0 {
@@ -302,20 +303,6 @@ func TestExtractTable(t *testing.T) {
 				t.Error("Empty table should produce no output")
 			}
 		})
-	}
-}
-
-func TestExtractTableNil(t *testing.T) {
-	t.Parallel()
-
-	doc, _ := html.Parse(strings.NewReader("<table></table>"))
-	tableNode := FindElementByTag(doc, "table")
-	tb := table.NewTrackedBuilder()
-	ExtractTextWithStructureAndImages(tableNode, tb, nil, nil, "markdown")
-
-	result := strings.TrimSpace(tb.String())
-	if result != "" {
-		t.Errorf("ExtractTextWithStructureAndImages(empty table) should not write anything, got %q", result)
 	}
 }
 
@@ -343,7 +330,7 @@ func TestExtractTextWithStructureDepth(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			doc, _ := html.Parse(strings.NewReader(tt.html))
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 			result := tb.String()
 
 			if !tt.check(result) {
@@ -396,7 +383,7 @@ func TestCleanContentNode(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			doc, _ := html.Parse(strings.NewReader(tt.html))
-			cleaned := CleanContentNode(doc)
+			cleaned := CleanContentNode(context.Background(), doc)
 
 			text := GetTextContent(cleaned)
 
@@ -418,9 +405,9 @@ func TestCleanContentNode(t *testing.T) {
 func TestCleanContentNodeNil(t *testing.T) {
 	t.Parallel()
 
-	result := CleanContentNode(nil)
+	result := CleanContentNode(context.Background(), nil)
 	if result != nil {
-		t.Error("CleanContentNode(nil) should return nil")
+		t.Error("CleanContentNode(context.Background(), nil) should return nil")
 	}
 }
 
@@ -431,7 +418,7 @@ func BenchmarkExtractTextWithStructure(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		tb := table.NewTrackedBuilder()
-		ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+		ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 	}
 }
 
@@ -475,7 +462,7 @@ func TestExtractTableAsHTML(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			doc, _ := html.Parse(strings.NewReader(tt.html))
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(doc, tb, nil, nil, "html")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "html")
 
 			result := tb.String()
 			for _, want := range tt.want {
@@ -560,7 +547,7 @@ PUBLIC DOCUMENT COUNT:		1
 	}
 
 	tb := table.NewTrackedBuilder()
-	ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+	ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 	result := tb.String()
 
 	// Verify that custom SEC tags result in proper spacing
@@ -652,7 +639,7 @@ func TestCustomTagFormatting(t *testing.T) {
 			}
 
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 			result := tb.String()
 
 			// Count paragraph separations (double newlines)
@@ -717,7 +704,7 @@ PUBLIC DOCUMENT COUNT:		1
 		}
 
 		tb := table.NewTrackedBuilder()
-		ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+		ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 	}
 }
 
@@ -779,7 +766,7 @@ func TestNamespaceTagInlineHandling(t *testing.T) {
 			}
 
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 			result := tb.String()
 
 			// Remove extra whitespace for comparison
@@ -969,7 +956,7 @@ func TestWhitespacePreservation(t *testing.T) {
 			}
 
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 			result := strings.TrimSpace(tb.String())
 
 			if result != tt.expected {
@@ -997,7 +984,8 @@ func firstElementByTag(root *html.Node, tag string) *html.Node {
 // through table cells; these rows pin each rule directly): plain text is
 // trimmed and space-joined, anchors emit [LINK:n]…[/LINK] while burning a
 // link position, only usable images emit [IMAGE:n], raw-text subtrees are
-// skipped, and <template> differs by mode exactly as the collector does.
+// skipped, and the ExtractionSkipTag set (template included) is skipped in
+// content mode exactly as the collector prunes it.
 func TestTableTokenText(t *testing.T) {
 	t.Parallel()
 
@@ -1045,10 +1033,10 @@ func TestTableTokenText(t *testing.T) {
 			wantImages: 0,
 		},
 		{
-			name:       "template included in content mode",
+			name:       "template skipped in content mode too",
 			doc:        `<div>x<template>tpl</template>y</div>`,
 			chromeMode: false,
-			want:       "x tpl y",
+			want:       "x y",
 			wantLinks:  0,
 			wantImages: 0,
 		},
@@ -1100,7 +1088,7 @@ func TestTableTokenText(t *testing.T) {
 func TestExtractChromeTextWithStructure(t *testing.T) {
 	t.Parallel()
 
-	ExtractChromeTextWithStructure(nil, table.NewTrackedBuilder(), nil, nil, "markdown") // must not panic
+	ExtractChromeTextWithStructure(context.Background(), nil, table.NewTrackedBuilder(), nil, nil, "markdown") // must not panic
 
 	doc, err := parseHTML(`<html><body><nav class="site-nav">
 		<a href="/">Home</a>
@@ -1118,7 +1106,7 @@ func TestExtractChromeTextWithStructure(t *testing.T) {
 
 	tb := table.NewTrackedBuilder()
 	images, links := 0, 0
-	ExtractChromeTextWithStructure(region, tb, &images, &links, "markdown")
+	ExtractChromeTextWithStructure(context.Background(), region, tb, &images, &links, "markdown")
 	got := tb.String()
 
 	for _, want := range []string{"Home", "Tech", "Deep", "[LINK:", "[IMAGE:1]"} {
@@ -1329,7 +1317,7 @@ func TestNewBlockElementsSpacing(t *testing.T) {
 
 			tb := table.NewTrackedBuilder()
 			imageCounter := 0
-			ExtractTextWithStructureAndImages(doc, tb, &imageCounter, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, &imageCounter, nil, "markdown")
 			got := strings.TrimSpace(tb.String())
 
 			// Normalize newlines for comparison
@@ -1340,39 +1328,6 @@ func TestNewBlockElementsSpacing(t *testing.T) {
 				t.Errorf("%s\n\nGot:\n%s\n\nWant:\n%s\n\n%s", tt.desc, got, want, tt.name)
 			}
 		})
-	}
-}
-
-// TestTableStructureElementsSpacing verifies table structure elements behavior.
-func TestTableStructureElementsSpacing(t *testing.T) {
-	t.Parallel()
-
-	htmlContent := `<table>
-		<thead><tr><th>Header 1</th><th>Header 2</th></tr></thead>
-		<tbody><tr><td>Data 1</td><td>Data 2</td></tr></tbody>
-		<tfoot><tr><td>Footer 1</td><td>Footer 2</td></tr></tfoot>
-	</table>`
-
-	doc, err := html.Parse(strings.NewReader(htmlContent))
-	if err != nil {
-		t.Fatalf("Failed to parse HTML: %v", err)
-	}
-
-	tb := table.NewTrackedBuilder()
-	ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
-	result := tb.String()
-
-	// Verify table is rendered correctly with proper structure
-	expectedParts := []string{"Header 1", "Header 2", "Data 1", "Data 2", "Footer 1", "Footer 2"}
-	for _, part := range expectedParts {
-		if !strings.Contains(result, part) {
-			t.Errorf("Expected to find %q in result", part)
-		}
-	}
-
-	// Verify alignment row is present (contains "---")
-	if !strings.Contains(result, "---") {
-		t.Error("Expected table to contain alignment row with ---")
 	}
 }
 
@@ -1410,60 +1365,13 @@ func TestDefinitionListFormatting(t *testing.T) {
 			}
 
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 			got := strings.TrimSpace(tb.String())
 
 			if got != tt.want {
 				t.Errorf("Got:\n%s\n\nWant:\n%s", got, tt.want)
 			}
 		})
-	}
-}
-
-// TestInteractiveElementsSpacing tests interactive elements (details, summary, dialog).
-func TestInteractiveElementsSpacing(t *testing.T) {
-	t.Parallel()
-
-	htmlContent := `<p>Introduction</p>
-	<details>
-		<summary>Click to expand</summary>
-		<p>Detailed content here</p>
-	</details>
-	<dialog>
-		<p>Dialog content</p>
-	</dialog>
-	<p>Conclusion</p>`
-
-	doc, err := html.Parse(strings.NewReader(htmlContent))
-	if err != nil {
-		t.Fatalf("Failed to parse HTML: %v", err)
-	}
-
-	tb := table.NewTrackedBuilder()
-	ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
-	result := strings.TrimSpace(tb.String())
-
-	// Verify paragraph spacing between elements
-	paragraphCount := 0
-	lines := strings.Split(result, "\n")
-	for i := 0; i < len(lines)-1; i++ {
-		if strings.TrimSpace(lines[i]) == "" && strings.TrimSpace(lines[i+1]) == "" {
-			paragraphCount++
-		}
-	}
-
-	// We expect multiple paragraph separations (at least 2)
-	if paragraphCount < 2 {
-		t.Logf("Result:\n%s", result)
-		t.Errorf("Expected at least 2 paragraph separations, got %d", paragraphCount)
-	}
-
-	// Verify content is preserved
-	expectedContent := []string{"Introduction", "Click to expand", "Detailed content", "Dialog content", "Conclusion"}
-	for _, content := range expectedContent {
-		if !strings.Contains(result, content) {
-			t.Errorf("Expected to find %q in result", content)
-		}
 	}
 }
 
@@ -1506,7 +1414,7 @@ func TestBRElementBehavior(t *testing.T) {
 			}
 
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 			got := strings.TrimSpace(tb.String())
 
 			if got != tt.want {
@@ -1535,7 +1443,7 @@ func BenchmarkNewBlockElementExtraction(b *testing.B) {
 		}
 
 		tb := table.NewTrackedBuilder()
-		ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+		ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 	}
 }
 
@@ -1553,7 +1461,7 @@ func extractTextForPre(t *testing.T, markup string) string {
 		t.Fatalf("parse: %v", err)
 	}
 	tb := table.NewTrackedBuilder()
-	ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+	ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 	return CleanTextBytes(tb.Bytes())
 }
 
@@ -1635,35 +1543,12 @@ func TestDataTableWithEmbeddedTableStillRenders(t *testing.T) {
 		t.Fatalf("parse: %v", err)
 	}
 	tb := table.NewTrackedBuilder()
-	ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+	ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 	out := collapseSpaces(tb.String())
 
 	// The outer table's own cell text must survive as a data table row.
 	if !strings.Contains(out, "This cell has its own meaningful descriptive text") {
 		t.Errorf("data table with nested sub-table was flattened, cell text lost:\n%s", out)
-	}
-}
-
-// TestLayoutTableStillFlattened guards the other half of the P2-11 contract: a
-// pure layout table (nested table, no direct text of its own) is still treated
-// as a shell and its nested data table renders on its own terms.
-func TestLayoutTableStillFlattened(t *testing.T) {
-	t.Parallel()
-
-	src := `<table><tr><td>` +
-		`<table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>` +
-		`</td></tr></table>`
-
-	doc, err := html.Parse(strings.NewReader(src))
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	tb := table.NewTrackedBuilder()
-	ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
-	out := collapseSpaces(tb.String())
-
-	if !strings.Contains(out, "| A | B |") {
-		t.Errorf("inner data table row '| A | B |' lost:\n%s", out)
 	}
 }
 
@@ -1798,5 +1683,145 @@ func TestRemoveHiddenElementsReader(t *testing.T) {
 		if !strings.Contains(text, kept) {
 			t.Errorf("reader-relevant element %q was pruned", kept)
 		}
+	}
+}
+
+// ---- Direct guards: nil/cancellation contracts and layout-table edges ----
+
+// TestExtractionDirectGuards drives the extraction helpers' guard branches
+// that public extraction only reaches incidentally: nil nodes and contexts,
+// the comment/ raw-text skips in the token writer, the nested-table walk
+// short-circuits, and CleanContentNode's cancelled-context skip. Each guard
+// is a documented no-op contract, so it is driven directly.
+func TestExtractionDirectGuards(t *testing.T) {
+	t.Parallel()
+
+	parsed := func(t *testing.T, src string) *html.Node {
+		t.Helper()
+		doc, err := html.Parse(strings.NewReader(src))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		return doc
+	}
+	find := func(t *testing.T, doc *html.Node, data string) *html.Node {
+		t.Helper()
+		var found *html.Node
+		walkAll(doc, func(n *html.Node) {
+			if found == nil && n.Type == html.ElementNode && n.Data == data {
+				found = n
+			}
+		})
+		if found == nil {
+			t.Fatalf("fixture error: <%s> not found", data)
+		}
+		return found
+	}
+
+	t.Run("nil node and nil counter guards", func(t *testing.T) {
+		t.Parallel()
+		tb := GetTrackedBuilder()
+		defer PutTrackedBuilder(tb)
+		ExtractTextWithStructureAndImages(context.Background(), nil, tb, nil, nil, "markdown")
+		if tb.Len() != 0 {
+			t.Errorf("nil node wrote %q, want nothing", tb.String())
+		}
+		// Plain (non-token) mode: image/link counters nil, so a caption takes
+		// the visible-text path.
+		doc := parsed(t, `<body><p>before</p><table><caption>Cap</caption><tr><td>c</td></tr></table></body>`)
+		ExtractTextWithStructureAndImages(context.Background(), find(t, doc, "body"), tb, nil, nil, "markdown")
+		if out := tb.String(); !strings.Contains(out, "Cap") || !strings.Contains(out, "before") {
+			t.Errorf("plain-mode caption text missing from output %q", out)
+		}
+	})
+
+	t.Run("extractTextWithStructure nil and cancelled guards", func(t *testing.T) {
+		t.Parallel()
+		tb := GetTrackedBuilder()
+		defer PutTrackedBuilder(tb)
+		extractTextWithStructure(context.Background(), nil, tb, nil, nil, "markdown", nil, 0, false, false)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		doc := parsed(t, `<body><p>x</p></body>`)
+		extractTextWithStructure(ctx, doc, tb, nil, nil, "markdown", nil, 0, false, false)
+		if tb.Len() != 0 {
+			t.Errorf("cancelled walk wrote %q, want nothing", tb.String())
+		}
+	})
+
+	t.Run("writeTokenText skips comments and raw-text elements", func(t *testing.T) {
+		t.Parallel()
+		doc := parsed(t, `<body><!-- hidden note --><script>evil()</script><style>.x{}</style>text</body>`)
+		var bp []byte
+		writeTokenText(&bp, find(t, doc, "body"), nil, nil, false)
+		out := string(bp)
+		if strings.Contains(out, "hidden note") || strings.Contains(out, "evil()") || strings.Contains(out, ".x{}") {
+			t.Errorf("comment/raw-text leaked into token text: %q", out)
+		}
+		if !strings.Contains(out, "text") {
+			t.Errorf("plain text missing from token text: %q", out)
+		}
+	})
+
+	t.Run("containsNestedTable nil and short-circuit", func(t *testing.T) {
+		t.Parallel()
+		if containsNestedTable(nil) {
+			t.Error("nil table reported as containing a nested table")
+		}
+		doc := parsed(t, `<table><tr><td><table><tr><td>deep</td></tr></table></td><td>after</td></tr></table>`)
+		outer := find(t, doc, "table")
+		if !containsNestedTable(outer) {
+			t.Error("nested table not detected")
+		}
+		// The early short-circuit: after `found` is set the callback declines
+		// every remaining subtree. Verified indirectly — detection still true
+		// and, for a data table, isLayoutTable stays false.
+		if containsNestedTable(find(t, parsed(t, `<table><tr><td>plain</td></tr></table>`), "table")) {
+			t.Error("flat table reported as containing a nested table")
+		}
+	})
+
+	t.Run("isLayoutTable nested-table-without-prose", func(t *testing.T) {
+		t.Parallel()
+		layout := parsed(t, `<table><tr><td><table><tr><td>inner</td></tr></table></td></tr></table>`)
+		if !isLayoutTable(find(t, layout, "table")) {
+			t.Error("nested-table shell not classified as layout")
+		}
+		prose := parsed(t, `<table><tr><td>Real prose lives beside the embedded grid.</td><td><table><tr><td>i</td></tr></table></td></tr></table>`)
+		if isLayoutTable(find(t, prose, "table")) {
+			t.Error("data table with own prose misclassified as layout")
+		}
+	})
+
+	t.Run("CleanContentNode cancelled context skips the prune", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		doc := parsed(t, `<body><div class="nav">n</div><p>keep</p></body>`)
+		got := CleanContentNode(ctx, doc)
+		if got != doc {
+			t.Error("cancelled CleanContentNode returned a different node")
+		}
+		var nav *html.Node
+		walkAll(got, func(n *html.Node) {
+			if n.Type == html.ElementNode && n.Data == "div" {
+				nav = n
+			}
+		})
+		if nav == nil {
+			t.Error("cancelled prune removed nodes; want the tree untouched")
+		}
+	})
+}
+
+// walkAll visits every node in document order (the internal test helper the
+// guard tests above use; x/net/html has no exported full-tree walker).
+func walkAll(root *html.Node, fn func(*html.Node)) {
+	if root == nil {
+		return
+	}
+	for c := root.FirstChild; c != nil; c = c.NextSibling {
+		fn(c)
+		walkAll(c, fn)
 	}
 }

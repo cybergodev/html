@@ -1,3 +1,4 @@
+// Package main demonstrates error handling with the package's sentinel and typed errors.
 package main
 
 import (
@@ -57,6 +58,7 @@ func main() {
 	fmt.Println("  • html.ErrProcessingTimeout    - Processing exceeded timeout")
 	fmt.Println("  • html.ErrFileNotFound         - File does not exist")
 	fmt.Println("  • html.ErrInvalidFilePath      - Path validation failed")
+	fmt.Println("  • html.ErrNotRegularFile       - Non-regular file (FIFO/device/socket)")
 	fmt.Println("  • html.ErrInternalPanic        - Internal panic was recovered")
 	fmt.Println("  • html.ErrMultipleConfigs      - More than one Config argument given")
 	fmt.Println("  • html.ErrBatchTooLarge        - Batch exceeds 10,000 items")
@@ -108,9 +110,8 @@ func main() {
 		fmt.Printf("  MaxSize: %d\n", inputErr.MaxSize)
 	}
 
-	// Config errors: New validates the config and returns *ConfigError
-	// (wrapping ErrInvalidConfig). A zero-value Config fails because
-	// MaxInputSize must be positive — always start from DefaultConfig().
+	// Config errors: New validates the config and returns *ConfigError (wrapping ErrInvalidConfig).
+	// A zero-value Config fails because MaxInputSize must be positive — always start from DefaultConfig().
 	_, err = html.New(html.Config{})
 	if cfgErr, ok := errors.AsType[*html.ConfigError](err); ok {
 		fmt.Printf("\nConfigError: field=%s, message=%q\n", cfgErr.Field, cfgErr.Message)
@@ -148,10 +149,9 @@ func main() {
 	fmt.Println("\n5. Batch Processing Errors")
 	fmt.Println("---------------------------")
 
-	// Batch items can fail for different reasons: a malformed document, an
-	// oversize one, or a file that cannot be read. Set a per-document size
-	// limit so an oversize item fails with ErrInputTooLarge instead of being
-	// accepted (and instead of the parser rejecting deeply-nested input).
+	// Batch items can fail for different reasons: a malformed document, an oversize one,
+	// or a file that cannot be read.
+	// Set a per-document size limit so an oversize item fails with ErrInputTooLarge instead of being accepted (and instead of the parser rejecting deeply-nested input).
 	batchCfg := html.DefaultConfig()
 	batchCfg.MaxInputSize = 1024
 	processor2, err := html.New(batchCfg)
@@ -174,15 +174,21 @@ func main() {
 		if r != nil {
 			fmt.Printf("  Doc %d: %s (%d words)\n", i+1, r.Title, r.WordCount)
 		} else {
-			// Results[i] is nil exactly when the item failed; the matching
-			// error lives at Errors[i] (same index), and errors.Is still
-			// identifies the cause through the batch wrapper.
+			// Results[i] is nil exactly when the item failed; the matching error lives at Errors[i]
+			// (same index), and errors.Is still identifies the cause through the batch wrapper.
 			fmt.Printf("  Doc %d: nil result → %v", i+1, batchResult.Errors[i])
 			if errors.Is(batchResult.Errors[i], html.ErrInputTooLarge) {
 				fmt.Printf("  (errors.Is → ErrInputTooLarge)")
 			}
 			fmt.Println()
 		}
+	}
+
+	// A batch larger than the fixed 10,000-item cap is rejected wholesale:
+	// no document is extracted and every Errors[i] carries ErrBatchTooLarge.
+	oversize := processor2.ExtractBatch(make([][]byte, 10001))
+	if len(oversize.Errors) > 0 && errors.Is(oversize.Errors[0], html.ErrBatchTooLarge) {
+		fmt.Printf("\n✓ %d-item batch → ErrBatchTooLarge (rejected wholesale)\n", len(oversize.Errors))
 	}
 
 	fmt.Println("\n✓ Continue processing on individual failures")
@@ -209,9 +215,7 @@ func main() {
 		}
 	}
 
-	// ============================================================
-	// Summary
-	// ============================================================
+	// ============================================================ Summary ============================================================
 	fmt.Println("\n=== Error Handling Summary ===")
 	fmt.Println()
 	fmt.Println("1. Always check errors from extraction functions")

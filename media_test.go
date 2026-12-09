@@ -943,3 +943,198 @@ func TestSingleKindSkipsTheOtherScan(t *testing.T) {
 		t.Fatalf("Audios = %+v, want the .mp3 found by the raw-HTML scan", res2.Audios)
 	}
 }
+
+// ============================================================================
+// Media Extraction Regressions (merged from regressions_test.go, D-002)
+// ============================================================================
+
+func TestEmbedHostBoundaryRejectsLookalikes(t *testing.T) {
+	t.Parallel()
+
+	p, err := html.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	res, err := p.Extract([]byte(`<html><body>
+<embed src="https://fakebilibili.com/page">
+<embed src="https://www.bilibili.com/video/BV1x">
+</body></html>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var urls []string
+	for _, v := range res.Videos {
+		urls = append(urls, v.URL)
+	}
+	joined := strings.Join(urls, ";")
+	if strings.Contains(joined, "fakebilibili.com") {
+		t.Errorf("lookalike host classified as embed video: %v", urls)
+	}
+	if !strings.Contains(joined, "www.bilibili.com/video/BV1x") {
+		t.Errorf("genuine subdomain embed not detected: %v", urls)
+	}
+}
+
+func TestMixedCaseMediaTagsFoundInOrder(t *testing.T) {
+	t.Parallel()
+
+	p, err := html.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	res, err := p.Extract([]byte(`<html><body>
+<IFRAME SRC="https://www.youtube.com/embed/UPPER1"></IFRAME>
+<iframe src="https://www.youtube.com/embed/lower1"></iframe>
+</body></html>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var urls []string
+	for _, v := range res.Videos {
+		urls = append(urls, v.URL)
+	}
+	if len(urls) != 2 {
+		t.Fatalf("expected both iframes extracted, got %v", urls)
+	}
+	if !strings.HasSuffix(urls[0], "UPPER1") || !strings.HasSuffix(urls[1], "lower1") {
+		t.Errorf("mixed-case iframes missing or out of document order: %v", urls)
+	}
+}
+
+func TestRawHTMLMediaURLsEntityDecoded(t *testing.T) {
+	t.Parallel()
+
+	p, err := html.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	res, err := p.Extract([]byte(`<html><body>
+<iframe src="https://cdn.example.com/embed/a.mp4?x=1&amp;y=2"></iframe>
+</body></html>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range res.Videos {
+		if strings.Contains(v.URL, "&amp;") {
+			t.Errorf("raw-extracted media URL kept undecoded entity: %q", v.URL)
+		}
+		if strings.Contains(v.URL, "x=1&y=2") {
+			return // found the decoded iframe URL
+		}
+	}
+	t.Errorf("iframe media URL with decoded query not found: %+v", res.Videos)
+}
+
+// ============================================================================
+// Media Parse Boundary Conditions
+// ============================================================================
+
+// TestMediaParseBoundaries pins the per-node attribute edges of the media
+// parsers: poster/source-type/duration attributes, explicit-type precedence,
+// and URL-validation rejections.
+func TestMediaParseBoundaries(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		fixture string
+		check   func(t *testing.T, r *html.Result)
+	}{
+		{
+			name:    "unicode alt and src survive extraction",
+			fixture: `<html><body><img src="https://cdn.example/图片.png" alt="替代文本 😀"></body></html>`,
+			check: func(t *testing.T, r *html.Result) {
+				if len(r.Images) != 1 {
+					t.Fatalf("images = %d, want 1", len(r.Images))
+				}
+				if !strings.Contains(r.Images[0].URL, "图片.png") {
+					t.Errorf("URL = %q, want the unicode path preserved", r.Images[0].URL)
+				}
+				if r.Images[0].Alt != "替代文本 😀" {
+					t.Errorf("Alt = %q, want the unicode alt preserved", r.Images[0].Alt)
+				}
+			},
+		},
+		{
+			name:    "audio duration attribute captured",
+			fixture: `<html><body><audio src="https://cdn.example/a.mp3" duration="3:25"></audio></body></html>`,
+			check: func(t *testing.T, r *html.Result) {
+				if len(r.Audios) != 1 {
+					t.Fatalf("audios = %d, want 1", len(r.Audios))
+				}
+				if r.Audios[0].Duration != "3:25" {
+					t.Errorf("Duration = %q, want 3:25", r.Audios[0].Duration)
+				}
+			},
+		},
+		{
+			name:    "audio with invalid source URL rejected",
+			fixture: `<html><body><audio src="javascript:alert(1)"></audio></body></html>`,
+			check: func(t *testing.T, r *html.Result) {
+				if len(r.Audios) != 0 {
+					t.Errorf("invalid-URL audio extracted: %+v", r.Audios)
+				}
+			},
+		},
+		{
+			name:    "embed explicit type attribute",
+			fixture: `<html><body><embed src="https://cdn.example/e.mp4" type="video/mp4"></body></html>`,
+			check: func(t *testing.T, r *html.Result) {
+				if len(r.Videos) != 1 {
+					t.Fatalf("videos = %d, want 1", len(r.Videos))
+				}
+				if r.Videos[0].Type != "video/mp4" {
+					t.Errorf("Type = %q, want markup-declared video/mp4", r.Videos[0].Type)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := html.DefaultConfig()
+			cfg.PreserveVideos = true
+			cfg.PreserveAudios = true
+			p, err := html.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = p.Close() }()
+
+			r, err := p.Extract([]byte(tc.fixture))
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.check(t, r)
+		})
+	}
+}
+
+// TestVideoInvalidSrcRejected pins parseVideoNode's URL-validation guard: a
+// <video> whose src fails IsValidURL yields no VideoInfo entry.
+func TestVideoInvalidSrcRejected(t *testing.T) {
+	t.Parallel()
+
+	cfg := html.DefaultConfig()
+	cfg.PreserveVideos = true
+	p, err := html.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	r, err := p.Extract([]byte(`<html><body><video src="javascript:alert(1)"></video></body></html>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Videos) != 0 {
+		t.Errorf("invalid-URL video extracted: %+v", r.Videos)
+	}
+}

@@ -41,7 +41,7 @@ func ScoreAttributes(n *html.Node) int {
 // boundaries.
 func MatchesPattern(value string, patterns map[string]bool) bool {
 	for pattern := range patterns {
-		if hasWordBoundary(value, pattern, boundaryStandard) {
+		if hasWordBoundary(value, pattern) {
 			return true
 		}
 	}

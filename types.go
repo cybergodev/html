@@ -1,27 +1,25 @@
 package html
 
-// ============================================================================
-// ContentNode Interface (for Scorer abstraction)
+// ============================================================================ ContentNode Interface (for Scorer abstraction)
 // ============================================================================
 
 // NodeAttr represents a single HTML node attribute.
 type NodeAttr struct {
-	Key   string
+	// Key is the attribute name (e.g., "href", "class").
+	Key string
+	// Value is the attribute value, empty when the attribute is valueless.
 	Value string
 }
 
-// ContentNode provides an abstraction over HTML node structure
-// for content scoring purposes. This interface hides the internal
-// golang.org/x/net/html dependency from public API consumers,
-// allowing custom Scorers to be implemented without importing
-// the internal HTML parser package.
+// ContentNode provides an abstraction over HTML node structure for content scoring purposes.
+// This interface hides the internal golang.org/x/net/html dependency from public API consumers,
+// allowing custom Scorers to be implemented without importing the internal HTML parser package.
 //
-// The interface provides read-only access to node properties
-// needed for content quality assessment and filtering.
+// The interface provides read-only access to node properties needed for content quality assessment and filtering.
 type ContentNode interface {
 	// Type returns the node type as a string.
-	// Possible values: "element", "text", "comment", "document", "doctype",
-	// "error", "raw", or "unknown".
+	// Possible values: "element", "text", "comment", "document", "doctype", "error", "raw",
+	// or "unknown".
 	Type() string
 
 	// Data returns the element tag name for element nodes (e.g., "div", "p"),

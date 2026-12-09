@@ -39,36 +39,32 @@ type CellData struct {
 
 // AlignCount tracks the number of cells with each alignment type for a column.
 type AlignCount struct {
+	// Left, Center, Right, and Justify are per-alignment cell counts.
 	Left, Center, Right, Justify int
 }
 
-// TrackedBuilder is a capacity-retaining byte buffer that remembers the last
-// byte written, so callers can inspect the trailing byte without re-reading the
-// buffer.
+// TrackedBuilder is a capacity-retaining byte buffer that remembers the last byte written,
+// so callers can inspect the trailing byte without re-reading the buffer.
 //
-// It is backed by a []byte rather than a *strings.Builder so that Reset
-// (buf[:0]) RETAINS the backing capacity across uses. A pooled TrackedBuilder
-// therefore does not re-grow from zero on every call — unlike *strings.Builder,
-// whose Reset() nils its buffer (see internal/pool.go's BuilderPool notes). The
-// text-extraction hot path builds a document-length string per Extract() call, so
-// retaining the buffer removes the per-call growth allocations and the GC churn
-// they cause. Callers that want a retained instance should obtain one via
-// internal.GetTrackedBuilder/PutTrackedBuilder rather than constructing directly.
-//
-// LastChar holds the trailing byte written. It is a byte, not a rune: for
-// multi-byte UTF-8 input it is the final byte of the encoding (a leading or
-// continuation byte), meaningful only for the ASCII single-byte comparisons the
-// callers rely on — newline/space detection in EnsureNewline/EnsureSpacing and
-// tests asserting the last byte of ASCII output. Code that writes non-ASCII
-// content should not interpret LastChar as a character.
+// It is backed by a []byte rather than a *strings.Builder so that Reset (buf[:0])
+// RETAINS the backing capacity across uses.
+// A pooled TrackedBuilder therefore does not re-grow from zero on every call — unlike *strings.Builder,
+// whose Reset() nils its buffer (see internal/pool.go's BuilderPool notes).
+// The text-extraction hot path builds a document-length string per Extract() call,
+// so retaining the buffer removes the per-call growth allocations and the GC churn they cause.
+// Callers that want a retained instance should obtain one via internal.GetTrackedBuilder/PutTrackedBuilder rather than constructing directly.
 type TrackedBuilder struct {
-	buf      []byte
+	buf []byte
+	// LastChar holds the trailing byte written. It is a byte, not a rune:
+	// for multi-byte UTF-8 input it is the final byte of the encoding,
+	// meaningful only for the ASCII single-byte comparisons the callers rely on —
+	// newline/space detection in EnsureNewline/EnsureSpacing and tests asserting the last byte of ASCII output.
+	// Code that writes non-ASCII content should not interpret LastChar as a character.
 	LastChar byte
 }
 
-// NewTrackedBuilder returns a ready-to-use TrackedBuilder. Callers that want a
-// pooled, capacity-retaining instance should use internal.GetTrackedBuilder /
-// PutTrackedBuilder instead of constructing directly.
+// NewTrackedBuilder returns a ready-to-use TrackedBuilder. Callers that want a pooled,
+// capacity-retaining instance should use internal.GetTrackedBuilder / PutTrackedBuilder instead of constructing directly.
 func NewTrackedBuilder() *TrackedBuilder {
 	return &TrackedBuilder{}
 }
@@ -79,11 +75,10 @@ func (tb *TrackedBuilder) Reset() {
 	tb.LastChar = 0
 }
 
-// SecureClear zeroes the entire backing array (up to cap, not just len) and
-// resets the builder. It implements internal.SetPoolSecureClear's
-// no-data-retention guarantee for pooled builders: these buffers carry whole
-// extracted documents, so a plain Reset would leave the document text in the
-// pooled backing array until a later write overwrote it.
+// SecureClear zeroes the entire backing array (up to cap, not just len) and resets the builder.
+// It implements the no-data-retention guarantee of pool secure-clear mode for pooled builders;
+// see Config.SecurePoolClear and SetPoolSecureClear. These buffers carry whole extracted documents,
+// so a plain Reset would leave the document text in the pooled backing array until a later write overwrote it.
 func (tb *TrackedBuilder) SecureClear() {
 	clear(tb.buf[:cap(tb.buf)])
 	tb.buf = tb.buf[:0]
@@ -96,18 +91,18 @@ func (tb *TrackedBuilder) Len() int { return len(tb.buf) }
 // Cap returns the capacity of the backing buffer.
 func (tb *TrackedBuilder) Cap() int { return cap(tb.buf) }
 
-// Bytes returns the bytes written so far. The returned slice aliases the buffer's
-// backing array and is invalidated by subsequent writes or a Reset.
+// Bytes returns the bytes written so far.
+// The returned slice aliases the buffer's backing array and is invalidated by subsequent writes or a Reset.
 func (tb *TrackedBuilder) Bytes() []byte { return tb.buf }
 
-// String returns the bytes written so far as a string. This copies the buffer
-// (the single unavoidable allocation on a retaining buffer); the buffer itself is
-// retained for reuse.
+// String returns the bytes written so far as a string.
+// This copies the buffer (the single unavoidable allocation on a retaining buffer);
+// the buffer itself is retained for reuse.
 func (tb *TrackedBuilder) String() string { return string(tb.buf) }
 
-// Grow reserves at least n more bytes of capacity. Mirrors strings.Builder.Grow
-// so callers can pre-size when the eventual length is known, though a pooled
-// instance typically already retains sufficient capacity.
+// Grow reserves at least n more bytes of capacity.
+// Mirrors strings.Builder.Grow so callers can pre-size when the eventual length is known,
+// though a pooled instance typically already retains sufficient capacity.
 func (tb *TrackedBuilder) Grow(n int) {
 	if n < 0 {
 		panic("table.TrackedBuilder.Grow: negative count")

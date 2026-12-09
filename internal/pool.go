@@ -1,4 +1,5 @@
 // pool.go provides pooled resources for memory allocation optimization.
+
 package internal
 
 import (
@@ -13,32 +14,30 @@ import (
 // Pool configuration constants
 const (
 
-	// maxPooledByteCap is the largest []byte capacity that is returned
-	// to a pool. Buffers that grew beyond this (e.g. a multi-MB extraction result)
-	// are dropped on Put so the pool does not retain them indefinitely — the
-	// classic sync.Pool retention footgun, where one oversized buffer is handed
-	// back out for every subsequent small request and stays live per-P forever.
-	// 64 KiB covers the hot paths (GetTextContent, charset transform chunks) while
-	// shedding the pathological large-document buffers.
+	// maxPooledByteCap is the largest []byte capacity that is returned to a pool.
+	// Buffers that grew beyond this (e.g.
+	// a multi-MB extraction result) are dropped on Put so the pool does not retain them indefinitely — the classic sync.Pool retention footgun, where one oversized buffer is handed back out for every subsequent small request and stays live per-P forever.
+	// 64 KiB covers the hot paths (GetTextContent,
+	// charset transform chunks) while shedding the pathological large-document buffers.
 	maxPooledByteCap = 64 * 1024
 
-	// maxPooledNodeSliceCap bounds retained []*html.Node slices (≈64 KiB of
-	// pointers at 8 bytes each). Tree traversal stacks are normally tiny; a slice
-	// this large indicates a pathologically wide document whose stack should not
-	// be retained.
+	// maxPooledNodeSliceCap bounds retained []*html.Node slices (≈64 KiB of pointers at 8 bytes each).
+	// Tree traversal stacks are normally tiny;
+	// a slice this large indicates a pathologically wide document whose stack should not be retained.
 	maxPooledNodeSliceCap = 8192
 )
 
 // poolDebug enables debug logging for pool corruption detection.
 // This is intentionally not exported - it's for internal debugging only.
-// It cannot be assigned directly (atomic.Bool): enable it through
-// SetPoolDebug(true, logger), as the tests do.
+// It cannot be assigned directly (atomic.Bool):
+// enable it through SetPoolDebug(true, logger), as the tests do.
 var poolDebug atomic.Bool
 
 // poolSecureClear enables secure clearing of pooled objects before reuse.
 // When enabled, buffers are zeroed before being returned to the pool,
 // preventing potential data leakage from previous uses.
-// This has a performance cost and is intended for security-sensitive environments.
+// This has a performance cost and is intended for security-sensitive environments;
+// library consumers enable it through Config.SecurePoolClear.
 var poolSecureClear atomic.Bool
 
 // poolLogger is an optional logger for pool corruption warnings.
@@ -63,13 +62,22 @@ func SetPoolDebug(enabled bool, logger func(format string, args ...any)) {
 // When enabled, buffers are zeroed before being returned to the pool,
 // preventing potential data leakage from previous uses.
 //
-// SECURITY: Enable this in security-sensitive environments where data
-// isolation between operations is required.
+// Library consumers enable this through Config.SecurePoolClear (applied by New);
+// the flag is process-global. Extracted results are ordinary Go strings and are not zeroed,
+// and buffers above the pool size caps are dropped unzeroed rather than cleared.
+//
+// SECURITY: For environments where data isolation between operations is required.
 //
 // Performance: This option adds ~5-10% overhead to pool operations.
 // Note: This is an internal API and may change without notice.
 func SetPoolSecureClear(enabled bool) {
 	poolSecureClear.Store(enabled)
+}
+
+// PoolSecureClearEnabled reports whether pool secure clearing is enabled.
+// Test seam for the Config.SecurePoolClear wiring; pool internals read the flag directly.
+func PoolSecureClearEnabled() bool {
+	return poolSecureClear.Load()
 }
 
 // logPoolCorruption logs a pool corruption warning if debugging is enabled.
@@ -86,13 +94,13 @@ func logPoolCorruption(poolName, expectedType string, got any) {
 
 // byteBufPool pools reusable []byte scratch buffers.
 //
-// Unlike a pooled *strings.Builder, which loses its backing array on every
-// Reset() (strings.Builder.Reset sets buf = nil), a pooled []byte retains its
-// capacity across uses because it is reset with [:0]. On hot paths that build a
-// string per call (e.g. GetTextContent, invoked once per <a> and per table cell),
-// this avoids re-growing a buffer from zero on every call. The profiler showed
-// GetTextContent's sb.Grow as the single largest allocator (~23% of bytes) for
-// precisely this reason; pooling a retaining []byte removes it.
+// Unlike a pooled *strings.Builder, which loses its backing array on every Reset()
+// (strings.Builder.Reset sets buf = nil),
+// a pooled []byte retains its capacity across uses because it is reset with [:0].
+// On hot paths that build a string per call (e.g. GetTextContent,
+// invoked once per <a> and per table cell),
+// this avoids re-growing a buffer from zero on every call.
+// The profiler showed GetTextContent's sb.Grow as the single largest allocator (~23% of bytes) for precisely this reason; pooling a retaining []byte removes it.
 //
 // Usage:
 //
@@ -107,16 +115,14 @@ var byteBufPool = sync.Pool{
 	},
 }
 
-// GetByteBuf returns a zero-length []byte backed by a capacity-retaining pooled
-// buffer. Append to *bp and convert the result with string(*bp) before returning
-// the buffer with PutByteBuf. The returned slice must not be retained past
-// PutByteBuf (the backing array is reused).
+// GetByteBuf returns a zero-length []byte backed by a capacity-retaining pooled buffer.
+// Append to *bp and convert the result with string(*bp) before returning the buffer with PutByteBuf. The returned slice must not be retained past PutByteBuf (the backing array is reused).
 func GetByteBuf() *[]byte {
 	v := byteBufPool.Get()
 	bp, ok := v.(*[]byte)
 	if !ok {
-		// Same corruption posture as every pool Get: never panic, log under
-		// debug, hand out a fresh object.
+		// Same corruption posture as every pool Get: never panic,
+		// log under debug, hand out a fresh object.
 		logPoolCorruption("byteBufPool", "*[]byte", v)
 		b := make([]byte, 0, 256)
 		return &b
@@ -125,19 +131,19 @@ func GetByteBuf() *[]byte {
 	return bp
 }
 
-// PutByteBuf returns a buffer obtained from GetByteBuf to the pool, retaining its
-// capacity for reuse. Safe to call with nil.
+// PutByteBuf returns a buffer obtained from GetByteBuf to the pool,
+// retaining its capacity for reuse. Safe to call with nil.
 //
-// SECURITY: When poolSecureClear is enabled, the whole backing array is zeroed
-// before the buffer is returned. These buffers carry extracted document text
-// (GetTextContent, the entity passes, CleanText scratch space), so the opt-in
-// anti-leakage guarantee must cover them, not just the bytes.Buffer pool.
+// SECURITY: When poolSecureClear is enabled,
+// the whole backing array is zeroed before the buffer is returned.
+// These buffers carry extracted document text (GetTextContent, the entity passes,
+// CleanText scratch space), so the opt-in anti-leakage guarantee must cover them,
+// not just the bytes.Buffer pool.
 func PutByteBuf(bp *[]byte) {
 	if bp == nil {
 		return
 	}
-	// Drop oversized buffers so the pool does not retain a multi-MB backing array
-	// indefinitely (see maxPooledByteCap rationale).
+	// Drop oversized buffers so the pool does not retain a multi-MB backing array indefinitely (see maxPooledByteCap rationale).
 	if cap(*bp) > maxPooledByteCap {
 		return
 	}
@@ -149,24 +155,21 @@ func PutByteBuf(bp *[]byte) {
 	byteBufPool.Put(bp)
 }
 
-// trackedBuilderPool pools *table.TrackedBuilder instances for the text-extraction
-// hot path. A TrackedBuilder is []byte-backed, so its Reset (buf[:0]) retains the
-// backing capacity across uses — unlike a pooled *strings.Builder, whose
-// Reset nils the buffer. extractTextContent builds a document-length string per
-// Extract() call, so reusing a buffer that is already large enough after warmup
-// removes the per-call growth allocations and the GC churn they cause.
+// trackedBuilderPool pools *table.TrackedBuilder instances for the text-extraction hot path.
+// A TrackedBuilder is []byte-backed,
+// so its Reset (buf[:0]) retains the backing capacity across uses — unlike a pooled *strings.Builder, whose Reset nils the buffer. extractTextContent builds a document-length string per Extract() call, so reusing a buffer that is already large enough after warmup removes the per-call growth allocations and the GC churn they cause.
 var trackedBuilderPool = sync.Pool{
 	New: func() any { return table.NewTrackedBuilder() },
 }
 
-// GetTrackedBuilder returns a reset TrackedBuilder from the pool. Return it with
-// PutTrackedBuilder. The returned buffer retains capacity across uses.
+// GetTrackedBuilder returns a reset TrackedBuilder from the pool. Return it with PutTrackedBuilder.
+// The returned buffer retains capacity across uses.
 func GetTrackedBuilder() *table.TrackedBuilder {
 	v := trackedBuilderPool.Get()
 	tb, ok := v.(*table.TrackedBuilder)
 	if !ok {
-		// Same corruption posture as every pool Get: never panic, log under
-		// debug, hand out a fresh object.
+		// Same corruption posture as every pool Get: never panic,
+		// log under debug, hand out a fresh object.
 		logPoolCorruption("trackedBuilderPool", "*table.TrackedBuilder", v)
 		return table.NewTrackedBuilder()
 	}
@@ -174,13 +177,12 @@ func GetTrackedBuilder() *table.TrackedBuilder {
 	return tb
 }
 
-// PutTrackedBuilder returns a TrackedBuilder to the pool. Oversized buffers are
-// dropped (see maxPooledByteCap) so a single huge document cannot make the pool
-// retain a multi-MB backing array indefinitely.
+// PutTrackedBuilder returns a TrackedBuilder to the pool.
+// Oversized buffers are dropped (see maxPooledByteCap) so a single huge document cannot make the pool retain a multi-MB backing array indefinitely.
 //
-// SECURITY: When poolSecureClear is enabled, the backing array is zeroed via
-// SecureClear — these builders hold the entire extracted document, the most
-// sensitive data the pool retains.
+// SECURITY: When poolSecureClear is enabled,
+// the backing array is zeroed via SecureClear — these builders hold the entire extracted document,
+// the most sensitive data the pool retains.
 func PutTrackedBuilder(tb *table.TrackedBuilder) {
 	if tb == nil {
 		return
@@ -196,19 +198,15 @@ func PutTrackedBuilder(tb *table.TrackedBuilder) {
 	trackedBuilderPool.Put(tb)
 }
 
-// maxPooledResultScratchElems bounds the element count of a SlicePool scratch
-// slice that is returned to its pool. Result slices (images, links) are copied
-// out to exact size before escaping, so the scratch only feeds appends; a slice
-// grown beyond this bound indicates a pathologically link-dense document whose
-// backing array should not be retained per-P. At ≤512 elements the retained
-// arrays stay in the same size class neighborhood as maxPooledByteCap's intent.
+// maxPooledResultScratchElems bounds the element count of a SlicePool scratch slice that is returned to its pool.
+// Result slices (images, links) are copied out to exact size before escaping, so the scratch only feeds appends;
+// a slice grown beyond this bound indicates a pathologically link-dense document;
+// its backing array should not be retained per-P.
+// At ≤512 elements the retained arrays stay in the same size class neighborhood as maxPooledByteCap's intent.
 const maxPooledResultScratchElems = 512
 
-// SlicePool reuses grow-only scratch slices of T across calls. Callers append
-// into the borrowed slice and then copy the finished run out to an exactly
-// sized result, so the backing array's growth is amortized to zero across
-// calls instead of leaving doubled-and-discarded intermediate arrays for the
-// GC on every call (the classic append-growth churn).
+// SlicePool reuses grow-only scratch slices of T across calls.
+// Callers append into the borrowed slice and then copy the finished run out to an exactly sized result, so the backing array's growth is amortized to zero across calls instead of leaving doubled-and-discarded intermediate arrays for the GC on every call (the classic append-growth churn).
 //
 // Usage:
 //
@@ -219,20 +217,17 @@ const maxPooledResultScratchElems = 512
 //	result := make([]ImageInfo, len(*scratch))
 //	copy(result, *scratch)
 //
-// The borrowed slice must not be retained past Put (the backing array is
-// reused). SECURITY: unlike the byte-buffer pools, these scratch slices hold
-// structured result values, not raw document text; zeroing them on Put is not
-// provided because the values are copies of data the caller already holds in
-// the returned result.
+// The borrowed slice must not be retained past Put (the backing array is reused). SECURITY:
+// unlike the byte-buffer pools, these scratch slices hold structured result values,
+// not raw document text; zeroing them on Put is unnecessary:
+// the values are copies of data the caller already holds in the returned result.
 type SlicePool[T any] struct {
 	pool sync.Pool
-	// initialCap backs the corruption fallback in Get with the same capacity
-	// New would have allocated.
+	// initialCap backs the corruption fallback in Get with the same capacity New would have allocated.
 	initialCap int
 }
 
-// NewSlicePool creates a SlicePool whose first borrowed slice starts with the
-// given initial capacity.
+// NewSlicePool creates a SlicePool whose first borrowed slice starts with the given initial capacity.
 func NewSlicePool[T any](initialCap int) *SlicePool[T] {
 	return &SlicePool[T]{
 		pool: sync.Pool{
@@ -250,8 +245,8 @@ func (sp *SlicePool[T]) Get() *[]T {
 	v := sp.pool.Get()
 	s, ok := v.(*[]T)
 	if !ok {
-		// Same corruption posture as every pool Get: never panic, log under
-		// debug, hand out a fresh object.
+		// Same corruption posture as every pool Get: never panic,
+		// log under debug, hand out a fresh object.
 		logPoolCorruption("SlicePool", "*[]T", v)
 		newS := make([]T, 0, sp.initialCap)
 		return &newS
@@ -260,8 +255,8 @@ func (sp *SlicePool[T]) Get() *[]T {
 	return s
 }
 
-// Put returns a scratch slice to the pool, retaining its capacity. Oversized
-// slices are dropped (see maxPooledResultScratchElems). Safe to call with nil.
+// Put returns a scratch slice to the pool, retaining its capacity.
+// Oversized slices are dropped (see maxPooledResultScratchElems). Safe to call with nil.
 func (sp *SlicePool[T]) Put(s *[]T) {
 	if s == nil {
 		return
@@ -285,6 +280,9 @@ var nodeSlicePool = sync.Pool{
 
 // GetNodeSlice gets a node slice from the pool.
 // The returned slice has zero length but retained capacity.
+// The Get-side reset enforces that contract defensively (matching SlicePool.Get),
+// so a future borrower that skips PutNodeSlice cannot hand a stale,
+// non-empty slice to the next caller.
 // Call PutNodeSlice when done to return it to the pool.
 func GetNodeSlice() *[]*html.Node {
 	v := nodeSlicePool.Get()
@@ -294,6 +292,7 @@ func GetNodeSlice() *[]*html.Node {
 		newS := make([]*html.Node, 0, 64)
 		return &newS
 	}
+	*s = (*s)[:0]
 	return s
 }
 
@@ -301,27 +300,17 @@ func GetNodeSlice() *[]*html.Node {
 // The slice is reset to zero length before being returned.
 // It is safe to call PutNodeSlice with a nil pointer (no-op).
 //
-// SECURITY: When poolSecureClear is enabled, the slice is zeroed
-// before being returned to prevent potential pointer leakage.
+// SECURITY: The entire backing array is always zeroed, not just len:
+// stale *html.Node pointers left in the capacity-retained region keep the GC from reclaiming entire parsed DOM documents for as long as the slice sits in the pool, so this is memory hygiene by default, not an opt-in. This subsumes the secure-clear guarantee for node slices; byte buffers keep the SecurePoolClear gate because their payloads are user data, not pointers the GC would pin.
 func PutNodeSlice(s *[]*html.Node) {
 	if s == nil {
 		return
 	}
-	// Drop oversized slices so the pool does not retain a pathologically wide
-	// traversal stack indefinitely (see maxPooledNodeSliceCap rationale).
+	// Drop oversized slices so the pool does not retain a pathologically wide traversal stack indefinitely (see maxPooledNodeSliceCap rationale).
 	if cap(*s) > maxPooledNodeSliceCap {
 		return
 	}
-	// SECURITY: Optionally clear node pointers to prevent potential
-	// stale pointer access or information leakage. Clear the whole capacity,
-	// not just len(*s): both borrowers return the slice at length zero on
-	// natural completion, so a len-bounded loop cleared nothing while stale
-	// *html.Node pointers stayed in the capacity-retained region — pinning
-	// entire parsed DOM documents in memory for as long as the slice sits in
-	// the pool. Mirrors PutByteBuf's cap-wide clear.
-	if poolSecureClear.Load() {
-		clear((*s)[:cap(*s)])
-	}
+	clear((*s)[:cap(*s)])
 	*s = (*s)[:0]
 	nodeSlicePool.Put(s)
 }

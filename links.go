@@ -2,38 +2,32 @@ package html
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/cybergodev/html/internal"
 	stdxhtml "golang.org/x/net/html"
 )
 
 // ExtractAllLinks extracts all links from HTML bytes with automatic encoding detection.
-// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML bytes and converts it to UTF-8 before extracting links,
+// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.) from the HTML bytes and converts it to UTF-8 before extracting links,
 // ensuring that link titles and text are properly decoded.
 //
-// Unlike Extract, this method intentionally does not apply HTML sanitization
-// (EnableSanitization has no effect here) so that resource links living inside
-// tags sanitization would otherwise strip — such as <script src>, <iframe>,
-// <link>, and <embed> — are still enumerated.
+// Unlike Extract,
+// this method intentionally does not apply HTML sanitization (EnableSanitization has no effect here) so that resource links living inside tags sanitization would otherwise strip — such as <script src>,
+// <iframe>, <link>, and <embed> — are still enumerated.
 // Returns the same errors as [Processor.Extract].
 func (p *Processor) ExtractAllLinks(htmlBytes []byte) ([]LinkResource, error) {
 	return recoverPanic(func() ([]LinkResource, error) {
 		// The context is background (this is the no-context entry point);
-		// extractAllLinksCore applies only the ProcessingTimeout deadline when
-		// configured.
+		// extractAllLinksCore applies only the ProcessingTimeout deadline when configured.
 		return p.extractAllLinksCore(context.Background(), htmlBytes)
 	})
 }
 
 // ExtractAllLinksFromFile extracts all links from an HTML file with automatic encoding detection.
-// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML file and converts it to UTF-8 before extracting links.
+// The method automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.) from the HTML file and converts it to UTF-8 before extracting links.
 // Use this when you have a file path instead of raw bytes.
 // Returns the same errors as [Processor.ExtractFromFile].
 func (p *Processor) ExtractAllLinksFromFile(filePath string) ([]LinkResource, error) {
@@ -52,10 +46,10 @@ func (p *Processor) ExtractAllLinksFromFile(filePath string) ([]LinkResource, er
 }
 
 // ExtractAllLinksWithContext extracts all links from HTML bytes with context support for cancellation.
-// This method provides cooperative cancellation, allowing long-running extractions to be
-// interrupted when the context is cancelled.
-// In addition to the errors returned by [Processor.ExtractAllLinks], this method
-// returns context.Canceled or context.DeadlineExceeded when ctx is cancelled.
+// This method provides cooperative cancellation,
+// allowing long-running extractions to be interrupted when the context is cancelled.
+// In addition to the errors returned by [Processor.ExtractAllLinks],
+// this method returns context.Canceled or context.DeadlineExceeded when ctx is cancelled.
 func (p *Processor) ExtractAllLinksWithContext(ctx context.Context, htmlBytes []byte) ([]LinkResource, error) {
 	return recoverPanic(func() ([]LinkResource, error) {
 		return p.extractAllLinksCore(ctx, htmlBytes)
@@ -63,8 +57,8 @@ func (p *Processor) ExtractAllLinksWithContext(ctx context.Context, htmlBytes []
 }
 
 // ExtractAllLinksFromFileWithContext extracts all links from an HTML file with context support.
-// Returns the same errors as [Processor.ExtractAllLinksFromFile], plus context.Canceled
-// or context.DeadlineExceeded when ctx is cancelled.
+// Returns the same errors as [Processor.ExtractAllLinksFromFile],
+// plus context.Canceled or context.DeadlineExceeded when ctx is cancelled.
 func (p *Processor) ExtractAllLinksFromFileWithContext(ctx context.Context, filePath string) ([]LinkResource, error) {
 	return recoverPanic(func() ([]LinkResource, error) {
 		// Early cancellation check
@@ -91,152 +85,65 @@ func (p *Processor) ExtractAllLinksFromFileWithContext(ctx context.Context, file
 // Package-level Convenience Functions
 // ============================================================================
 
-// ExtractAllLinks extracts all links from HTML bytes with automatic encoding detection.
-// This is a convenience function that uses a pooled Processor for efficiency.
-//
-// It automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML bytes and converts it to UTF-8 before extracting links,
-// ensuring that link titles and text are properly decoded.
-//
-// An optional Config can be provided to customize link extraction behavior.
-// If no config is provided, DefaultConfig() is used.
-//
-// Note: HTML sanitization is not applied, so links in tags such as <script>,
-// <iframe>, <link>, and <embed> are included in the result.
-//
-// Returns the same errors as [Extract].
+// ExtractAllLinks extracts all link resources from HTML bytes with automatic encoding detection.
+// See Processor.ExtractAllLinks for the output contract and errors.
 func ExtractAllLinks(htmlBytes []byte, cfg ...Config) ([]LinkResource, error) {
 	return withConfig(cfg, func(p *Processor) ([]LinkResource, error) {
 		return p.ExtractAllLinks(htmlBytes)
 	})
 }
 
-// ExtractAllLinksFromFile extracts all links from an HTML file with automatic encoding detection.
-// This is a convenience function that uses a pooled Processor for efficiency.
-//
-// It automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML file and converts it to UTF-8 before extracting links.
-//
-// An optional Config can be provided to customize link extraction behavior.
-// If no config is provided, DefaultConfig() is used.
-//
-// Returns the same errors as [ExtractFromFile].
+// ExtractAllLinksFromFile extracts all link resources from an HTML file with encoding detection.
+// See Processor.ExtractAllLinksFromFile for the output contract and errors.
 func ExtractAllLinksFromFile(filePath string, cfg ...Config) ([]LinkResource, error) {
 	return withConfig(cfg, func(p *Processor) ([]LinkResource, error) {
 		return p.ExtractAllLinksFromFile(filePath)
 	})
 }
 
-// ExtractAllLinksWithContext extracts all links from HTML bytes with context support for cancellation.
-// This is a convenience function that uses a pooled Processor for efficiency.
-//
-// It automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML bytes and converts it to UTF-8 before extracting links.
-//
-// An optional Config can be provided to customize link extraction behavior.
-// If no config is provided, DefaultConfig() is used.
-//
-// Returns the same errors as [ExtractWithContext].
+// ExtractAllLinksWithContext extracts link resources from HTML bytes, honoring ctx cancellation.
+// See Processor.ExtractAllLinksWithContext for the output contract and errors.
 func ExtractAllLinksWithContext(ctx context.Context, htmlBytes []byte, cfg ...Config) ([]LinkResource, error) {
 	return withConfig(cfg, func(p *Processor) ([]LinkResource, error) {
 		return p.ExtractAllLinksWithContext(ctx, htmlBytes)
 	})
 }
 
-// ExtractAllLinksFromFileWithContext extracts all links from an HTML file with context support for cancellation.
-// This is a convenience function that uses a pooled Processor for efficiency.
-//
-// It automatically detects the character encoding (Windows-1252, UTF-8, GBK, Shift_JIS, etc.)
-// from the HTML file and converts it to UTF-8 before extracting links.
-//
-// An optional Config can be provided to customize link extraction behavior.
-// If no config is provided, DefaultConfig() is used.
-//
-// Returns the same errors as [ExtractFromFileWithContext].
+// ExtractAllLinksFromFileWithContext extracts an HTML file's links, honoring ctx cancellation.
+// See Processor.ExtractAllLinksFromFileWithContext for the output contract and errors.
 func ExtractAllLinksFromFileWithContext(ctx context.Context, filePath string, cfg ...Config) ([]LinkResource, error) {
 	return withConfig(cfg, func(p *Processor) ([]LinkResource, error) {
 		return p.ExtractAllLinksFromFileWithContext(ctx, filePath)
 	})
 }
 
-// extractAllLinksCore is the shared body of the ExtractAllLinks entry points,
-// mirroring extractCoreWithContext on the Extract path: processor-state and
-// size validation, encoding detection, deadline-bounded processing, and
-// statistics accounting are implemented once instead of being duplicated
-// across the context and no-context variants.
+// extractAllLinksCore is the shared body of the ExtractAllLinks entry points:
+// the runPipeline skeleton (validation, encoding detection, deadline-bounded processing,
+// statistics and audit accounting) with the link-extraction stage body and an empty-input short-circuit. Validation runs before the empty-input check so a closed processor consistently reports ErrProcessorClosed, the same contract the Extract path enforces.
 func (p *Processor) extractAllLinksCore(ctx context.Context, htmlBytes []byte) ([]LinkResource, error) {
-	// Early cancellation check
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
-	}
-
-	// Validate processor state and input size. This runs before the empty-input
-	// check so a closed processor consistently reports ErrProcessorClosed, the
-	// same contract the Extract path enforces.
-	if err := p.validateInput(htmlBytes, "ExtractAllLinks"); err != nil {
-		return nil, err
-	}
-
-	if len(htmlBytes) == 0 {
-		return []LinkResource{}, nil
-	}
-
-	startTime := time.Now()
-
-	// Check cancellation before encoding detection
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
-	}
-
-	// Detect encoding and convert to UTF-8 using the configured encoding
-	utf8String, err := p.detectEncoding(htmlBytes)
-	if err != nil {
-		return nil, err
-	}
-
-	// Check cancellation before processing
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
-	}
-
-	// Process with timeout if configured, deriving the deadline from ctx so
-	// cooperative checks honor both the user's context and ProcessingTimeout.
-	links, err := p.extractLinksRespectingDeadline(ctx, utf8String)
-	if err != nil {
-		p.stats.errorCount.Add(1)
-		// Depth violations are recorded at the violation site in
-		// validateDepthTraversal (shared with the Extract path); the timeout is
-		// recorded here, matching extractCoreWithContext so an audit-enabled
-		// processor does not keep a blind spot for ExtractAllLinks timeouts.
-		if p.audit != nil && errors.Is(err, ErrProcessingTimeout) {
-			p.audit.RecordTimeout(p.config.ProcessingTimeout)
+	emptyShortCircuit := func() ([]LinkResource, bool, error) {
+		// An empty document is not an extraction: it adds no statistics,
+		// matching the original skeleton position before timing starts.
+		if len(htmlBytes) == 0 {
+			return []LinkResource{}, true, nil
 		}
-		return nil, err
+		return nil, false, nil
 	}
-
-	processingTime := time.Since(startTime)
-	p.stats.totalProcessTime.Add(int64(processingTime))
-	p.stats.totalProcessed.Add(1)
-
-	return links, nil
-}
-
-// extractLinksRespectingDeadline runs link extraction honoring both the caller's
-// context and the configured ProcessingTimeout via the shared runWithTimeout
-// helper. See runWithTimeout for deadline normalization semantics.
-func (p *Processor) extractLinksRespectingDeadline(ctx context.Context, htmlContent string) ([]LinkResource, error) {
-	return runWithTimeout(p, ctx, func(deadlineCtx context.Context) ([]LinkResource, error) {
-		return p.extractAllLinksFromContent(deadlineCtx, htmlContent)
+	links, _, err := runPipeline(p, ctx, "ExtractAllLinks", htmlBytes, emptyShortCircuit, func(stageCtx context.Context, utf8Content string) ([]LinkResource, error) {
+		return p.extractAllLinksFromContent(stageCtx, utf8Content)
 	})
+	return links, err
 }
 
 func (p *Processor) extractAllLinksFromContent(ctx context.Context, htmlContent string) ([]LinkResource, error) {
+	// Entry check so a cancellation landing before the blank short-circuit below is
+	// reported instead of returning an empty success (mirrors processContentWithContext).
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
 	// Reuse the allocation-free blank check used by the Extract path for consistency.
 	if p.isBlankContent(htmlContent) {
 		return []LinkResource{}, nil
@@ -247,8 +154,7 @@ func (p *Processor) extractAllLinksFromContent(ctx context.Context, htmlContent 
 		return nil, fmt.Errorf("%w: %w", ErrInvalidHTML, err)
 	}
 
-	// Honor cancellation between the parse (which may have consumed the bulk of
-	// the time budget) and the depth walk + link scan that follow.
+	// Honor cancellation between the parse (which may have consumed the bulk of the time budget) and the depth walk + link scan that follow.
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -256,7 +162,7 @@ func (p *Processor) extractAllLinksFromContent(ctx context.Context, htmlContent 
 	}
 
 	// Validate depth during extraction to avoid duplicate traversal
-	if err := p.validateDepthTraversal(doc, 0); err != nil {
+	if err := p.validateDepthTraversal(ctx, doc, 0); err != nil {
 		return nil, err
 	}
 
@@ -269,17 +175,25 @@ func (p *Processor) extractAllLinksFromContent(ctx context.Context, htmlContent 
 
 	baseURL := p.config.BaseURL
 	if p.config.ResolveRelativeURLs && baseURL == "" {
-		baseURL = p.detectBaseURL(doc)
+		baseURL = p.detectBaseURL(ctx, doc)
 	}
 
 	linkMap := make(map[string]LinkResource, linkMapCap)
-	p.extractLinksFromDocument(doc, baseURL, linkMap)
+	p.extractLinksFromDocument(ctx, doc, baseURL, linkMap)
 
-	// Collect into a deterministic order. Map iteration order is randomized in
-	// Go, so draining the map directly yielded a different slice order on every
-	// call — making results and downstream caches non-reproducible. Sorting by
-	// URL fixes that without changing deduplication or title-selection semantics
-	// (the map already resolved each URL to its final LinkResource).
+	// The link walk aborts on cancellation (WalkNodesCtx), leaving a partial map —
+	// report the cancellation instead of returning the partial link list as a
+	// successful extraction on the synchronous (no-timeout) path.
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
+	// Collect into a deterministic order.
+	// Map iteration order is randomized in Go,
+	// so draining the map directly yielded a different slice order on every call — making results and downstream caches non-reproducible.
+	// Sorting by URL fixes that without changing deduplication or title-selection semantics (the map already resolved each URL to its final LinkResource).
 	links := make([]LinkResource, 0, len(linkMap))
 	for _, link := range linkMap {
 		links = append(links, link)
@@ -292,14 +206,12 @@ func (p *Processor) extractAllLinksFromContent(ctx context.Context, htmlContent 
 }
 
 // detectBaseURL attempts to detect base URL from HTML document.
-func (p *Processor) detectBaseURL(doc *stdxhtml.Node) string {
+// ctx is checked per node; a done context abandons the ladder walk (empty result).
+func (p *Processor) detectBaseURL(ctx context.Context, doc *stdxhtml.Node) string {
 	if baseNode := internal.FindElementByTag(doc, "base"); baseNode != nil {
 		for _, attr := range baseNode.Attr {
 			if attr.Key == "href" && attr.Val != "" {
-				// A <base> value that normalizes to nothing (about:blank,
-				// data:, …) is not a usable base: fall through to the
-				// canonical / og:url / first-absolute-href ladder below
-				// instead of disabling URL resolution for the whole document.
+				// A <base> value that normalizes to nothing (about:blank, data:, …) is not a usable base: fall through to the canonical / og:url / first-absolute-href ladder below instead of disabling URL resolution for the whole document.
 				if u := internal.NormalizeBaseURL(attr.Val); u != "" {
 					return u
 				}
@@ -308,27 +220,30 @@ func (p *Processor) detectBaseURL(doc *stdxhtml.Node) string {
 		}
 	}
 
-	var canonicalURL, canonicalLink, firstAbsoluteURL string
-	// The walk short-circuits once all three candidates are found.
-	internal.WalkNodes(doc, func(n *stdxhtml.Node) bool {
+	var canonicalLink, ogURL, metaCanonical, firstAbsoluteURL string
+	// The walk short-circuits once all four candidates are found.
+	_ = internal.WalkNodesCtx(ctx, doc, func(n *stdxhtml.Node) bool {
 		if n.Type != stdxhtml.ElementNode {
 			return true
 		}
 
 		switch n.Data {
 		case "meta":
-			if canonicalURL == "" {
-				var property, content string
-				for _, attr := range n.Attr {
-					switch attr.Key {
-					case "property":
-						property = attr.Val
-					case "content":
-						content = attr.Val
-					}
+			var property, content string
+			for _, attr := range n.Attr {
+				switch attr.Key {
+				case "property":
+					property = attr.Val
+				case "content":
+					content = attr.Val
 				}
-				if (property == "og:url" || property == "canonical") && content != "" {
-					canonicalURL = content
+			}
+			if content != "" {
+				// The same predicates CollectMetadata matches with: the two walks previously disagreed on case sensitivity ("Canonical" missed here) and on which source wins.
+				if ogURL == "" && internal.IsOgURLProperty(property) {
+					ogURL = content
+				} else if metaCanonical == "" && internal.IsCanonicalProperty(property) {
+					metaCanonical = content
 				}
 			}
 		case "link":
@@ -342,7 +257,7 @@ func (p *Processor) detectBaseURL(doc *stdxhtml.Node) string {
 						href = attr.Val
 					}
 				}
-				if rel == "canonical" && href != "" {
+				if href != "" && internal.IsCanonicalRel(rel) {
 					canonicalLink = href
 				}
 			}
@@ -358,20 +273,27 @@ func (p *Processor) detectBaseURL(doc *stdxhtml.Node) string {
 				}
 			}
 		}
-		return canonicalURL == "" || canonicalLink == "" || firstAbsoluteURL == ""
+		return canonicalLink == "" || ogURL == "" || metaCanonical == "" || firstAbsoluteURL == ""
 	})
 
-	if canonicalURL != "" {
-		return internal.NormalizeBaseURL(canonicalURL)
-	}
-	if canonicalLink != "" {
-		return internal.NormalizeBaseURL(canonicalLink)
+	// Source ladder mirrors CollectMetadata's documented priority (link rel=canonical over og:url) so ExtractAllLinks and Extract report ONE canonical location for the same document;
+	// the nonstandard meta[property=canonical] is the last declared-source tier before the first-absolute-href fallback.
+	// Each candidate must normalize to a usable base — a data:/about:blank declaration falls through to the next tier.
+	for _, candidate := range [...]string{canonicalLink, ogURL, metaCanonical} {
+		if candidate == "" {
+			continue
+		}
+		if u := internal.NormalizeBaseURL(candidate); u != "" {
+			return u
+		}
 	}
 	return firstAbsoluteURL
 }
 
-func (p *Processor) extractLinksFromDocument(doc *stdxhtml.Node, baseURL string, linkMap map[string]LinkResource) {
-	internal.WalkNodes(doc, func(n *stdxhtml.Node) bool {
+// extractLinksFromDocument walks the whole document collecting link resources into linkMap.
+// A done ctx abandons the walk; the caller's next checkpoint reports the error.
+func (p *Processor) extractLinksFromDocument(ctx context.Context, doc *stdxhtml.Node, baseURL string, linkMap map[string]LinkResource) {
+	_ = internal.WalkNodesCtx(ctx, doc, func(n *stdxhtml.Node) bool {
 		if n.Type != stdxhtml.ElementNode {
 			return true
 		}
@@ -412,11 +334,11 @@ func (p *Processor) extractLinksFromDocument(doc *stdxhtml.Node, baseURL string,
 	})
 }
 
-// resolveURLIfEnabled resolves raw against baseURL when relative-URL resolution
-// is enabled, and returns raw unchanged otherwise. Centralizing this keeps the
-// ResolveRelativeURLs contract uniform across every link type: previously only
-// content (a[href]) links honored the flag, while image/media/source/script/
-// embed/link tags resolved whenever baseURL was non-empty, silently ignoring it.
+// resolveURLIfEnabled resolves raw against baseURL when relative-URL resolution is enabled,
+// and returns raw unchanged otherwise.
+// Centralizing this keeps the ResolveRelativeURLs contract uniform across every link type: previously only content (a[href]) links honored the flag,
+// while image/media/source/script/ embed/link tags resolved whenever baseURL was non-empty,
+// silently ignoring it.
 func (p *Processor) resolveURLIfEnabled(baseURL, raw string) string {
 	if p.config.ResolveRelativeURLs && baseURL != "" {
 		return internal.ResolveURL(baseURL, raw)
@@ -441,11 +363,8 @@ func (p *Processor) extractContentLinks(n *stdxhtml.Node, baseURL string, linkMa
 
 	resolvedURL := p.resolveURLIfEnabled(baseURL, href)
 
-	// isExternal reflects IsExternalURL(href) verbatim: a URL resolved from
-	// baseURL always shares its authority, so the former IsDifferentDomain
-	// refinement on the resolved form could never flip the result (before the
-	// authority-bounded ExtractDomain fix it could only misfire, flagging
-	// same-site "/@user" profile links as cross-domain).
+	// isExternal reflects IsExternalURL(href) verbatim: a URL resolved from baseURL always shares its authority,
+	// so the former IsDifferentDomain refinement on the resolved form could never flip the result (before the authority-bounded ExtractDomain fix it could only misfire, flagging same-site "/@user" profile links as cross-domain).
 	isExternal := internal.IsExternalURL(href)
 
 	if isExternal && !p.config.IncludeExternalLinks {
@@ -559,10 +478,8 @@ func (p *Processor) extractSourceLinks(n *stdxhtml.Node, baseURL string, linkMap
 
 	resolvedURL := p.resolveURLIfEnabled(baseURL, src)
 
-	// MIME types are case-insensitive ("VIDEO/MP4" is legal markup), and the
-	// rel-token handling above already matches its tokens case-insensitively —
-	// classify the type attribute the same way instead of dropping mixed-case
-	// declarations into the extension fallback.
+	// MIME types are case-insensitive ("VIDEO/MP4" is legal markup),
+	// and extractLinkTagLinks's rel-token matching below already matches its tokens case-insensitively — classify the type attribute the same way instead of dropping mixed-case declarations into the extension fallback.
 	mediaType = strings.ToLower(mediaType)
 	resourceType := "media"
 	if strings.HasPrefix(mediaType, "video/") {
@@ -577,12 +494,10 @@ func (p *Processor) extractSourceLinks(n *stdxhtml.Node, baseURL string, linkMap
 		}
 	}
 
-	// The dispatch gate in extractLinksFromDocument admits a <source> when
-	// EITHER media flag is set, because the resource's type is only known
-	// after this classification. Re-check the specific flag so a video
-	// <source> is not emitted when IncludeVideos is false (and symmetrically
-	// for audio) — every other tag checks its own flag at dispatch. An
-	// unclassified "media" resource stays admitted by the OR gate.
+	// The dispatch gate in extractLinksFromDocument admits a <source> when EITHER media flag is set,
+	// because the resource's type is only known after this classification.
+	// Re-check the specific flag so a video <source> is not emitted when IncludeVideos is false (and symmetrically for audio) — every other tag checks its own flag at dispatch.
+	// An unclassified "media" resource stays admitted by the OR gate.
 	if resourceType == "video" && !p.config.IncludeVideos {
 		return
 	}
@@ -626,12 +541,11 @@ func (p *Processor) extractLinkTagLinks(n *stdxhtml.Node, baseURL string, linkMa
 	resourceType := "link"
 	include := false
 
-	// rel is a case-insensitive, whitespace-separated token list per the HTML
-	// spec. Matching individual tokens (rather than the raw attribute string)
-	// classifies "StyleSheet", "shortcut icon", and "preload stylesheet" like
-	// their canonical spellings; the former exact-value switch silently
-	// dropped any mixed-case or multi-token spelling into the type-attribute
-	// fallback below. When several tokens match, the last one wins.
+	// rel is a case-insensitive, whitespace-separated token list per the HTML spec.
+	// Matching individual tokens (rather than the raw attribute string) classifies "StyleSheet",
+	// "shortcut icon", and "preload stylesheet" like their canonical spellings;
+	// the former exact-value switch silently dropped any mixed-case or multi-token spelling into the type-attribute fallback below.
+	// When several tokens match, the last one wins.
 	for tok := range strings.FieldsSeq(strings.ToLower(rel)) {
 		switch tok {
 		case "stylesheet":
@@ -675,9 +589,8 @@ func (p *Processor) extractLinkTagLinks(n *stdxhtml.Node, baseURL string, linkMa
 		}
 	}
 	if !include {
-		// The type attribute's MIME value is case-insensitive ("text/CSS" is
-		// legal markup); match it lowercased so mixed-case declarations are
-		// classified instead of silently dropped.
+		// The type attribute's MIME value is case-insensitive ("text/CSS" is legal markup);
+		// match it lowercased so mixed-case declarations are classified instead of silently dropped.
 		lowerType := strings.ToLower(linkType)
 		if strings.Contains(lowerType, "css") && p.config.IncludeCSS {
 			resourceType = "css"
@@ -746,25 +659,18 @@ func (p *Processor) extractEmbedLinks(n *stdxhtml.Node, baseURL string, linkMap 
 		}
 	}
 
-	if src == "" || !internal.IsValidURL(src) {
-		return
-	}
-
-	// Only include if it's a video URL (includes embed patterns)
-	if !internal.IsVideoURL(src) {
+	// Only usable video URLs qualify (the same predicate media.go's iframe/ embed parsers apply, so ExtractAllLinks and Result.Videos agree).
+	if !internal.IsEmbedVideoURL(src) {
 		return
 	}
 
 	resolvedURL := p.resolveURLIfEnabled(baseURL, src)
 
 	if title == "" {
-		// Try to extract platform name from URL
-		if strings.Contains(resolvedURL, "youtube") {
-			title = "YouTube Video"
-		} else if strings.Contains(resolvedURL, "vimeo") {
-			title = "Vimeo Video"
-		} else if strings.Contains(resolvedURL, "dailymotion") {
-			title = "Dailymotion Video"
+		// Platform label from the embed host,
+		// boundary-checked like the classification above (a bare substring match titled "YouTube Video" on any host containing "youtube", lookalikes included).
+		if platform := internal.EmbedPlatformName(resolvedURL); platform != "" {
+			title = platform + " Video"
 		} else {
 			title = "Embedded Video"
 		}
@@ -779,8 +685,8 @@ func (p *Processor) extractEmbedLinks(n *stdxhtml.Node, baseURL string, linkMap 
 
 // GroupLinksByType groups links by their Type field.
 // Links with an empty Type are grouped under "unknown".
-// Keys match the LinkResource.Type values: "link", "image", "video", "audio",
-// "css", "js", "icon", or "media".
+// Keys match the LinkResource.Type values: "link", "image", "video", "audio", "css", "js", "icon",
+// or "media".
 func GroupLinksByType(links []LinkResource) map[string][]LinkResource {
 	if len(links) == 0 {
 		return make(map[string][]LinkResource)
@@ -797,9 +703,8 @@ func GroupLinksByType(links []LinkResource) map[string][]LinkResource {
 	return grouped
 }
 
-// lastPathSegment returns the substring after the final '/' in url, or "" if
-// url contains no '/'. It centralizes the filename extraction shared by the
-// link/image/media/script title fallbacks below.
+// lastPathSegment returns the substring after the final '/' in url, or "" if url contains no '/'.
+// It centralizes the filename extraction shared by the link/image/media/script title fallbacks below.
 func lastPathSegment(url string) string {
 	if i := strings.LastIndexByte(url, '/'); i >= 0 {
 		return url[i+1:]

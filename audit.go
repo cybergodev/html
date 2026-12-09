@@ -1,16 +1,10 @@
 package html
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"log"
 	"maps"
-	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cybergodev/html/internal"
@@ -74,10 +68,9 @@ type AuditEntry struct {
 	Depth int `json:"depth,omitempty"`
 	// MaxDepth is the configured maximum depth for depth-violation events.
 	MaxDepth int `json:"max_depth,omitempty"`
-	// Path is the file path for path-traversal events, sanitized to the base
-	// filename so filesystem layouts never reach audit sinks. The full raw
-	// path remains available via RawValue when AuditConfig.IncludeRawValues
-	// is enabled (centrally sanitized and length-capped by Record).
+	// Path is the file path for path-traversal events,
+	// sanitized to the base filename so filesystem layouts never reach audit sinks.
+	// The full raw path remains available via RawValue when AuditConfig.IncludeRawValues is enabled (centrally sanitized and length-capped by the audit collector).
 	Path string `json:"path,omitempty"`
 	// RawValue is the raw attribute or URL value that triggered the event.
 	// Only populated when AuditConfig.IncludeRawValues is true.
@@ -87,8 +80,8 @@ type AuditEntry struct {
 }
 
 // AuditSink defines the interface for audit log destinations.
-// Implementations can write audit entries to various destinations
-// such as files, databases, message queues, or external logging services.
+// Implementations can write audit entries to various destinations such as files, databases,
+// message queues, or external logging services.
 type AuditSink interface {
 	// Write writes an audit entry to the sink.
 	// It should be non-blocking and thread-safe.
@@ -134,19 +127,16 @@ type AuditConfig struct {
 	// Warning: This may log potentially malicious content.
 	IncludeRawValues bool `json:"include_raw_values"`
 
-	// MaxRawValueLength limits the length of raw values logged.
-	// 0 uses DefaultMaxRawValueLength (200). Negative values are rejected by
-	// Config.Validate.
+	// MaxRawValueLength limits the length of raw values logged. 0 uses DefaultMaxRawValueLength (200).
+	// Negative values are rejected by Config.Validate.
 	MaxRawValueLength int `json:"max_raw_value_length"`
 
 	// MaxEntries caps how many audit entries GetAuditLog retains in memory.
-	// When the cap is reached, the oldest half of the retained entries are
-	// dropped so the log always keeps the most recent events. A hostile
-	// document can generate thousands of blocked-tag/attr/URL events; without
-	// a cap these accumulated without bound on a long-lived processor.
-	// 0 uses DefaultMaxAuditEntries. Negative values and values above 100000
-	// are rejected by Config.Validate. Retention is always bounded — feed an
-	// AuditSink instead for unbounded external logging.
+	// When the cap is reached,
+	// the oldest half of the retained entries are dropped so the log always keeps the most recent events.
+	// A hostile document can generate thousands of blocked-tag/attr/URL events;
+	// without a cap these accumulated without bound on a long-lived processor. 0 uses DefaultMaxAuditEntries.
+	// Negative values and values above 100000 are rejected by Config.Validate. Retention is always bounded — feed an AuditSink instead for unbounded external logging.
 	MaxEntries int `json:"max_entries"`
 }
 
@@ -189,12 +179,14 @@ func HighSecurityAuditConfig() AuditConfig {
 }
 
 // Validate validates the audit configuration and returns an error if invalid.
-// Config.Validate delegates here, so the field names in the returned
-// *ConfigError are prefixed with "Audit." to stay meaningful in both contexts.
+// Config.Validate delegates here,
+// so the field names in the returned *ConfigError are prefixed with "Audit." to stay meaningful in both contexts.
 func (c AuditConfig) Validate() error {
 	switch {
 	case c.MaxRawValueLength < 0:
 		return newConfigError("Audit.MaxRawValueLength", c.MaxRawValueLength, "cannot be negative")
+	case c.MaxRawValueLength > maxConfigAuditRawValueLength:
+		return newConfigError("Audit.MaxRawValueLength", c.MaxRawValueLength, fmt.Sprintf("exceeds maximum %d", maxConfigAuditRawValueLength))
 	case c.MaxEntries < 0:
 		return newConfigError("Audit.MaxEntries", c.MaxEntries, "cannot be negative")
 	case c.MaxEntries > maxConfigAuditEntries:
@@ -220,24 +212,19 @@ func newAuditCollector(config AuditConfig) *auditCollector {
 	if sink == nil && config.Enabled {
 		sink = NewLoggerAuditSink()
 	}
-	// A zero MaxEntries (hand-built AuditConfig literals, the zero Config)
-	// falls back to the default cap rather than disabling retention: silent
-	// retention loss on upgrade would be worse than the cap.
+	// A zero MaxEntries (hand-built AuditConfig literals, the zero Config) falls back to the default cap rather than disabling retention: silent retention loss on upgrade would be worse than the cap.
 	maxEntries := config.MaxEntries
 	if maxEntries == 0 {
 		maxEntries = DefaultMaxAuditEntries
 	}
-	// A zero MaxRawValueLength mirrors the MaxEntries policy: fall back to
-	// the default cap rather than silently disabling raw-value truncation.
-	// A hand-built AuditConfig{Enabled: true, IncludeRawValues: true} literal
-	// (exactly the pattern the tests use) would otherwise pass every length
-	// check at zero and retain attacker-sized raw values in full.
+	// A zero MaxRawValueLength mirrors the MaxEntries policy: fall back to the default cap rather than silently disabling raw-value truncation.
+	// A hand-built AuditConfig{Enabled: true,
+	// IncludeRawValues: true} literal (exactly the pattern the tests use) would otherwise pass every length check at zero and retain attacker-sized raw values in full.
 	maxRawValueLength := config.MaxRawValueLength
 	if maxRawValueLength == 0 {
 		maxRawValueLength = DefaultMaxRawValueLength
 	}
-	// entries is allocated lazily on the first Record: a disabled or quiet
-	// collector (the common case) never appends and carries no slice at all.
+	// entries is allocated lazily on the first Record: a disabled or quiet collector (the common case) never appends and carries no slice at all.
 	return &auditCollector{
 		config:            config,
 		sink:              sink,
@@ -246,13 +233,13 @@ func newAuditCollector(config AuditConfig) *auditCollector {
 	}
 }
 
-// maxAuditFieldLength caps the attacker-controlled non-URL string fields of
-// an audit entry, mirroring the URL cap's order of magnitude.
+// maxAuditFieldLength caps the attacker-controlled non-URL string fields of an audit entry,
+// mirroring the URL cap's order of magnitude.
 const maxAuditFieldLength = 256
 
-// truncateAuditField caps s at maxAuditFieldLength bytes with a rune-safe
-// cut (never splitting a multi-byte UTF-8 sequence), appending "..." when it
-// truncates. See Record.
+// truncateAuditField caps s at maxAuditFieldLength bytes with a rune-safe cut (never splitting a multi-byte UTF-8 sequence),
+// appending "..." when it truncates.
+// See Record.
 func truncateAuditField(s string) string {
 	if len(s) <= maxAuditFieldLength {
 		return s
@@ -272,21 +259,16 @@ func (c *auditCollector) Record(entry AuditEntry) {
 
 	entry.Timestamp = time.Now().UTC()
 
-	// SECURITY: entry.URL is attacker-controlled (blocked href/src values) and
-	// can be arbitrarily large — data URLs are exempt from MaxURLLength
-	// upstream, and a recording site that forgets internal.TruncateAuditURL
-	// would otherwise flood the in-memory log and every sink with up to
-	// MaxInputSize bytes per entry. Truncate here as the last line of defense,
-	// using the same policy as the sanitizer call sites.
+	// SECURITY: entry.URL is attacker-controlled (blocked href/src values) and can be arbitrarily large — data URLs are exempt from maxURLLength upstream,
+	// and a recording site that forgets internal.TruncateAuditURL would otherwise flood the in-memory log and every sink with up to MaxInputSize bytes per entry.
+	// Truncate here as the last line of defense, using the same policy as the sanitizer call sites.
 	entry.URL = internal.TruncateAuditURL(entry.URL)
 
-	// SECURITY: the same flooding concern applies to the other attacker-
-	// controlled fields. The sanitizer blocks on*-prefixed attribute names of
-	// unbounded length, and every Record* site formats the raw value into
-	// Message as well — one hostile attribute could previously retain
-	// megabytes twice over (Attribute + Message) per entry, across the
-	// in-memory log and every sink. Cap them here with the same last-line-of-
-	// defense posture as the URL truncation above.
+	// SECURITY: the same flooding concern applies to the other attacker- controlled fields.
+	// The sanitizer blocks on*-prefixed attribute names of unbounded length,
+	// and every Record* site formats the raw value into Message as well — one hostile attribute could previously retain megabytes twice over (Attribute + Message) per entry,
+	// across the in-memory log and every sink.
+	// Cap them here with the same last-line-of- defense posture as the URL truncation above.
 	entry.Attribute = truncateAuditField(entry.Attribute)
 	entry.Tag = truncateAuditField(entry.Tag)
 	entry.Path = truncateAuditField(entry.Path)
@@ -296,23 +278,18 @@ func (c *auditCollector) Record(entry AuditEntry) {
 	if !c.config.IncludeRawValues {
 		entry.RawValue = ""
 	} else if entry.RawValue != "" {
-		// Sanitize before truncating so the length cap applies to the final
-		// logged bytes, then back the cut point off so it neither splits a
-		// multi-byte UTF-8 rune nor lands inside an HTML escape sequence
-		// sanitizeRawValue introduced (a cut inside "&amp;" would persist a
-		// broken entity). maxRawValueLength is resolved non-zero by
-		// newAuditCollector (0 falls back to the default cap).
+		// Sanitize before truncating so the length cap applies to the final logged bytes,
+		// then back the cut point off so it neither splits a multi-byte UTF-8 rune nor lands inside an HTML escape sequence sanitizeRawValue introduced (a cut inside "&amp;" would persist a broken entity). maxRawValueLength is resolved non-zero by newAuditCollector (0 falls back to the default cap).
 		entry.RawValue = sanitizeRawValue(entry.RawValue)
 		if maxLen := c.maxRawValueLength; len(entry.RawValue) > maxLen {
 			cut := maxLen
-			// A cut at index cut is rune-safe when the byte there starts a
-			// rune rather than a UTF-8 continuation byte (0b10xxxxxx).
+			// A cut at index cut is rune-safe when the byte there starts a rune rather than a UTF-8 continuation byte (0b10xxxxxx).
 			for cut > 0 && entry.RawValue[cut]&0xC0 == 0x80 {
 				cut--
 			}
 			// Post-sanitize, every '&' starts one of the known &...; escapes;
-			// when the last one before cut has not yet seen its ';', cutting
-			// there would split it — cut in front of the '&' instead.
+			// when the last one before cut has not yet seen its ';',
+			// cutting there would split it — cut in front of the '&' instead.
 			if a := strings.LastIndexByte(entry.RawValue[:cut], '&'); a >= 0 &&
 				strings.IndexByte(entry.RawValue[a:cut], ';') < 0 {
 				cut = a
@@ -322,22 +299,18 @@ func (c *auditCollector) Record(entry AuditEntry) {
 	}
 
 	c.mu.Lock()
-	// Retention is capped so a hostile document (thousands of blocked
-	// attributes/URLs) cannot grow the in-memory log without bound on a
-	// long-lived processor. When full, drop the oldest half in one move —
-	// evicting one per append would make every post-cap Record an O(n) copy,
-	// exactly the workload an attacker controls. maxEntries <= 0 disables
-	// retention entirely (entries still go to the sink); through New it is
-	// unreachable, since newAuditCollector maps 0 to the default cap and
-	// Config.Validate rejects negatives.
+	// Retention is capped so a hostile document (thousands of blocked attributes/URLs) cannot grow the in-memory log without bound on a long-lived processor.
+	// When full,
+	// drop the oldest half in one move — evicting one per append would make every post-cap Record an O(n) copy,
+	// exactly the workload an attacker controls. maxEntries <= 0 disables retention entirely (entries still go to the sink);
+	// through New it is unreachable,
+	// since newAuditCollector maps 0 to the default cap and Config.Validate rejects negatives.
 	if c.maxEntries > 0 {
 		if len(c.entries) >= c.maxEntries {
 			keep := c.maxEntries / 2
 			copy(c.entries, c.entries[len(c.entries)-keep:])
-			// Zero the vacated tail before re-slicing: the backing array would
-			// otherwise keep referencing the dropped entries (Message/URL/
-			// RawValue strings), pinning up to ~2x the configured cap in
-			// memory until later appends overwrite them.
+			// Zero the vacated tail before re-slicing: the backing array would otherwise keep referencing the dropped entries (Message/URL/ RawValue strings),
+			// pinning up to ~2x the configured cap in memory until later appends overwrite them.
 			clear(c.entries[keep:])
 			c.entries = c.entries[:keep]
 		}
@@ -345,18 +318,14 @@ func (c *auditCollector) Record(entry AuditEntry) {
 	}
 	c.mu.Unlock()
 
-	// Write to the sink synchronously. AuditSink.Write is contractually
-	// non-blocking and thread-safe, so invoking it inline on the recording
-	// goroutine is correct and avoids spawning an unbounded number of
-	// goroutines — one per entry — which an adversarial document (thousands of
-	// blocked attributes) could amplify under an enabled audit config.
+	// Write to the sink synchronously.
+	// AuditSink.Write is contractually non-blocking and thread-safe,
+	// so invoking it inline on the recording goroutine is correct and avoids spawning an unbounded number of goroutines — one per entry — which an adversarial document (thousands of blocked attributes) could amplify under an enabled audit config.
 	//
-	// The sink is a user-supplied extension point (custom AuditSink, or a
-	// filtered/multi-sink wrapping one), so Write may panic. Recover so a
-	// misbehaving sink cannot crash the process: the audit subsystem is
-	// best-effort and must never propagate a panic to the public-API caller
-	// (SEC-003). The recovered value is intentionally discarded — there is no
-	// safe channel to report a panic originating inside the audit path itself.
+	// The sink is a user-supplied extension point (custom AuditSink, or a filtered/multi-sink wrapping one),
+	// so Write may panic.
+	// Recover so a misbehaving sink cannot crash the process: the audit subsystem is best-effort and must never propagate a panic to the public-API caller (SEC-003).
+	// The recovered value is intentionally discarded — there is no safe channel to report a panic originating inside the audit path itself.
 	if c.sink != nil {
 		func() {
 			defer func() {
@@ -369,21 +338,19 @@ func (c *auditCollector) Record(entry AuditEntry) {
 
 // Wait is retained as a no-op safety hook.
 //
-// Sink writes are now synchronous (see Record), so there are no pending async
-// writes to drain: once a Record* method returns, the entry has already been
-// handed to the sink. Callers (notably putPooledProcessor) and tests still call
-// Wait() to mark the "all audit work for this use is done" point; it remains
-// nil-safe and safe to call any number of times.
+// Sink writes are now synchronous (see Record),
+// so there are no pending async writes to drain: once a Record* method returns,
+// the entry has already been handed to the sink.
+// Callers (notably putPooledProcessor) and tests still call Wait() to mark the "all audit work for this use is done" point;
+// it remains nil-safe and safe to call any number of times.
 func (c *auditCollector) Wait() {
 	if c == nil {
 		return
 	}
 }
 
-// want reports whether the collector is enabled and the per-event flag admits
-// an entry, so the eight Record* methods share one gate instead of a
-// hand-copied three-clause guard (a future clause — rate limiting, sampling —
-// lands here once).
+// want reports whether the collector is enabled and the per-event flag admits an entry,
+// so the eight Record* methods share one gate instead of a hand-copied three-clause guard (a future clause — rate limiting, sampling — lands here once).
 func (c *auditCollector) want(logged bool) bool {
 	return c.config.Enabled && logged
 }
@@ -484,11 +451,9 @@ func (c *auditCollector) RecordEncodingIssue(encoding, message string) {
 
 // RecordPathTraversal records a path traversal attempt.
 //
-// SECURITY: Path is stored as the base filename only (per AuditEntry.Path's
-// documented contract) — full filesystem paths from caller input must not
-// flow into audit sinks that applications forward to logs and SIEMs. The
-// unmodified path is preserved in RawValue for forensics, subject to
-// AuditConfig.IncludeRawValues and Record's central sanitization.
+// SECURITY: Path is stored as the base filename only (per AuditEntry.Path's documented contract) — full filesystem paths from caller input must not flow into audit sinks that applications forward to logs and SIEMs.
+// The unmodified path is preserved in RawValue for forensics,
+// subject to AuditConfig.IncludeRawValues and Record's central sanitization.
 func (c *auditCollector) RecordPathTraversal(path string) {
 	if c == nil || !c.want(c.config.LogPathTraversal) {
 		return
@@ -511,9 +476,8 @@ func (c *auditCollector) GetEntries() []AuditEntry {
 	defer c.mu.Unlock()
 	result := make([]AuditEntry, len(c.entries))
 	copy(result, c.entries)
-	// Metadata maps are reference types: without a per-entry copy, a caller
-	// mutating result[i].Metadata would write through to the retained
-	// entries and to every later GetEntries call.
+	// Metadata maps are reference types: without a per-entry copy, a caller mutating result[i].
+	// Metadata would write through to the retained entries and to every later GetEntries call.
 	for i := range result {
 		if md := result[i].Metadata; md != nil {
 			cp := make(map[string]any, len(md))
@@ -537,11 +501,9 @@ func (c *auditCollector) Clear() {
 // Close closes the audit collector and its sink.
 // Sink writes are synchronous, so no draining is needed before closing.
 //
-// Like Record, this recovers a panic from a user-supplied AuditSink.Close so a
-// misbehaving sink cannot crash the process via the canonical
-// `defer processor.Close()` pattern (SEC-003: the audit subsystem is best-effort
-// and must never propagate a panic to the public-API caller). Close has an error
-// return, so the recovered value is surfaced there rather than discarded.
+// Like Record,
+// this recovers a panic from a user-supplied AuditSink.Close so a misbehaving sink cannot crash the process via the canonical `defer processor.Close()` pattern (SEC-003: the audit subsystem is best-effort and must never propagate a panic to the public-API caller).
+// Close has an error return, so the recovered value is surfaced there rather than discarded.
 func (c *auditCollector) Close() (err error) {
 	if c == nil {
 		return nil
@@ -557,335 +519,5 @@ func (c *auditCollector) Close() (err error) {
 	return nil
 }
 
-// ---- Built-in Audit Sinks ----
-
-// LoggerAuditSink writes audit entries to a standard logger.
-type LoggerAuditSink struct {
-	logger *log.Logger
-}
-
-// NewLoggerAuditSink creates a new sink that writes to the default logger.
-func NewLoggerAuditSink() *LoggerAuditSink {
-	return &LoggerAuditSink{
-		logger: log.New(os.Stderr, "[AUDIT] ", log.LstdFlags),
-	}
-}
-
-// NewLoggerAuditSinkWithWriter creates a new sink that writes to the specified
-// writer. A nil w falls back to the default stderr logger (the
-// NewLoggerAuditSink destination): log.Logger would otherwise dereference the
-// nil writer on every Write, and this constructor is public API, which must not
-// hand back an object that panics on use.
-func NewLoggerAuditSinkWithWriter(w io.Writer) *LoggerAuditSink {
-	if w == nil {
-		w = os.Stderr
-	}
-	return &LoggerAuditSink{
-		logger: log.New(w, "[AUDIT] ", log.LstdFlags),
-	}
-}
-
-// Write writes an audit entry to the logger.
-//
-// A nil logger is treated as "no destination" rather than dereferenced: the
-// exported type can be built as a zero value from outside the package
-// (`var s html.LoggerAuditSink`), and a logging call in that state must not
-// panic the caller's process (SEC-003).
-func (s *LoggerAuditSink) Write(entry AuditEntry) {
-	if s == nil || s.logger == nil {
-		return
-	}
-	data, err := json.Marshal(entry)
-	if err != nil {
-		s.logger.Printf("Failed to marshal audit entry: %v", err)
-		return
-	}
-	s.logger.Printf("%s", data)
-}
-
-// Close is a no-op for the logger sink.
-func (s *LoggerAuditSink) Close() error {
-	return nil
-}
-
-// ChannelAuditSink sends audit entries to a channel.
-// Useful for integrating with external logging systems.
-// Use DroppedCount() to check if any entries were discarded due to a full buffer.
-type ChannelAuditSink struct {
-	ch       chan AuditEntry
-	closeMu  sync.RWMutex
-	isClosed bool
-	dropped  atomic.Int64
-}
-
-// maxChannelAuditSinkBuffer bounds the channel buffer NewChannelAuditSink will
-// allocate. A channel is charged its full capacity up front (AuditEntry is
-// ~192 B), so an unchecked size is a one-line out-of-memory abort:
-// make(chan, 1<<40) asks for ~200 TB and the runtime aborts the process, which
-// recover cannot intercept (a fatal allocation failure is not a panic).
-// The ceiling is the audit subsystem's own retention cap (maxConfigAuditEntries):
-// a backlog larger than the number of entries the library itself will ever
-// retain is not a buffer, it is an allocation accident.
-const maxChannelAuditSinkBuffer = maxConfigAuditEntries
-
-// NewChannelAuditSink creates a new sink that sends entries to a channel.
-// The channel should be consumed promptly: when the buffer is full, further
-// entries are dropped and counted (see DroppedCount) rather than blocking.
-//
-// A negative bufferSize is clamped to 0 (an unbuffered channel), and a size
-// above maxChannelAuditSinkBuffer is clamped to that ceiling: make would panic
-// on a negative size and abort the process on an allocation that cannot be
-// satisfied, and this constructor is public API, which must not panic on
-// caller input.
-func NewChannelAuditSink(bufferSize int) *ChannelAuditSink {
-	if bufferSize < 0 {
-		bufferSize = 0
-	}
-	if bufferSize > maxChannelAuditSinkBuffer {
-		bufferSize = maxChannelAuditSinkBuffer
-	}
-	return &ChannelAuditSink{
-		ch: make(chan AuditEntry, bufferSize),
-	}
-}
-
-// Write sends an audit entry to the channel.
-// If the channel is full, the entry is dropped and the drop counter is incremented.
-func (s *ChannelAuditSink) Write(entry AuditEntry) {
-	if s == nil {
-		return
-	}
-	s.closeMu.RLock()
-	defer s.closeMu.RUnlock()
-	if s.isClosed {
-		return
-	}
-	select {
-	case s.ch <- entry:
-	default:
-		s.dropped.Add(1)
-	}
-}
-
-// Channel returns the channel for receiving audit entries. It returns nil for
-// a nil sink, matching the nil-safety of Write, Close, and DroppedCount.
-func (s *ChannelAuditSink) Channel() <-chan AuditEntry {
-	if s == nil {
-		return nil
-	}
-	return s.ch
-}
-
-// DroppedCount returns the number of audit entries that were discarded
-// because the channel buffer was full.
-func (s *ChannelAuditSink) DroppedCount() int64 {
-	if s == nil {
-		return 0
-	}
-	return s.dropped.Load()
-}
-
-// Close closes the channel.
-// Safe to call multiple times - only the first call will close the channel.
-//
-// A zero-value sink has no channel to close, so Close is a no-op there rather
-// than a panic ("close of nil channel"): the exported type may be built as a
-// zero value from outside the package (SEC-003).
-func (s *ChannelAuditSink) Close() error {
-	if s == nil || s.ch == nil {
-		return nil
-	}
-	s.closeMu.Lock()
-	defer s.closeMu.Unlock()
-	if s.isClosed {
-		return nil
-	}
-	s.isClosed = true
-	close(s.ch)
-	return nil
-}
-
-// WriterAuditSink writes audit entries to an io.Writer as JSON lines.
-type WriterAuditSink struct {
-	mu     sync.Mutex
-	writer io.Writer
-}
-
-// NewWriterAuditSink creates a new sink that writes to the specified writer.
-func NewWriterAuditSink(w io.Writer) *WriterAuditSink {
-	return &WriterAuditSink{writer: w}
-}
-
-// Write writes an audit entry to the writer.
-// Marshal errors are logged to the standard logger for diagnosability,
-// consistent with LoggerAuditSink.Write.
-func (s *WriterAuditSink) Write(entry AuditEntry) {
-	if s == nil || s.writer == nil {
-		return
-	}
-	data, err := json.Marshal(entry)
-	if err != nil {
-		log.Printf("Failed to marshal audit entry: %v", err)
-		return
-	}
-	// Append the newline before writing so the JSON line and its terminator
-	// go out as one Write: two writes let output from other users of the same
-	// io.Writer (e.g. a shared os.Stdout) interleave between them.
-	data = append(data, '\n')
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, err := s.writer.Write(data); err != nil {
-		// A failed write drops the entry entirely; say so, mirroring the
-		// marshal branch above — a silent return hid real delivery failures
-		// (disk full, closed file, broken pipe).
-		log.Printf("Failed to write audit entry: %v", err)
-	}
-}
-
-// Close is a no-op for the writer sink.
-func (s *WriterAuditSink) Close() error {
-	return nil
-}
-
-// MultiSink wraps multiple sinks into a single sink.
-type MultiSink struct {
-	sinks []AuditSink
-}
-
-// NewMultiSink creates a new sink that writes to all provided sinks.
-func NewMultiSink(sinks ...AuditSink) *MultiSink {
-	return &MultiSink{sinks: sinks}
-}
-
-// Write writes an audit entry to all sinks. Each child write is individually
-// panic-isolated: a misbehaving sink is skipped for the entry and the sinks
-// after it still receive it. Without per-child isolation the panic would unwind
-// the whole fan-out at the first child, silently disabling every sink listed
-// after the broken one.
-func (s *MultiSink) Write(entry AuditEntry) {
-	if s == nil {
-		return
-	}
-	for _, sink := range s.sinks {
-		if sink != nil {
-			func() {
-				defer func() {
-					_ = recover() // skip a panicking child; see comment above
-				}()
-				sink.Write(entry)
-			}()
-		}
-	}
-}
-
-// Close closes all sinks and joins every error returned (Go 1.20+ errors.Join)
-// rather than silently dropping all but the last. For an audit subsystem, losing
-// close errors from earlier sinks hides real delivery failures.
-func (s *MultiSink) Close() error {
-	if s == nil {
-		return nil
-	}
-	var errs []error
-	for _, sink := range s.sinks {
-		if sink != nil {
-			if err := sink.Close(); err != nil {
-				errs = append(errs, err)
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// FilteredSink filters audit entries before writing to the underlying sink.
-type FilteredSink struct {
-	sink   AuditSink
-	filter func(AuditEntry) bool
-}
-
-// NewFilteredSink creates a new sink that filters entries.
-func NewFilteredSink(sink AuditSink, filter func(AuditEntry) bool) *FilteredSink {
-	return &FilteredSink{sink: sink, filter: filter}
-}
-
-// Write writes an audit entry if it passes the filter.
-func (s *FilteredSink) Write(entry AuditEntry) {
-	if s == nil || s.sink == nil {
-		return
-	}
-	if s.filter == nil || s.filter(entry) {
-		s.sink.Write(entry)
-	}
-}
-
-// Close closes the underlying sink.
-func (s *FilteredSink) Close() error {
-	if s == nil || s.sink == nil {
-		return nil
-	}
-	return s.sink.Close()
-}
-
-// LevelFilteredSink only writes entries at or above the specified level.
-type LevelFilteredSink struct {
-	sink     AuditSink
-	minLevel AuditLevel
-}
-
-// NewLevelFilteredSink creates a new sink that filters by level.
-// NewLevelFilteredSink wraps sink and forwards only entries at minLevel or
-// above. minLevel is lowercased so a hand-written "Critical" ranks the same
-// as the AuditLevelCritical constant instead of falling into the unknown-level
-// rank 0, which passes every entry. That fail-open also applies to genuinely
-// unknown level strings (e.g. a typo such as "warn"): an unrecognized
-// minLevel disables filtering and every entry is forwarded, so callers should
-// pass one of the AuditLevelInfo/AuditLevelWarning/AuditLevelCritical
-// constants.
-func NewLevelFilteredSink(sink AuditSink, minLevel AuditLevel) *LevelFilteredSink {
-	return &LevelFilteredSink{sink: sink, minLevel: AuditLevel(strings.ToLower(string(minLevel)))}
-}
-
-// Write writes an audit entry if it meets the minimum level.
-func (s *LevelFilteredSink) Write(entry AuditEntry) {
-	if s == nil || s.sink == nil {
-		return
-	}
-	if s.meetsLevel(entry.Level) {
-		s.sink.Write(entry)
-	}
-}
-
-// Close closes the underlying sink.
-func (s *LevelFilteredSink) Close() error {
-	if s == nil || s.sink == nil {
-		return nil
-	}
-	return s.sink.Close()
-}
-
-// auditLevelRank orders audit levels by severity. Hoisted to package scope so
-// LevelFilteredSink.meetsLevel does not allocate a map on every Write call.
-var auditLevelRank = map[AuditLevel]int{
-	AuditLevelInfo:     0,
-	AuditLevelWarning:  1,
-	AuditLevelCritical: 2,
-}
-
-func (s *LevelFilteredSink) meetsLevel(level AuditLevel) bool {
-	return auditLevelRank[level] >= auditLevelRank[s.minLevel]
-}
-
-// sanitizeRawValue escapes HTML-special characters in audit raw values
-// to prevent XSS when logs are rendered in HTML contexts (browsers, SIEM dashboards).
-func sanitizeRawValue(s string) string {
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	s = strings.ReplaceAll(s, `"`, "&quot;")
-	s = strings.ReplaceAll(s, "'", "&#39;")
-	return s
-}
-
-// *auditCollector implements internal.AuditRecorder directly: its methods are
-// nil-receiver safe and match the interface's signatures one for one. A former
-// 28-line forwarding adapter added only a redundant nil check on top.
+// *auditCollector implements internal.AuditRecorder directly: its methods are nil-receiver safe and match the interface's signatures one for one.
 var _ internal.AuditRecorder = (*auditCollector)(nil)

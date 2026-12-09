@@ -304,8 +304,14 @@ func TestIsValidDataURL_ControlChars(t *testing.T) {
 		// Base64 payload: any byte outside [A-Za-z0-9+/=] plus CR/LF must reject.
 		{name: "nul byte in base64", url: "data:image/png;base64,ABCD\x00EFG=", wantOK: false, wantHas: true},
 		{name: "space in base64", url: "data:image/png;base64,ABCD EFG=", wantOK: false, wantHas: true},
+		// The base64 flag is ASCII case-insensitive (RFC 2397 / WHATWG): the
+		// uppercase flag must take the strict base64 payload rules (the space
+		// below is legal only in the wider non-base64 charset) and must not
+		// corrupt the media-type extraction in dataURLMediaType.
+		{name: "uppercase flag strict payload", url: "data:image/png;BASE64,ABCD EFG=", wantOK: false, wantHas: true},
 		// Valid reference cases.
 		{name: "valid base64 png", url: "data:image/png;base64,iVBORw0KGgo=", wantOK: true, wantHas: false},
+		{name: "valid uppercase flag png", url: "data:image/png;BASE64,iVBORw0KGgo=", wantOK: true, wantHas: false},
 		{name: "valid font woff2", url: "data:font/woff2;base64,ABC123", wantOK: true, wantHas: false},
 	}
 
@@ -332,7 +338,7 @@ func TestIsValidDataURL_ControlChars(t *testing.T) {
 func TestIsValidDataURL_Structure(t *testing.T) {
 	t.Parallel()
 
-	oversize := "data:image/png;base64," + strings.Repeat("A", MaxDataURILength)
+	oversize := "data:image/png;base64," + strings.Repeat("A", maxDataURILength)
 	tests := []struct {
 		name   string
 		url    string
@@ -735,7 +741,7 @@ func mustParseHTML(t *testing.T, content string) *html.Node {
 // It handles both full documents (<html><head></head><body>...) and fragment bodies.
 func mustRenderBody(t *testing.T, doc *html.Node) string {
 	t.Helper()
-	body := findBody(t, doc)
+	body := findBodyElement(doc)
 	if body == nil {
 		return ""
 	}
@@ -744,20 +750,6 @@ func mustRenderBody(t *testing.T, doc *html.Node) string {
 		_ = html.Render(&buf, child)
 	}
 	return buf.String()
-}
-
-// findBody recursively searches for the body element in a DOM tree.
-func findBody(t *testing.T, n *html.Node) *html.Node {
-	t.Helper()
-	if n.Type == html.ElementNode && n.Data == "body" {
-		return n
-	}
-	for child := n.FirstChild; child != nil; child = child.NextSibling {
-		if found := findBody(t, child); found != nil {
-			return found
-		}
-	}
-	return nil
 }
 
 func TestIsSafeURI(t *testing.T) {
@@ -1004,8 +996,8 @@ func (c *urlCaptureAudit) RecordBlockedURL(url, reason string) {
 
 // TestSanitizeSVGDataURLAuditTruncation verifies the SVG data-URL block passes
 // a truncated URL to the audit recorder. data: URLs are exempt from the
-// MaxURLLength gate in isSafeURIWithAudit and this branch runs before the
-// MaxDataURILength check inside isValidDataURLWithAudit, so it can receive a
+// maxURLLength gate in isSafeURIWithAudit and this branch runs before the
+// maxDataURILength check inside isValidDataURLWithAudit, so it can receive a
 // value as large as MaxInputSize; recording it verbatim would let a single
 // attribute flood the audit log with megabytes (GEN-001 audit finding).
 func TestSanitizeSVGDataURLAuditTruncation(t *testing.T) {
@@ -1319,4 +1311,67 @@ func TestDataURLGatesDocumentedDivergence(t *testing.T) {
 	if isValidDataURLWithAudit(unsafe, NoOpAuditRecorder{}) || IsValidURL(unsafe) {
 		t.Error("both gates must reject a data part with markup bytes")
 	}
+}
+
+// ---- Direct guards: URI-attr and data-URL boundaries ----
+
+// TestSanitizeDirectGuards drives the URI-policy helpers' boundary branches
+// that document-shaped sanitization cannot produce: orphan unwrap, oversize
+// URIs on both the fast and the full policy path, the fold-search length
+// guard, and the data-URL media-type edges.
+func TestSanitizeDirectGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unwrapNode orphan is a no-op", func(t *testing.T) {
+		t.Parallel()
+		orphan := &html.Node{Type: html.ElementNode, Data: "span"}
+		unwrapNode(orphan) // must not panic or detach anything
+	})
+
+	t.Run("oversize URI blocked on the fast path", func(t *testing.T) {
+		t.Parallel()
+		audit := &recordingAudit{}
+		if isSafeURIWithAudit(strings.Repeat("a", maxURLLength+1), audit) {
+			t.Error("oversize plain URI accepted")
+		}
+	})
+
+	t.Run("oversize non-ASCII URI blocked on the full path", func(t *testing.T) {
+		t.Parallel()
+		audit := &recordingAudit{}
+		// Fullwidth bytes defeat the printable-ASCII fast path, forcing the
+		// normalize-then-check route; the ceiling must still reject it.
+		oversize := strings.Repeat("ａ", maxURLLength/3+10)
+		if isSafeURIWithAudit(oversize, audit) {
+			t.Error("oversize fullwidth URI accepted")
+		}
+	})
+
+	t.Run("asciiFoldContains length guard", func(t *testing.T) {
+		t.Parallel()
+		if asciiFoldContains("ab", "abc") {
+			t.Error("needle longer than haystack reported as contained")
+		}
+		if !asciiFoldContains("xJAVASCRIPTx", "javascript") {
+			t.Error("case-folded containment missed")
+		}
+	})
+
+	t.Run("containsDangerousScheme empty URI", func(t *testing.T) {
+		t.Parallel()
+		if containsDangerousScheme("") {
+			t.Error("empty URI reported dangerous")
+		}
+	})
+
+	t.Run("data-URL media-type edges", func(t *testing.T) {
+		t.Parallel()
+		audit := &recordingAudit{}
+		if isValidDataURLWithAudit("data:text/bogus;base64,SGVsbG8=", audit) {
+			t.Error("non-whitelisted data media type accepted")
+		}
+		if _, ok := dataURLMediaType(""); ok {
+			t.Error("empty media part accepted")
+		}
+	})
 }

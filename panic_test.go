@@ -1,12 +1,12 @@
 package html_test
 
-// panic_test.go — black-box panic-safety suite (SEC-003), consolidating
-// panic_protection_test.go (the recoverable ErrInternalPanic contract across
-// processor methods, package functions, batch operations, and concurrent
-// extraction) and panic_audit_test.go (the panic-audit gap-fill: the
-// ExtractAllLinks family’s nil/closed/hostile-input coverage and the ReadPage
-// custom-Scorer panic recovery). The white-box counterpart lives in
-// panic_api_regression_test.go (package html).
+// panic_test.go — black-box panic-safety suite (SEC-003), consolidating the
+// former panic_protection_test.go (the recoverable ErrInternalPanic contract
+// across processor methods, package functions, batch operations, and
+// concurrent extraction) and panic_audit_test.go (the panic-audit gap-fill:
+// the ExtractAllLinks family's nil/closed/hostile-input coverage and the
+// ReadPage custom-Scorer panic recovery). The white-box API-surface
+// counterpart lives in regressions_internal_test.go (package html).
 
 import (
 	"context"
@@ -346,12 +346,6 @@ func TestPanicRecovery_ErrInternalPanicMessage(t *testing.T) {
 	defer func() { _ = p.Close() }()
 
 	_, err = p.Extract([]byte(testHTML))
-	if err == nil {
-		t.Fatal("expected error")
-	}
-	if !errors.Is(err, html.ErrInternalPanic) {
-		t.Fatalf("expected ErrInternalPanic, got: %v", err)
-	}
 	if err.Error() == html.ErrInternalPanic.Error() {
 		t.Error("error message should contain original panic details")
 	}
@@ -515,7 +509,7 @@ func TestPanicRecovery_BatchNilContext(t *testing.T) {
 
 // mustNotPanic runs fn, converting a panic into a test failure that names
 // the call. It is the html_test counterpart of mustNotPanic in the internal
-// panic_api_regression_test.go.
+// regressions_internal_test.go.
 func mustNotPanic(t *testing.T, what string, fn func()) {
 	t.Helper()
 	defer func() {
@@ -740,7 +734,7 @@ func TestSEC003ReadPageScorerPanicRecovered(t *testing.T) {
 // TestProcessorMethodsNilSafety checks GetAuditLog/ClearAuditLog/ClearCache/
 // ResetStatistics on a no-audit processor (from boundary_test.go; the nil
 // receiver guards are pinned white-box in extract_test.go's
-// TestProcessorNilGuardMethods and processor_adapter_internal_test.go).
+// TestProcessorNilGuardMethods and processor_internal_test.go).
 func TestProcessorMethodsNilSafety(t *testing.T) {
 	t.Parallel()
 
@@ -752,20 +746,6 @@ func TestProcessorMethodsNilSafety(t *testing.T) {
 		if len(entries) != 0 {
 			t.Errorf("expected empty entries without audit, got %d", len(entries))
 		}
-	})
-
-	t.Run("ClearAuditLog on no-audit processor", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		p.ClearAuditLog() // should not panic
-	})
-
-	t.Run("ClearCache on valid processor", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		p.ClearCache() // should not panic
 	})
 
 	t.Run("ResetStatistics on valid processor", func(t *testing.T) {

@@ -1,11 +1,14 @@
+// Package main demonstrates secure file processing: path validation and file-error handling.
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/cybergodev/html"
 )
@@ -13,10 +16,9 @@ import (
 // This example demonstrates secure file processing with Config.AllowedBaseDir.
 //
 // When AllowedBaseDir is set, every file read is confined to that directory.
-// Containment is verified against the real on-disk path resolved through the
-// OS file handle, which closes the gaps a path-only check leaves open
-// (symlinks on all platforms; Windows junctions/reparse points that need no
-// privilege to create).
+// Containment is verified against the real on-disk path resolved through the OS file handle,
+// which closes the gaps a path-only check leaves open (symlinks on all platforms;
+// Windows junctions/reparse points that need no privilege to create).
 func main() {
 	fmt.Println("=== Secure File Processing (AllowedBaseDir) ===")
 	fmt.Println()
@@ -43,13 +45,18 @@ func main() {
 	}
 	defer func() { _ = processor.Close() }()
 
+	// One shared context for the context-aware reads below (section 1 and the file batch);
+	// sections 2-4 deliberately use the plain forms to surface their error types.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
 	// ============================================================
 	// 1. Files inside the sandbox
 	// ============================================================
 	fmt.Println("1. Files inside the sandbox")
 	fmt.Println("---------------------------")
 	for _, path := range []string{insideA, insideB} {
-		r, err := processor.ExtractFromFile(path)
+		r, err := processor.ExtractFromFileWithContext(ctx, path)
 		if err != nil {
 			fmt.Printf("  %s: ERROR %v\n", filepath.Base(path), err)
 			continue
@@ -91,10 +98,9 @@ func main() {
 	fmt.Println("3. Path traversal")
 	fmt.Println("-----------------")
 
-	// A relative path whose leading ".." survives cleaning escapes the
-	// working directory upward; it is rejected before any file is opened,
-	// regardless of AllowedBaseDir (and the full path is redacted in the
-	// error message).
+	// A relative path whose leading ".." survives cleaning escapes the working directory upward;
+	// it is rejected before any file is opened,
+	// regardless of AllowedBaseDir (and the full path is redacted in the error message).
 	_, err = processor.ExtractFromFile(filepath.Join("..", "outside", "secret.html"))
 	if errors.Is(err, html.ErrInvalidFilePath) {
 		fmt.Printf("  ✓ refused: %v\n", err)
@@ -118,7 +124,10 @@ func main() {
 	// ============================================================
 	fmt.Println("5. Batch files")
 	fmt.Println("--------------")
-	batch := processor.ExtractBatchFiles([]string{
+
+	// The context-aware file-batch form, on the same context as section 1;
+	// cancellation semantics match the bytes-based ExtractBatchWithContext (see 04_performance/05_http_integration).
+	batch := processor.ExtractBatchFilesWithContext(ctx, []string{
 		insideA, insideB, // ok
 		outside,                             // refused
 		filepath.Join(base, "missing.html"), // not found
@@ -126,9 +135,7 @@ func main() {
 	fmt.Printf("  %d ok, %d failed of %d\n", batch.Success, batch.Failed, len(batch.Results))
 	fmt.Println()
 
-	// ============================================================
-	// Summary
-	// ============================================================
+	// ============================================================ Summary ============================================================
 	fmt.Println("=== Summary ===")
 	fmt.Println("• Config.AllowedBaseDir sandboxes all file reads")
 	fmt.Println("• Every *FromFile entry point (Extract, ExtractText, ExtractAllLinks, batch) shares it")
@@ -137,8 +144,8 @@ func main() {
 	fmt.Println("• Relative paths containing '..' are rejected as path-traversal attempts")
 }
 
-// makeSandbox creates the example directory tree and returns the sandbox base
-// path, a cleanup function, and any error. On error the partial tree is removed.
+// makeSandbox creates the example directory tree and returns the sandbox base path,
+// a cleanup function, and any error. On error the partial tree is removed.
 func makeSandbox() (base string, cleanup func(), err error) {
 	tmp, err := os.MkdirTemp("", "html-sandbox-*")
 	if err != nil {

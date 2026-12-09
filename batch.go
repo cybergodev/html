@@ -48,23 +48,15 @@ func uniformErrorBatch(n int, err error) *BatchResult {
 // ============================================================================
 
 // ExtractBatch extracts content from multiple HTML byte slices concurrently.
-// This is a convenience function that uses a pooled Processor for efficiency.
-// The concurrency level is controlled by the WorkerPoolSize configuration (default: 4).
-//
-// An optional Config can be provided to customize extraction behavior.
-// If no config is provided, DefaultConfig() is used.
+// See Processor.ExtractBatch for the result semantics.
 func ExtractBatch(htmlContents [][]byte, cfg ...Config) *BatchResult {
 	return withConfigBatch(cfg, len(htmlContents), func(p *Processor) *BatchResult {
 		return p.ExtractBatch(htmlContents)
 	})
 }
 
-// ExtractBatchWithContext extracts content from multiple HTML byte slices concurrently with context support.
-// This is a convenience function that uses a pooled Processor for efficiency.
-// If the context is cancelled, pending extractions are skipped and the BatchResult.Cancelled count is incremented.
-//
-// An optional Config can be provided to customize extraction behavior.
-// If no config is provided, DefaultConfig() is used.
+// ExtractBatchWithContext extracts multiple HTML documents concurrently, honoring ctx cancellation.
+// See Processor.ExtractBatchWithContext for the result semantics.
 func ExtractBatchWithContext(ctx context.Context, htmlContents [][]byte, cfg ...Config) *BatchResult {
 	return withConfigBatch(cfg, len(htmlContents), func(p *Processor) *BatchResult {
 		return p.ExtractBatchWithContext(ctx, htmlContents)
@@ -72,23 +64,15 @@ func ExtractBatchWithContext(ctx context.Context, htmlContents [][]byte, cfg ...
 }
 
 // ExtractBatchFiles extracts content from multiple HTML files concurrently.
-// This is a convenience function that uses a pooled Processor for efficiency.
-// The concurrency level is controlled by the WorkerPoolSize configuration (default: 4).
-//
-// An optional Config can be provided to customize extraction behavior.
-// If no config is provided, DefaultConfig() is used.
+// See Processor.ExtractBatchFiles for the result semantics.
 func ExtractBatchFiles(filePaths []string, cfg ...Config) *BatchResult {
 	return withConfigBatch(cfg, len(filePaths), func(p *Processor) *BatchResult {
 		return p.ExtractBatchFiles(filePaths)
 	})
 }
 
-// ExtractBatchFilesWithContext extracts content from multiple HTML files concurrently with context support.
-// This is a convenience function that uses a pooled Processor for efficiency.
-// If the context is cancelled, pending extractions are skipped and the BatchResult.Cancelled count is incremented.
-//
-// An optional Config can be provided to customize extraction behavior.
-// If no config is provided, DefaultConfig() is used.
+// ExtractBatchFilesWithContext extracts HTML files concurrently, honoring ctx cancellation.
+// See Processor.ExtractBatchFilesWithContext for the result semantics.
 func ExtractBatchFilesWithContext(ctx context.Context, filePaths []string, cfg ...Config) *BatchResult {
 	return withConfigBatch(cfg, len(filePaths), func(p *Processor) *BatchResult {
 		return p.ExtractBatchFilesWithContext(ctx, filePaths)
@@ -114,7 +98,8 @@ func (p *Processor) ExtractBatch(htmlContents [][]byte) *BatchResult {
 // ExtractBatchWithContext extracts content from multiple HTML byte slices concurrently with context support.
 // The concurrency level is controlled by the WorkerPoolSize configuration (default: 4).
 // Each extraction is performed independently with automatic encoding detection.
-// If the context is cancelled, pending extractions are skipped and the BatchResult.Cancelled count is incremented.
+// If the context is cancelled,
+// pending extractions are skipped and the BatchResult.Cancelled count is incremented.
 func (p *Processor) ExtractBatchWithContext(ctx context.Context, htmlContents [][]byte) *BatchResult {
 	if br := p.prepareBatch(len(htmlContents)); br != nil {
 		return br
@@ -147,7 +132,8 @@ func (p *Processor) ExtractBatchFiles(filePaths []string) *BatchResult {
 // ExtractBatchFilesWithContext extracts content from multiple HTML files concurrently with context support.
 // The concurrency level is controlled by the WorkerPoolSize configuration (default: 4).
 // Each extraction is performed independently with automatic encoding detection.
-// If the context is cancelled, pending extractions are skipped and the BatchResult.Cancelled count is incremented.
+// If the context is cancelled,
+// pending extractions are skipped and the BatchResult.Cancelled count is incremented.
 func (p *Processor) ExtractBatchFilesWithContext(ctx context.Context, filePaths []string) *BatchResult {
 	if br := p.prepareBatch(len(filePaths)); br != nil {
 		return br
@@ -177,23 +163,20 @@ func (p *Processor) extractorForFile(filePath string) extractFunc {
 
 // runBatch executes a batch of extractions concurrently.
 // It is a thin wrapper around runBatchWithContext using context.Background(),
-// which never cancels: with a non-cancellable context the <-ctx.Done() cases in
-// runBatchWithContext are never selected (the channel is nil and blocks
-// forever), yielding identical semantics to a dedicated implementation while
-// avoiding duplicated goroutine/recover/result-collection logic.
+// which never cancels: with a non-cancellable context the <-ctx.Done() cases in runBatchWithContext are never selected (the channel is nil and blocks forever),
+// yielding identical semantics to a dedicated implementation while avoiding duplicated goroutine/recover/result-collection logic.
 func (p *Processor) runBatch(extractors []extractFunc) *BatchResult {
 	return p.runBatchWithContext(context.Background(), extractors)
 }
 
 // runBatchWithContext executes a batch of extractions concurrently with context support.
 func (p *Processor) runBatchWithContext(ctx context.Context, extractors []extractFunc) (br *BatchResult) {
-	// The batch API returns *BatchResult, not (value, error), so a panic on
-	// this caller-side preamble — e.g. a hand-built zero-value Processor whose
-	// config is nil (make(chan…, p.config.WorkerPoolSize) below), or a nil
-	// ctx in the Done() selects — would escape the public API unrecovered.
-	// Report it uniformly like the Extract family does: as ErrInternalPanic
-	// per item. Panics inside spawned workers are recovered separately in
-	// each worker's defer; this backstop only covers the caller goroutine.
+	// The batch API returns *BatchResult, not (value, error),
+	// so a panic on this caller-side preamble — e.g. a hand-built zero-value Processor whose config is nil (make(chan…, p.config.WorkerPoolSize) below),
+	// or a nil ctx in the Done() selects — would escape the public API unrecovered.
+	// Report it uniformly like the Extract family does: as ErrInternalPanic per item.
+	// Panics inside spawned workers are recovered separately in each worker's defer;
+	// this backstop only covers the caller goroutine.
 	defer func() {
 		if r := recover(); r != nil {
 			br = uniformErrorBatch(len(extractors), fmt.Errorf("%w: %v", ErrInternalPanic, r))
@@ -221,8 +204,7 @@ func (p *Processor) runBatchWithContext(ctx context.Context, extractors []extrac
 		default:
 		}
 
-		// Acquire semaphore before spawning goroutine to bound total goroutines
-		// to WorkerPoolSize rather than spawning len(extractors) at once.
+		// Acquire semaphore before spawning goroutine to bound total goroutines to WorkerPoolSize rather than spawning len(extractors) at once.
 		select {
 		case <-ctx.Done():
 			mu.Lock()
@@ -275,14 +257,11 @@ func (p *Processor) runBatchWithContext(ctx context.Context, extractors []extrac
 	return br
 }
 
-// prepareBatch runs the input guards shared by all four ExtractBatch* methods
-// before any work is dispatched. It returns a non-nil *BatchResult for the
-// short-circuit cases — a nil/closed processor (uniformErrorBatch with
-// ErrProcessorClosed), a batch exceeding maxBatchSize, or an empty batch —
-// and nil to signal "validation passed, build the extractors and proceed".
-// Centralizing these guards removes a 13-line preamble that was duplicated
-// verbatim across the four methods. Safe to call on a nil *Processor:
-// uniformErrorBatch is a free function and never dereferences the receiver.
+// prepareBatch runs the input guards shared by all four ExtractBatch* methods before any work is dispatched.
+// It returns a non-nil *BatchResult for the short-circuit cases — a nil/closed processor (uniformErrorBatch with ErrProcessorClosed),
+// a batch exceeding maxBatchSize,
+// or an empty batch — and nil to signal "validation passed, build the extractors and proceed".
+// Safe to call on a nil *Processor: uniformErrorBatch is a free function and never dereferences the receiver.
 func (p *Processor) prepareBatch(count int) *BatchResult {
 	if p == nil || p.closed.Load() {
 		return uniformErrorBatch(count, ErrProcessorClosed)

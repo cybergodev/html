@@ -1,3 +1,4 @@
+// Package main demonstrates the quickest path to extracting text from HTML.
 package main
 
 import (
@@ -10,7 +11,7 @@ import (
 // This example demonstrates the fastest way to get started with the library.
 // Perfect for first-time users who want to see immediate results.
 //
-// NOTE: Section 4 elides extraction errors for brevity;
+// NOTE: Sections 3-4 elide extraction errors for brevity;
 // see 07_error_handling for proper error-handling patterns.
 func main() {
 	fmt.Println("=== Quick Start ===")
@@ -72,13 +73,10 @@ func main() {
 
 	// ============================================================
 	// 4. ExtractArticle mode (default: true)
-	// ============================================================
-	// When ExtractArticle is true (the default), the library identifies the
-	// primary content node (e.g. <article>) and extracts only that subtree.
-	// Setting it to false extracts the entire <body>, which is useful when
-	// you need surrounding context (related sections, comments, etc.).
-	// Note: nav, aside, footer, and script are always removed regardless
-	// of this setting.
+	// ============================================================ When ExtractArticle is true (the default), the library identifies the primary content node (e.g. <article>) and extracts only that subtree.
+	// Setting it to false extracts the entire <body>,
+	// which is useful when you need surrounding context (related sections, comments, etc.).
+	// Note: nav, aside, footer, and script are always removed regardless of this setting.
 	fmt.Println("\n4. ExtractArticle mode:")
 	pageWithExtra := `<html><body>
 		<div>
@@ -101,9 +99,7 @@ func main() {
 	fullResult, _ := fullBodyProc.Extract([]byte(pageWithExtra))
 	fmt.Printf("   ExtractArticle=false:\n     %s\n", fullResult.Text)
 
-	// ============================================================
-	// Summary
-	// ============================================================
+	// ============================================================ Summary ============================================================
 	fmt.Println("\n=== Quick Reference ===")
 	fmt.Println("One-shot extraction:")
 	fmt.Println("  html.ExtractText([]byte(html))     - Plain text only")

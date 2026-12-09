@@ -3,6 +3,7 @@ package internal
 import (
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -92,45 +93,6 @@ func TestCacheNoTTL(t *testing.T) {
 	}
 }
 
-func TestCacheEviction(t *testing.T) {
-	t.Parallel()
-
-	cache := NewCache[string](3, time.Hour) // Small cache
-
-	// Fill cache
-	cache.Set("key1", "value1")
-	cache.Set("key2", "value2")
-	cache.Set("key3", "value3")
-
-	// All should exist
-	if cache.Get("key1") == nil || cache.Get("key2") == nil || cache.Get("key3") == nil {
-		t.Fatal("All keys should exist after filling cache")
-	}
-
-	// Add one more - should trigger eviction
-	cache.Set("key4", "value4")
-
-	// key4 should exist
-	if cache.Get("key4") == nil {
-		t.Error("Newly added key should exist")
-	}
-
-	// At least one old key should be evicted
-	count := 0
-	if cache.Get("key1") != nil {
-		count++
-	}
-	if cache.Get("key2") != nil {
-		count++
-	}
-	if cache.Get("key3") != nil {
-		count++
-	}
-	if count > 2 {
-		t.Error("Eviction should have removed at least one old entry")
-	}
-}
-
 func TestCacheUpdateExisting(t *testing.T) {
 	t.Parallel()
 
@@ -205,35 +167,6 @@ func TestCacheConcurrency(t *testing.T) {
 	}
 
 	wg.Wait()
-}
-
-func TestCacheLRUBehavior(t *testing.T) {
-	t.Parallel()
-
-	cache := NewCache[string](3, time.Hour)
-
-	// Add entries
-	cache.Set("key1", "value1")
-	time.Sleep(10 * time.Millisecond)
-	cache.Set("key2", "value2")
-	time.Sleep(10 * time.Millisecond)
-	cache.Set("key3", "value3")
-
-	// Access key1 to update its last used time
-	cache.Get("key1")
-
-	// Add new entry - should evict key2 (least recently used)
-	cache.Set("key4", "value4")
-
-	// key1 should still exist (recently accessed)
-	if cache.Get("key1") == nil {
-		t.Error("Recently accessed key should not be evicted")
-	}
-
-	// key4 should exist (just added)
-	if cache.Get("key4") == nil {
-		t.Error("Newly added key should exist")
-	}
 }
 
 func TestCacheExpiredEviction(t *testing.T) {
@@ -709,14 +642,19 @@ func TestCacheEvictProbeCap(t *testing.T) {
 // TestCacheEvictOnePrefersExpired covers evictOne's other exit: with TTL
 // configured and an expired entry present, the probe removes the expired
 // entry instead of falling back to the LRU eviction.
+//
+// The TTL (100ms) is the margin the fresh entry's own Set→assert window must
+// fit in: a 1ms TTL made the fresh entry itself expire before the assertions
+// whenever the race detector or machine load stretched that window — the
+// test then failed on its own fixture, not on evictOne's behavior.
 func TestCacheEvictOnePrefersExpired(t *testing.T) {
 	t.Parallel()
 
-	c := NewCache[string](4, time.Millisecond)
+	c := NewCache[string](4, 100*time.Millisecond)
 	for i := 0; i < 4; i++ {
 		c.Set(fmt.Sprintf("e%d", i), "v")
 	}
-	time.Sleep(50 * time.Millisecond) // all four entries are now expired
+	time.Sleep(150 * time.Millisecond) // all four entries are now expired
 
 	c.Set("fresh", "v")
 	if c.Get("fresh") == nil {
@@ -725,25 +663,6 @@ func TestCacheEvictOnePrefersExpired(t *testing.T) {
 	if got := c.Len(); got != 4 {
 		t.Errorf("Len() = %d, want 4 after evicting one expired entry", got)
 	}
-}
-
-// TestCacheStartCleanupAfterStopReturnsUsableCancel pins that StartCleanup
-// still returns a usable CancelFunc after an explicit StopCleanup (the
-// pooled-processor reuse path: Close() stops the sweeper, a later user
-// starts it again). From p2_regression_test.go.
-func TestCacheStartCleanupAfterStopReturnsUsableCancel(t *testing.T) {
-	t.Parallel()
-	c := NewCache[string](4, 0)
-	cancel := c.StartCleanup(0)
-	if cancel != nil {
-		cancel()
-	}
-	c.StopCleanup()
-	cancel2 := c.StartCleanup(0)
-	if cancel2 == nil {
-		t.Fatal("StartCleanup after StopCleanup returned nil cancel func")
-	}
-	cancel2() // must not panic
 }
 
 // TestConcurrentCacheCleanupLifecycle pins the serialization contract
@@ -838,5 +757,197 @@ func TestCacheLRULinkGuards(t *testing.T) {
 	}
 	if got := c.Get("b"); got != 2 {
 		t.Errorf("Get(b) = %v after guard calls, want 2", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Byte budget (NewBoundedCache)
+// ---------------------------------------------------------------------------
+
+// lenSize is a sizeFunc counting string byte length for the budget tests below.
+func lenSize(value any) int { return len(value.(string)) }
+
+// TestCacheByteBudgetAccounting pins the total-size ledger: Bytes() tracks the
+// sum of sizeFunc outputs across inserts, updates shrink it, and Clear zeroes it.
+func TestCacheByteBudgetAccounting(t *testing.T) {
+	t.Parallel()
+
+	c := NewBoundedCache[string](10, 0, 100, lenSize)
+	c.Set("a", strings.Repeat("x", 30))
+	c.Set("b", strings.Repeat("y", 30))
+	if got := c.Bytes(); got != 60 {
+		t.Fatalf("Bytes() = %d after two 30-byte inserts, want 60", got)
+	}
+	if c.Len() != 2 {
+		t.Fatalf("Len() = %d, want 2", c.Len())
+	}
+
+	c.Set("a", strings.Repeat("z", 70)) // update grows the ledger
+	if got := c.Bytes(); got != 100 {
+		t.Fatalf("Bytes() = %d after update to 70 bytes, want 100", got)
+	}
+
+	c.Set("a", "tiny") // update shrinks the ledger
+	if got := c.Bytes(); got != 34 {
+		t.Fatalf("Bytes() = %d after update to 4 bytes, want 34", got)
+	}
+
+	c.Clear()
+	if got := c.Bytes(); got != 0 {
+		t.Fatalf("Bytes() = %d after Clear, want 0", got)
+	}
+	if c.Len() != 0 {
+		t.Fatalf("Len() = %d after Clear, want 0", c.Len())
+	}
+}
+
+// TestCacheByteBudgetEvictsLRU pins budget-driven eviction: inserting past the
+// budget evicts least-recently-used entries until the total fits, even though
+// the entry-count limit has room to spare.
+func TestCacheByteBudgetEvictsLRU(t *testing.T) {
+	t.Parallel()
+
+	c := NewBoundedCache[string](10, 0, 50, lenSize)
+	c.Set("a", strings.Repeat("a", 30))
+	c.Get("a") // refresh recency
+	c.Set("b", strings.Repeat("b", 30))
+
+	if got := c.Len(); got != 1 {
+		t.Fatalf("Len() = %d after budget-driven eviction, want 1", got)
+	}
+	if got := c.Bytes(); got != 30 {
+		t.Fatalf("Bytes() = %d after eviction, want 30", got)
+	}
+	if got := c.Get("a"); got != nil {
+		t.Errorf("Get(a) = %v, want nil (LRU-evicted)", got)
+	}
+	if got := c.Get("b"); got == nil {
+		t.Errorf("Get(b) = nil, want the retained value")
+	}
+}
+
+// TestCacheByteBudgetSkipsOversizedValue pins the single-entry gate: a value
+// whose size exceeds the whole budget is never cached.
+func TestCacheByteBudgetSkipsOversizedValue(t *testing.T) {
+	t.Parallel()
+
+	c := NewBoundedCache[string](10, 0, 50, lenSize)
+	c.Set("big", strings.Repeat("x", 60))
+	if got := c.Len(); got != 0 {
+		t.Fatalf("Len() = %d after oversized Set, want 0 (not cached)", got)
+	}
+	if got := c.Bytes(); got != 0 {
+		t.Fatalf("Bytes() = %d after oversized Set, want 0", got)
+	}
+
+	// A fitting value still caches alongside the skip.
+	c.Set("ok", strings.Repeat("y", 10))
+	if got := c.Len(); got != 1 {
+		t.Fatalf("Len() = %d after mixed Sets, want 1", got)
+	}
+}
+
+// TestCacheByteBudgetExpiryReclaims pins ledger hygiene across expiry paths:
+// lazy expiry in Get and the background sweeper must both release the evicted
+// entries' bytes.
+func TestCacheByteBudgetExpiryReclaims(t *testing.T) {
+	t.Parallel()
+
+	c := NewBoundedCache[string](10, 30*time.Millisecond, 100, lenSize)
+	c.Set("a", strings.Repeat("a", 40))
+	c.Set("b", strings.Repeat("b", 40))
+	if got := c.Bytes(); got != 80 {
+		t.Fatalf("Bytes() = %d after two 40-byte inserts, want 80", got)
+	}
+
+	time.Sleep(60 * time.Millisecond)
+
+	if got := c.Get("a"); got != nil {
+		t.Errorf("Get(a) = %v after expiry, want nil", got)
+	}
+	if got := c.Bytes(); got != 40 {
+		t.Fatalf("Bytes() = %d after lazy expiry, want 40", got)
+	}
+
+	c.cleanupExpired()
+	if got := c.Bytes(); got != 0 {
+		t.Fatalf("Bytes() = %d after cleanupExpired, want 0", got)
+	}
+}
+
+// TestCacheNoBudgetKeepsLegacyBehavior pins the NewCache form: no sizeFunc and
+// no budget means Bytes() stays zero and retention is bounded only by the
+// entry-count limit, exactly as before the budget existed.
+func TestCacheNoBudgetKeepsLegacyBehavior(t *testing.T) {
+	t.Parallel()
+
+	c := NewCache[string](2, 0)
+	c.Set("a", "xxx")
+	c.Set("b", "yyy")
+	if got := c.Bytes(); got != 0 {
+		t.Fatalf("Bytes() = %d on a budget-less cache, want 0", got)
+	}
+	c.Set("c", "zzz") // evicts "a" by entry count
+	if got := c.Len(); got != 2 {
+		t.Fatalf("Len() = %d, want 2 (entry-count bound still enforced)", got)
+	}
+	if got := c.Get("a"); got != nil {
+		t.Errorf("Get(a) = %v, want nil (entry-count eviction still applies)", got)
+	}
+}
+
+// TestCacheByteBudgetClampsMisbehavingSizeFunc pins the negative-sizeFunc clamp:
+// a size function returning negative values must not drive the ledger downward
+// (which would corrupt accounting); negatives count as zero, so every entry from
+// such a sizeFunc caches free of the budget while the entry-count bound and the
+// non-negative ledger invariant still hold.
+func TestCacheByteBudgetClampsMisbehavingSizeFunc(t *testing.T) {
+	t.Parallel()
+
+	negativeSize := func(value any) int { return -len(value.(string)) }
+	c := NewBoundedCache[string](2, 0, 50, negativeSize)
+	c.Set("a", strings.Repeat("x", 40))
+	if got := c.Bytes(); got != 0 {
+		t.Fatalf("Bytes() = %d with negative sizeFunc, want 0 (clamped)", got)
+	}
+	c.Set("b", strings.Repeat("y", 40))
+	c.Set("c", strings.Repeat("z", 40)) // evicts "a" by entry count
+	if got := c.Len(); got != 2 {
+		t.Fatalf("Len() = %d, want 2 (entry-count bound still enforced)", got)
+	}
+	if got := c.Bytes(); got < 0 {
+		t.Fatalf("Bytes() = %d, want >= 0 (ledger never negative)", got)
+	}
+	if got := c.Get("a"); got != nil {
+		t.Errorf("Get(a) = %v, want nil (entry-count eviction still applies)", got)
+	}
+}
+
+// TestCacheByteBudgetUpdateMayTransientlyExceed pins the documented
+// update-path semantics: an update that grows the total past the budget is
+// accounted immediately but not evicted until the NEXT insertion, so the
+// ledger may transiently exceed the budget by one entry's growth.
+func TestCacheByteBudgetUpdateMayTransientlyExceed(t *testing.T) {
+	t.Parallel()
+
+	c := NewBoundedCache[string](10, 0, 50, lenSize)
+	c.Set("a", strings.Repeat("a", 30))
+	c.Set("b", strings.Repeat("b", 10))
+
+	c.Set("b", strings.Repeat("b", 45)) // update grows total to 75 > 50; no eviction yet
+	if got := c.Bytes(); got != 75 {
+		t.Fatalf("Bytes() = %d after growing update, want 75 (accounted, not evicted)", got)
+	}
+	if got := c.Len(); got != 2 {
+		t.Fatalf("Len() = %d after growing update, want 2", got)
+	}
+
+	// The next insertion restores the invariant by evicting LRU entries.
+	c.Set("c", strings.Repeat("c", 10))
+	if got := c.Bytes(); got > 50 {
+		t.Fatalf("Bytes() = %d after next insertion, want <= 50 (budget restored)", got)
+	}
+	if got := c.Get("a"); got != nil {
+		t.Errorf("Get(a) = %v, want nil (LRU-evicted by the insertion)", got)
 	}
 }

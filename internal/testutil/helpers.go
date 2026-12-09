@@ -18,8 +18,7 @@ func CreateTempHTML(t *testing.T, content string) string {
 	tmpDir := t.TempDir()
 	tmpFile := filepath.Join(tmpDir, "test_*.html")
 
-	// Replace the glob '*' with a fixed name so the file is created directly
-	// rather than as a literal glob path.
+	// Replace the glob '*' with a fixed name so the file is created directly rather than as a literal glob path.
 	ext := filepath.Ext(tmpFile)
 	base := tmpFile[:len(tmpFile)-len(ext)]
 	if base[len(base)-1] == '*' {
@@ -113,6 +112,9 @@ func NewTestProcessor(t *testing.T, cfg ...html.Config) *html.Processor {
 
 	return p
 }
+
+// BoundaryTestHTML is the minimal article fixture shared by the package-level wrapper boundary tests (batch, output-format, and layer-equivalence files).
+const BoundaryTestHTML = `<html><head><title>Boundary Test</title></head><body><article><p>Content</p></article></body></html>`
 
 // CommonHTMLSnippets contains common HTML test snippets.
 var CommonHTMLSnippets = struct {

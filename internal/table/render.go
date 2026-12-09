@@ -25,8 +25,7 @@ func isStructureRow(cells []CellData) bool {
 }
 
 // anyRowspan reports whether any cell in the table declares rowspan > 1.
-// applyRowspanGrid uses it to skip its grid rebuild when the table has no
-// rowspans (the common case), since the rebuild is then an identity transform.
+// applyRowspanGrid uses it to skip its grid rebuild when the table has no rowspans (the common case), since the rebuild is then an identity transform.
 func anyRowspan(tableData [][]CellData) bool {
 	for _, row := range tableData {
 		for _, c := range row {
@@ -38,48 +37,33 @@ func anyRowspan(tableData [][]CellData) bool {
 	return false
 }
 
-// applyRowspanGrid rebuilds the table so a cell with rowspan > 1 occupies its
-// column in the rows it spans. Markdown tables are strictly rectangular — they
-// cannot express rowspan — so without this grid a spanned cell appears only in
-// its declared row and every later row's cells shift one column left, landing
-// under the wrong header. Each position a rowspan covers is filled by repeating
-// the originating cell's text (the convention used by Pandoc and other
-// converters).
+// applyRowspanGrid rebuilds the table so a cell with rowspan > 1 occupies its column in the rows it spans. Markdown tables are strictly rectangular — they cannot express rowspan — so without this grid a spanned cell appears only in its declared row and every later row's cells shift one column left, landing under the wrong header. Each position a rowspan covers is filled by repeating the originating cell's text (the convention used by Pandoc and other converters).
 //
-// colspan is already expanded into separate CellData entries by the inline
-// expansion in extractTableData, so each entry in a row represents exactly one
-// column.
-// The grid places entries left-to-right, skipping columns already occupied by
-// a rowspan from an earlier row (filling them with the repeated text). Rows
-// shorter than maxCols are padded with empty cells; rows longer than maxCols
-// have their excess cells dropped, matching the renderer, which only emits
-// maxCols columns.
+// colspan is already expanded into separate CellData entries by the inline expansion in extractTableData, so each entry in a row represents exactly one column.
+// The grid places entries left-to-right,
+// skipping columns already occupied by a rowspan from an earlier row (filling them with the repeated text). Rows shorter than maxCols are padded with empty cells; rows longer than maxCols have their excess cells dropped, matching the renderer, which only emits maxCols columns.
 func applyRowspanGrid(tableData [][]CellData, maxCols int) [][]CellData {
 	if len(tableData) == 0 || maxCols <= 0 {
 		return tableData
 	}
 
-	// Fast path: with no rowspan > 1 anywhere, the grid is an identity
-	// transform. Each cell is placed 1:1 (nothing shifts, because the occupied
-	// map never gains an entry), and since calculateMaxColumns returns the raw
-	// max per-row cell count in that case, no row exceeds maxCols and nothing is
-	// truncated. The only effect the full rebuild would have is padding trailing
-	// columns with CellData{Text: " ", Align: AlignDefault} (the pad below at
-	// row[col] = ... AlignDefault) — and padTableColumns, which runs next in
-	// extractTableAsMarkdown, pads with the identical CellData. Skipping the
-	// rebuild therefore yields byte-identical output while avoiding the occupied
-	// and fillText scratch slices, the outer grid slice, and a per-row
-	// make([]CellData, maxCols). The common rowspan-free table hits this path.
+	// Fast path: with no rowspan > 1 anywhere, the grid is an identity transform.
+	// Each cell is placed 1:1 (nothing shifts, because the occupied map never gains an entry),
+	// and since calculateMaxColumns returns the raw max per-row cell count in that case,
+	// no row exceeds maxCols and nothing is truncated.
+	// The only effect the full rebuild would have is padding trailing columns with CellData{Text: " ",
+	// Align: AlignDefault} (the pad below at row[col] = ... AlignDefault) — and padTableColumns,
+	// which runs next in extractTableAsMarkdown, pads with the identical CellData.
+	// Skipping the rebuild therefore yields byte-identical output while avoiding the occupied and fillText scratch slices, the outer grid slice, and a per-row make([]CellData, maxCols). The common rowspan-free table hits this path.
 	if !anyRowspan(tableData) {
 		return tableData
 	}
 
 	numRows := len(tableData)
-	// Flatten the two scratch grids into single 1-D buffers of length
-	// numRows*maxCols, indexed [r*maxCols+c]: occupied marks a column already
-	// taken by a rowspan from an earlier row; fillText holds the originating
-	// cell's text to repeat there. This replaces 2*numRows per-row slice
-	// allocations with two flat slices while keeping the grid logic identical.
+	// Flatten the two scratch grids into single 1-D buffers of length numRows*maxCols,
+	// indexed [r*maxCols+c]: occupied marks a column already taken by a rowspan from an earlier row;
+	// fillText holds the originating cell's text to repeat there.
+	// This replaces 2*numRows per-row slice allocations with two flat slices while keeping the grid logic identical.
 	occupied := make([]bool, numRows*maxCols)
 	fillText := make([]string, numRows*maxCols)
 
@@ -89,8 +73,8 @@ func applyRowspanGrid(tableData [][]CellData, maxCols int) [][]CellData {
 		base := r * maxCols
 		col := 0
 		for _, cell := range tableData[r] {
-			// Skip columns occupied by a rowspan from above, filling them with
-			// the repeated originating text.
+			// Skip columns occupied by a rowspan from above,
+			// filling them with the repeated originating text.
 			for col < maxCols && occupied[base+col] {
 				row[col] = spannedFill(fillText[base+col])
 				col++
@@ -99,8 +83,8 @@ func applyRowspanGrid(tableData [][]CellData, maxCols int) [][]CellData {
 				break // more cells than columns; drop the rest (matches renderer)
 			}
 			row[col] = cell
-			// Reserve this column in the rows the rowspan covers, carrying the
-			// cell's text so each spanned position repeats it.
+			// Reserve this column in the rows the rowspan covers,
+			// carrying the cell's text so each spanned position repeats it.
 			if rs := cell.Rowspan; rs > 1 {
 				for rr := 1; rr < rs && r+rr < numRows; rr++ {
 					occupied[(r+rr)*maxCols+col] = true
@@ -109,8 +93,8 @@ func applyRowspanGrid(tableData [][]CellData, maxCols int) [][]CellData {
 			}
 			col++
 		}
-		// Fill any trailing occupied columns, then pad the remainder with empty
-		// cells so the row is exactly maxCols wide.
+		// Fill any trailing occupied columns,
+		// then pad the remainder with empty cells so the row is exactly maxCols wide.
 		for col < maxCols {
 			if occupied[base+col] {
 				row[col] = spannedFill(fillText[base+col])
@@ -124,11 +108,8 @@ func applyRowspanGrid(tableData [][]CellData, maxCols int) [][]CellData {
 	return grid
 }
 
-// spannedFill builds a Markdown cell that repeats a rowspan origin's text in a
-// spanned row. Alignment is left at AlignDefault so the cell does not
-// participate in the column's majority-alignment vote — the originating cell
-// already votes once from its own row, and letting every spanned copy vote
-// would over-weight that alignment by the rowspan count.
+// spannedFill builds a Markdown cell that repeats a rowspan origin's text in a spanned row.
+// Alignment is left at AlignDefault so the cell does not participate in the column's majority-alignment vote — the originating cell already votes once from its own row, and letting every spanned copy vote would over-weight that alignment by the rowspan count.
 func spannedFill(text string) CellData {
 	if text == "" {
 		text = " "
@@ -142,31 +123,25 @@ func spannedFill(text string) CellData {
 	}
 }
 
-// calculateMaxColumns computes the grid width needed to place every cell
-// without dropping any, replaying the same rowspan placement applyRowspanGrid
-// performs. A cell with rowspan > 1 reserves its column in the rows it spans,
-// so a later row's cells shift right and can land beyond the raw per-row cell
-// count. Computing maxCols from raw counts (the old behavior) made
-// applyRowspanGrid drop those shifted cells at its "col >= maxCols" guard,
-// silently losing trailing cells. colspan is already expanded into separate
-// one-column entries by the inline expansion in extractTableData, so each cell
-// occupies exactly one column here.
-// maxGridCells bounds the rendering grid (numRows x maxCols) the Markdown
-// renderer allocates: padTableColumns, applyRowspanGrid, and the per-column
-// slices all size off that product, and maxCols can be dominated by synthetic
-// colspan expansion — a 1000-column row against tens of thousands of rows
-// would otherwise allocate gigabytes from a small document. 2^20 cells is
-// over an order of magnitude above the largest realistic HTML table.
+// calculateMaxColumns computes the grid width needed to place every cell without dropping any,
+// replaying the same rowspan placement applyRowspanGrid performs.
+// A cell with rowspan > 1 reserves its column in the rows it spans,
+// so a later row's cells shift right and can land beyond the raw per-row cell count.
+// Computing maxCols from raw counts (the old behavior) made applyRowspanGrid drop those shifted cells at its "col >= maxCols" guard,
+// silently losing trailing cells.
+// colspan is already expanded into separate one-column entries by the inline expansion in extractTableData, so each cell occupies exactly one column here.
+// maxGridCells bounds the rendering grid (numRows x maxCols) the Markdown renderer allocates:
+// padTableColumns, applyRowspanGrid, and the per-column slices all size off that product,
+// and maxCols can be dominated by synthetic colspan expansion — a 1000-column row against tens of thousands of rows would otherwise allocate gigabytes from a small document. 2^20 cells is over an order of magnitude above the largest realistic HTML table.
 const maxGridCells = 1 << 20
 
 func calculateMaxColumns(tableData [][]CellData) int {
 	maxCols := 0
 	numRows := len(tableData)
 
-	// Fast path: with no rowspan > 1 anywhere, no cell ever shifts right (the
-	// occupied map below never gains an entry), so the grid width is simply
-	// the longest row — the same fact applyRowspanGrid's anyRowspan shortcut
-	// relies on. Skips the occupied slice allocation and the per-cell probe.
+	// Fast path: with no rowspan > 1 anywhere,
+	// no cell ever shifts right (the occupied map below never gains an entry),
+	// so the grid width is simply the longest row — the same fact applyRowspanGrid's anyRowspan shortcut relies on. Skips the occupied slice allocation and the per-cell probe.
 	if !anyRowspan(tableData) {
 		for _, row := range tableData {
 			if len(row) > maxCols {
@@ -178,8 +153,8 @@ func calculateMaxColumns(tableData [][]CellData) int {
 		}
 		return maxCols
 	}
-	// occupied[r] records columns in row r already taken by a rowspan from an
-	// earlier row. Only rows that receive a span get a non-nil map.
+	// occupied[r] records columns in row r already taken by a rowspan from an earlier row.
+	// Only rows that receive a span get a non-nil map.
 	occupied := make([]map[int]bool, numRows)
 	for r := range numRows {
 		occ := occupied[r]
@@ -203,10 +178,9 @@ func calculateMaxColumns(tableData [][]CellData) int {
 			col++
 		}
 	}
-	// Clamp the grid so numRows*maxCols stays bounded (see maxGridCells). The
-	// comparison is written as a division to avoid overflow on hostile inputs.
-	// Cells beyond the clamped width are dropped by the renderer's existing
-	// col >= maxCols guards — the same degradation overlong rows already had.
+	// Clamp the grid so numRows*maxCols stays bounded (see maxGridCells).
+	// The comparison is written as a division to avoid overflow on hostile inputs.
+	// Cells beyond the clamped width are dropped by the renderer's existing col >= maxCols guards — the same degradation overlong rows already had.
 	if maxCols > 1 && numRows > maxGridCells/maxCols {
 		maxCols = max(maxGridCells/numRows, 1)
 	}
@@ -215,23 +189,22 @@ func calculateMaxColumns(tableData [][]CellData) int {
 
 // extractTableAsMarkdown outputs table in Markdown format with alignment.
 func extractTableAsMarkdown(tableData [][]CellData, tb *TrackedBuilder, maxCols int) {
-	// Apply a rowspan grid so a cell with rowspan > 1 keeps its column in the
-	// rows it spans, instead of letting later rows' cells shift left into the
-	// wrong column. Markdown cannot express rowspan, so each spanned position
-	// repeats the originating cell's text (the Pandoc convention). This must
-	// run before alignment calculation, which depends on correct column
-	// positions. The HTML path is unaffected — it emits rowspan as an attribute.
+	// Apply a rowspan grid so a cell with rowspan > 1 keeps its column in the rows it spans,
+	// instead of letting later rows' cells shift left into the wrong column.
+	// Markdown cannot express rowspan,
+	// so each spanned position repeats the originating cell's text (the Pandoc convention).
+	// This must run before alignment calculation, which depends on correct column positions.
+	// The HTML path is unaffected — it emits rowspan as an attribute.
 	tableData = applyRowspanGrid(tableData, maxCols)
 
 	// Pad rows to have consistent column count
 	tableData = padTableColumns(tableData, maxCols)
 
-	// Calculate column properties. Cells are deliberately NOT space-padded to
-	// a common column width: every public consumer runs the walk output
-	// through CleanTextBytes, which collapses runs of spaces, so alignment
-	// padding never reached callers — it only inflated the intermediate
-	// buffer. Column alignment is expressed solely by the separator row's
-	// :--- / ---: markers below.
+	// Calculate column properties. Cells are deliberately NOT space-padded to a common column width:
+	// every public consumer runs the walk output through CleanTextBytes,
+	// which collapses runs of spaces,
+	// so alignment padding never reached callers — it only inflated the intermediate buffer.
+	// Column alignment is expressed solely by the separator row's :--- / ---: markers below.
 	colAligns := calculateColumnAlignments(tableData, maxCols)
 
 	// Filter out columns that are entirely empty expanded cells
@@ -242,10 +215,10 @@ func extractTableAsMarkdown(tableData [][]CellData, tb *TrackedBuilder, maxCols 
 
 	// Render table rows with alignment separator after the first row
 	if len(tableData) > 0 {
-		// Markdown pipe tables require a header row followed by an alignment
-		// separator. When the source table has no <th> cells, there is no real
-		// header: synthesize an empty header row instead of promoting the first
-		// data row, which would otherwise mislabel real data as column headers.
+		// Markdown pipe tables require a header row followed by an alignment separator.
+		// When the source table has no <th> cells, there is no real header:
+		// synthesize an empty header row instead of promoting the first data row,
+		// which would otherwise mislabel real data as column headers.
 		if tableHasHeader(tableData) {
 			// Render first row (header)
 			renderMarkdownRow(tb, tableData[0], newToOldCol)
@@ -255,8 +228,7 @@ func extractTableAsMarkdown(tableData [][]CellData, tb *TrackedBuilder, maxCols 
 				renderMarkdownRow(tb, tableData[i], newToOldCol)
 			}
 		} else {
-			// No <th> anywhere: synthesize an empty header row and render every
-			// real row (including the former first row) as data.
+			// No <th> anywhere: synthesize an empty header row and render every real row (including the former first row) as data.
 			emptyHeader := make([]CellData, maxCols)
 			renderMarkdownRow(tb, emptyHeader, newToOldCol)
 			writeMarkdownSeparator(tb, includedColAligns)
@@ -268,8 +240,7 @@ func extractTableAsMarkdown(tableData [][]CellData, tb *TrackedBuilder, maxCols 
 }
 
 // tableHasHeader reports whether any cell in the table is a <th> header cell.
-// When false, the Markdown renderer must synthesize an empty header row rather
-// than treating the first data row as a header.
+// When false, the Markdown renderer must synthesize an empty header row rather than treating the first data row as a header.
 func tableHasHeader(tableData [][]CellData) bool {
 	for _, row := range tableData {
 		for _, cell := range row {
@@ -426,12 +397,8 @@ func filterArray(arr []string, indices []int) []string {
 	return result
 }
 
-// renderMarkdownRow renders a single table row in Markdown format, one
-// space around each cell and no column-width padding (see
-// extractTableAsMarkdown for why padding was removed). Cell text is written
-// through writeMarkdownCellText so a literal '|' cannot end the cell early
-// and spill into the next column, and a literal '\' cannot escape the
-// following delimiter character.
+// renderMarkdownRow renders a single table row in Markdown format,
+// one space around each cell and no column-width padding (see extractTableAsMarkdown for why padding was removed). Cell text is written through writeMarkdownCellText so a literal '|' cannot end the cell early and spill into the next column, and a literal '\' cannot escape the following delimiter character.
 func renderMarkdownRow(tb *TrackedBuilder, row []CellData, newToOldCol []int) {
 	_, _ = tb.WriteString("| ")
 	for newJ, oldJ := range newToOldCol {
@@ -447,12 +414,12 @@ func renderMarkdownRow(tb *TrackedBuilder, row []CellData, newToOldCol []int) {
 	_, _ = tb.WriteString(" |\n")
 }
 
-// writeMarkdownCellText writes cell text into a Markdown table cell, escaping
-// the characters that are structural in Markdown tables or serve as escape
-// introducers. A literal '|' would prematurely end the cell (and can spill into
-// subsequent columns); a literal '\' would escape the following character. Both
-// are backslash-escaped so the cell content is preserved verbatim. Newlines are
-// replaced with spaces, since a Markdown table row cannot span multiple lines.
+// writeMarkdownCellText writes cell text into a Markdown table cell,
+// escaping the characters that are structural in Markdown tables or serve as escape introducers.
+// A literal '|' would prematurely end the cell (and can spill into subsequent columns);
+// a literal '\' would escape the following character.
+// Both are backslash-escaped so the cell content is preserved verbatim.
+// Newlines are replaced with spaces, since a Markdown table row cannot span multiple lines.
 func writeMarkdownCellText(tb *TrackedBuilder, text string) {
 	for i := 0; i < len(text); i++ {
 		c := text[i]
@@ -515,11 +482,11 @@ func renderHTMLCell(tb *TrackedBuilder, cell CellData) {
 		_, _ = tb.WriteString(`"`)
 	}
 
-	// Write cell content. Escape the text so that characters meaningful in HTML
-	// (<, >, &, ") cannot break the cell's structure or inject markup. This
-	// mirrors the inline image/link path in extract.go, which escapes its HTML
-	// output via htmlstd.EscapeString. The Markdown path escapes via
-	// writeMarkdownCellText (| and \) in renderMarkdownRow.
+	// Write cell content. Escape the text so that characters meaningful in HTML (<, >, &,
+	// ") cannot break the cell's structure or inject markup.
+	// This mirrors the inline image/link path in extract.go,
+	// which escapes its HTML output via htmlstd.EscapeString.
+	// The Markdown path escapes via writeMarkdownCellText (| and \) in renderMarkdownRow.
 	_, _ = tb.WriteString(">")
 	_, _ = tb.WriteString(html.EscapeString(cell.Text))
 	_, _ = tb.WriteString("</")
@@ -546,9 +513,7 @@ func buildCellStyle(cell CellData) string {
 	}
 
 	if cell.Width != "" && !cell.IsExpanded {
-		// cell.Width originates from an HTML width attribute or inline style and
-		// is emitted into a style="..." attribute, so sanitize it to CSS-length
-		// characters to prevent attribute breakout or CSS property injection.
+		// cell.Width originates from an HTML width attribute or inline style and is emitted into a style="..." attribute, so sanitize it to CSS-length characters to prevent attribute breakout or CSS property injection.
 		if w := sanitizeCSSWidth(cell.Width); w != "" {
 			styleParts = append(styleParts, "width:"+w)
 		}
@@ -557,12 +522,10 @@ func buildCellStyle(cell CellData) string {
 	return strings.Join(styleParts, ";")
 }
 
-// sanitizeCSSWidth reduces a width value to the characters permitted in a CSS
-// length (digits, '.', '%', and ASCII letters for units such as px/em/rem).
-// Any '"', ';', ':', '(', ')', or whitespace — which could otherwise break out
-// of the style attribute or inject CSS properties — is dropped. A result of ""
-// means the value was not a recognizable length and the width declaration is
-// omitted entirely.
+// sanitizeCSSWidth reduces a width value to the characters permitted in a CSS length (digits, '.',
+// '%', and ASCII letters for units such as px/em/rem).
+// Any '"', ';', ':', '(', ')',
+// or whitespace — which could otherwise break out of the style attribute or inject CSS properties — is dropped. A result of "" means the value was not a recognizable length and the width declaration is omitted entirely.
 func sanitizeCSSWidth(w string) string {
 	if w == "" {
 		return ""

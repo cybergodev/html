@@ -133,7 +133,7 @@ func main() {
 
 ### 2️⃣ Processor Usage (Recommended for Multiple Extractions)
 
-For repeated extractions, create a Processor — results are cached between calls (package-level functions run on one-shot processors with caching disabled):
+For repeated extractions, create a Processor — results are cached between calls (package-level functions run with caching disabled):
 
 ```go
 package main
@@ -186,11 +186,11 @@ func main() {
 
     // Start from DefaultConfig and customize
     config := html.DefaultConfig()
-    config.PreserveVideos = false       // Skip videos
-    config.PreserveAudios = false       // Skip audio
-    config.InlineImageFormat = "none"   // Options: "none", "markdown", "html", "placeholder"
-    config.InlineLinkFormat = "none"    // Options: "none", "markdown", "html"
-    config.TableFormat = "markdown"     // Options: "markdown", "html"
+    config.PreserveVideos = false            // Skip videos
+    config.PreserveAudios = false            // Skip audio
+    config.InlineImageFormat = "placeholder" // Emit [IMAGE:n] markers in text ("none", "markdown", "html", "placeholder")
+    config.InlineLinkFormat = "markdown"     // Render links as [text](URL) ("none", "markdown", "html")
+    config.TableFormat = "markdown"          // Render tables as Markdown ("markdown", "html")
 
     processor, _ := html.New(config)
     defer processor.Close()
@@ -394,9 +394,8 @@ processor.ResetStatistics()
 ```
 
 > The cache and statistics exist only on a `Processor`. Package-level convenience
-> functions (`html.Extract`, `html.ExtractToMarkdown`, …) run on one-shot
-> processors with caching disabled — create a `Processor` via `New` to use the
-> cache.
+> functions (`html.Extract`, `html.ExtractToMarkdown`, …) run with caching
+> disabled — create a `Processor` via `New` to use the cache.
 
 ---
 
@@ -451,9 +450,9 @@ html.ReadPage(htmlBytes []byte, cfg ...Config) (*ReadResult, error)
 html.ReadPageFromFile(filePath string, cfg ...Config) (*ReadResult, error)
 html.ReadPageWithContext(ctx context.Context, htmlBytes []byte, cfg ...Config) (*ReadResult, error)
 html.ReadPageFromFileWithContext(ctx context.Context, filePath string, cfg ...Config) (*ReadResult, error)
-html.ReadPageToMarkdown(htmlBytes []byte, cfg ...Config) (string, error)          // with links
-html.ReadPageToMarkdownText(htmlBytes []byte, cfg ...Config) (string, error)      // without links
-html.ReadPageFromFileToMarkdown(filePath string, cfg ...Config) (string, error)   // with links
+html.ReadPageToMarkdown(htmlBytes []byte, cfg ...Config) (string, error)            // with links
+html.ReadPageToMarkdownText(htmlBytes []byte, cfg ...Config) (string, error)        // without links
+html.ReadPageFromFileToMarkdown(filePath string, cfg ...Config) (string, error)     // with links
 html.ReadPageFromFileToMarkdownText(filePath string, cfg ...Config) (string, error) // without links
 html.ReadPageToMarkdownWithContext(ctx context.Context, htmlBytes []byte, cfg ...Config) (string, error)
 html.ReadPageToMarkdownTextWithContext(ctx context.Context, htmlBytes []byte, cfg ...Config) (string, error)
@@ -660,6 +659,7 @@ type Config struct {
     MaxCacheEntries   int           // Maximum cache entries (default: 2000, 0=disabled)
     CacheTTL          time.Duration // Cache time-to-live (default: 1 hour)
     CacheCleanup      time.Duration // Background cleanup interval (default: 5 min)
+    MaxCacheMemoryBytes int64       // Byte budget for total cached-result size (default: 128MB, 0=no budget)
     WorkerPoolSize    int           // Concurrent workers for batch (default: 4)
     ProcessingTimeout time.Duration // Max processing time (default: 30s, 0=no timeout)
 
@@ -668,14 +668,15 @@ type Config struct {
     MaxDepth           int         // Max HTML nesting depth (default: 500)
     AllowedBaseDir     string      // Restrict file reads to this directory (default: empty = unrestricted)
     Audit              AuditConfig // Security audit logging
+    SecurePoolClear    bool        // Zero pooled scratch buffers between documents (default: false; High Security: true)
 
     // === Content Extraction ===
     ExtractArticle  bool // Enable article detection (default: true)
     ExtractMetadata bool // Collect author/published/description/site name/canonical URL metadata (default: true)
     PreserveImages  bool // Extract images (default: true)
-    PreserveLinks  bool // Extract links (default: true)
-    PreserveVideos bool // Extract videos (default: true)
-    PreserveAudios bool // Extract audios (default: true)
+    PreserveLinks   bool // Extract links (default: true)
+    PreserveVideos  bool // Extract videos (default: true)
+    PreserveAudios  bool // Extract audios (default: true)
 
     // === Output Formats ===
     InlineImageFormat string // "none", "markdown", "html", "placeholder"
@@ -709,6 +710,7 @@ type Config struct {
 | `MaxInputSize` | 1 – 50 MB |
 | `MaxCacheEntries` | 0 – 100,000 (0 = disabled) |
 | `CacheTTL`, `CacheCleanup` | ≥ 0 |
+| `MaxCacheMemoryBytes` | 0 – 1 GiB (0 = no byte budget) |
 | `WorkerPoolSize` | 1 – 256 |
 | `MaxDepth` | 1 – 500 |
 | `ProcessingTimeout` | ≥ 0 (0 = no timeout) |
@@ -723,10 +725,12 @@ type Config struct {
 | MaxCacheEntries | 2000 | 500 |
 | CacheTTL | 1 hour | 30 min |
 | CacheCleanup | 5 min | 1 min |
+| MaxCacheMemoryBytes | 128 MB | 16 MB |
 | WorkerPoolSize | 4 | 2 |
 | ProcessingTimeout | 30s | 10s |
 | MaxDepth | 500 | 100 |
 | Audit | Disabled | Enabled |
+| SecurePoolClear | false | true |
 
 > **Large-document workloads**: `ProcessingTimeout` is a wall-clock deadline, not CPU time. If you intentionally process very large documents (tens of thousands of nodes) under CPU pressure — batch pipelines, container CPU limits, race-instrumented test builds — legitimate work can outlast the 30s default and surface as `ErrProcessingTimeout`. Size the value to your largest expected document, or set `0` to disable the watchdog when input size is already bounded by `MaxInputSize`.
 
@@ -746,6 +750,7 @@ type Config struct {
 - **Timeout Protection**: `ProcessingTimeout` prevents hanging
 - **Path Traversal Protection**: `ExtractFromFile` validates file paths
 - **Base Directory Lock**: `AllowedBaseDir` confines file reads to a trusted directory
+- **Pool Scratch Clearing**: `SecurePoolClear` zeroes pooled document buffers before reuse (enabled by `HighSecurityConfig`)
 
 ### Data URL Security
 - **Allowed**: `data:image/{gif,jpeg,jpg,png,webp,bmp,x-icon,vnd.microsoft.icon,avif,apng}`, `data:font/{woff,woff2,ttf,otf}`, `data:application/pdf` (and `application/font-woff`, `application/font-woff2` aliases)
@@ -837,7 +842,7 @@ go run ./examples/01_quick_start/
 
 ## 🔄 Compatibility
 
-This library uses `golang.org/x/net/html` internally but does **not** re-export its types or functions. It is not a drop-in replacement for `golang.org/x/net/html`. Instead, it provides a higher-level API focused on content extraction.
+This library uses `golang.org/x/net/html` internally but does **not** re-export its types or functions. It is not a drop-in replacement for `golang.org/x/net/html`. Instead, it provides a higher-level API focused on content extraction. See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the complete API and behavior reference.
 
 ```go
 import "github.com/cybergodev/html"
@@ -991,6 +996,8 @@ if err != nil {
         // File doesn't exist
     case errors.Is(err, html.ErrInvalidFilePath):
         // Invalid file path
+    case errors.Is(err, html.ErrNotRegularFile):
+        // Not a regular file (FIFO/device/socket rejected before open)
     case errors.Is(err, html.ErrProcessorClosed):
         // Processor was closed
     case errors.Is(err, html.ErrInvalidConfig):
@@ -1002,7 +1009,7 @@ if err != nil {
     case errors.Is(err, html.ErrBatchTooLarge):
         // Batch exceeds 10,000 items
     case errors.Is(err, html.ErrTooManyConcurrentOps):
-        // Too many concurrent one-shot (package-level) operations
+        // Too many concurrently active timeout watchdogs (any timed extraction)
     }
 }
 ```
@@ -1013,7 +1020,7 @@ For more context, match the typed errors with `errors.As()`:
 - `*InputError` — rejected input; fields `Op`, `Size`, `MaxSize`
 - `*ConfigError` — invalid configuration; fields `Field`, `Value`, `Message`
 
-Each unwraps to its sentinel error, so the `errors.Is` checks above keep working.
+`*InputError` and `*ConfigError` always unwrap to their sentinel (`ErrInputTooLarge` / `ErrInvalidConfig`); `*FileError` unwraps to `ErrFileNotFound` / `ErrInvalidFilePath` for not-found and path-traversal rejections, to `ErrNotRegularFile` for non-regular files, and to the underlying `os` error otherwise — so the `errors.Is` checks above hold for the cases they describe.
 
 ---
 

@@ -9,6 +9,7 @@ package internal
 // non-ld+json scripts leaving fields empty.
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -150,4 +151,88 @@ func TestScriptTextLimits(t *testing.T) {
 	if !strings.Contains(scriptText(script, 100), "abcdefghij") {
 		t.Error("comment child was not skipped")
 	}
+}
+
+// TestMetaPropertyPredicates table-drives the exported meta-property
+// predicates sharing isMetaProperty: matching is case-insensitive and
+// whitespace-trimming on both sides. IsCanonicalProperty exists for links.go's
+// base-URL inference only — CollectMetadata deliberately does not treat it as
+// a CanonicalURL source — so this is the pin for that narrow contract.
+func TestMetaPropertyPredicates(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		val              string
+		ogURL, canonical bool
+	}{
+		{"og:url", true, false},
+		{" OG:URL ", true, false},
+		{"canonical", false, true},
+		{"Canonical", false, true},
+		{" canonical ", false, true},
+		{"canonical-x", false, false},
+		{"", false, false},
+	}
+	for _, tt := range tests {
+		if got := IsOgURLProperty(tt.val); got != tt.ogURL {
+			t.Errorf("IsOgURLProperty(%q) = %v, want %v", tt.val, got, tt.ogURL)
+		}
+		if got := IsCanonicalProperty(tt.val); got != tt.canonical {
+			t.Errorf("IsCanonicalProperty(%q) = %v, want %v", tt.val, got, tt.canonical)
+		}
+	}
+}
+
+// ---- Direct guards: malformed JSON-LD and author shapes ----
+
+// TestMetadataParseGuards drives parseLDBlock and authorFromJSON across the
+// malformed shapes the collection paths pass through: whitespace-only
+// blocks, JSON that is neither object nor array, and arrays of unnameable
+// items.
+func TestMetadataParseGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("parseLDBlock malformed and empty shapes", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name  string
+			block string
+			want  int // node count, -1 for nil
+		}{
+			{"empty", "", -1},
+			{"whitespace only", "   \n\t ", -1},
+			{"malformed array", `[{"name": "x",}`, -1},
+			{"malformed object", `{"name": "x"`, -1},
+			{"valid object", `{"name": "Ada"}`, 1},
+			{"valid array flattens", `[{"name":"A"},{"name":"B"}]`, 2},
+		}
+		for _, tt := range tests {
+			nodes := parseLDBlock(tt.block)
+			if tt.want == -1 {
+				if nodes != nil {
+					t.Errorf("%s: parseLDBlock(%q) = %+v, want nil", tt.name, tt.block, nodes)
+				}
+				continue
+			}
+			if len(nodes) != tt.want {
+				t.Errorf("%s: parseLDBlock(%q) = %d nodes, want %d", tt.name, tt.block, len(nodes), tt.want)
+			}
+		}
+	})
+
+	t.Run("authorFromJSON non-container shapes", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []json.RawMessage{
+			json.RawMessage(`42`),
+			json.RawMessage(`null`),
+			json.RawMessage(`true`),
+			json.RawMessage(`[]`),             // array with no nameable items
+			json.RawMessage(`[{"nope": 1}]`),  // items without names
+			json.RawMessage(`{"name": "  "}`), // blank name
+		} {
+			if got := authorFromJSON(raw); got != "" {
+				t.Errorf("authorFromJSON(%s) = %q, want empty", raw, got)
+			}
+		}
+	})
 }

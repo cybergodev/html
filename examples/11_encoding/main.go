@@ -1,3 +1,4 @@
+// Package main demonstrates extraction of non-UTF-8 documents via encoding detection.
 package main
 
 import (
@@ -10,13 +11,9 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
-// This example demonstrates automatic character-encoding detection and the
-// explicit Config.Encoding override. The library detects the declared charset
-// and converts to UTF-8 before extraction, so titles and body text come back
-// correctly decoded regardless of the source encoding.
+// This example demonstrates automatic character-encoding detection and the explicit Config.Encoding override. The library detects the declared charset and converts to UTF-8 before extraction, so titles and body text come back correctly decoded regardless of the source encoding.
 //
-// The non-UTF-8 fixtures below are built with golang.org/x/text — already a
-// dependency of this library — so the example needs no extra modules.
+// The non-UTF-8 fixtures below are built with golang.org/x/text — already a dependency of this library — so the example needs no extra modules.
 func main() {
 	fmt.Println("=== Character Encoding ===")
 	fmt.Println()
@@ -64,8 +61,8 @@ func main() {
 	fmt.Println("2. Explicit override (Config.Encoding)")
 	fmt.Println("---------------------------------------")
 
-	// When the document omits (or has a wrong) charset declaration, force the
-	// encoding via Config.Encoding. This takes precedence over auto-detection.
+	// When the document omits (or has a wrong) charset declaration,
+	// force the encoding via Config.Encoding. This takes precedence over auto-detection.
 	noMetaUTF8 := `<html><head><title>测试</title></head><body><article><h1>测试</h1><p>你好世界</p></article></body></html>`
 	noMetaGBK, err := simplifiedchinese.GBK.NewEncoder().Bytes([]byte(noMetaUTF8))
 	if err != nil {
@@ -91,9 +88,7 @@ func main() {
 	fmt.Println("  GBK, Big5, Shift_JIS, EUC-JP, ISO-2022-JP, EUC-KR")
 	fmt.Println()
 
-	// ============================================================
-	// Summary
-	// ============================================================
+	// ============================================================ Summary ============================================================
 	fmt.Println("=== Summary ===")
 	fmt.Println("• Declare charset via <meta charset> for reliable auto-detection")
 	fmt.Println("• Force an encoding with Config.Encoding when the declaration is missing or wrong")

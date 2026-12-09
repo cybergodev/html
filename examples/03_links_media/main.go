@@ -1,3 +1,4 @@
+// Package main demonstrates link and media extraction with ExtractAllLinks.
 package main
 
 import (
@@ -22,6 +23,7 @@ func main() {
 			<head>
 				<base href="https://example.com/blog/">
 				<link rel="stylesheet" href="/assets/style.css">
+				<link rel="icon" href="/favicon.ico">
 			</head>
 			<body>
 				<nav>
@@ -50,9 +52,8 @@ func main() {
 	}
 	defer func() { _ = processor.Close() }()
 
-	// ============================================================
-	// PART 1: Link extraction with URL resolution
-	// ============================================================
+	// ============================================================ PART 1:
+	// Link extraction with URL resolution ============================================================
 	fmt.Println("Part 1: Link Extraction")
 	fmt.Println("-----------------------")
 
@@ -63,15 +64,17 @@ func main() {
 
 	fmt.Printf("Found %d links:\n", len(links))
 
-	// Categorize links
+	// Categorize links (results are sorted by URL, so the order is stable)
 	for _, link := range links {
 		icon := "•"
 		switch link.Type {
 		case "css":
 			icon = "🎨"
+		case "icon":
+			icon = "⭐"
 		case "link":
-			// Distinguish external links (https and not our base host)
-			// from internal ones; otherwise the external case below never fires.
+			// Distinguish external links (https and not our base host) from internal ones;
+			// otherwise the external case below never fires.
 			if strings.HasPrefix(link.URL, "https://") && !strings.Contains(link.URL, "example.com") {
 				icon = "🔗"
 			} else {
@@ -81,17 +84,13 @@ func main() {
 		fmt.Printf("  %s %s [%s]\n", icon, link.URL, link.Type)
 	}
 
-	// ============================================================
-	// PART 2: Content links from the extracted article (Result.Links)
+	// ============================================================ PART 2:
+	// Content links from the extracted article (Result.Links)
 	// ============================================================
 	fmt.Println("\nPart 2: Content Links (Result.Links)")
 	fmt.Println("------------------------------------")
 
-	// Result.Links lists the <a> elements of the SELECTED content (the
-	// <article> — the nav above is excluded) in document order, each with its
-	// Position. Fragment-only hrefs ("#top") and unsafe schemes (javascript:)
-	// are page-internal or unsafe navigation and produce no LinkInfo — the
-	// same rule ExtractAllLinks applies in Part 1.
+	// Result.Links lists the <a> elements of the SELECTED content (the <article> — the nav above is excluded) in document order, each with its Position. Fragment-only hrefs ("#top") and unsafe schemes (javascript:) are page-internal or unsafe navigation and produce no LinkInfo — the same rule ExtractAllLinks applies in Part 1.
 	result, _ := processor.Extract([]byte(htmlContent))
 	fmt.Printf("Found %d content links (article only, nav excluded):\n", len(result.Links))
 	for _, l := range result.Links {
@@ -99,15 +98,13 @@ func main() {
 			l.Position, l.Text, l.URL, l.IsExternal, l.IsNoFollow)
 	}
 
-	// ============================================================
-	// PART 3: URL resolution with an explicit BaseURL
-	// ============================================================
+	// ============================================================ PART 3:
+	// URL resolution with an explicit BaseURL ============================================================
 	fmt.Println("\nPart 3: URL Resolution (BaseURL)")
 	fmt.Println("--------------------------------")
 
-	// The fixture above carried its own <base> tag. A fetched page usually has
-	// none — set BaseURL to the page's URL and relative references resolve
-	// against it (ResolveRelativeURLs defaults to true).
+	// The fixture above carried its own <base> tag.
+	// A fetched page usually has none — set BaseURL to the page's URL and relative references resolve against it (ResolveRelativeURLs defaults to true).
 	noBaseHTML := `<html><body>
 		<a href="tutorial.html">Tutorial</a>
 		<img src="img/hero.jpg">
@@ -131,50 +128,40 @@ func main() {
 		fmt.Printf("  %s [%s]\n", l.URL, l.Type)
 	}
 
-	// ============================================================
-	// PART 4: Filter links by type using custom config
-	// ============================================================
+	// ============================================================ PART 4:
+	// Filter links by type using custom config ============================================================
 	fmt.Println("\nPart 4: Filter Links by Type")
 	fmt.Println("----------------------------")
 
-	filterCfg := html.DefaultConfig()
-	filterCfg.IncludeCSS = false
-	filterCfg.IncludeJS = false
-	filterProcessor, err := html.New(filterCfg)
-	if err != nil {
-		log.Fatal(err)
+	// Mind the external/internal split: "external" means ABSOLUTE http/https,
+	// NOT "different domain than BaseURL".
+	// IncludeExternalLinks=false drops every absolute link regardless of host (golang.org and partner.example.org); IncludeContentLinks=false drops only the RELATIVE <a> links — each gate owns half of the <a> set.
+	scenarios := []struct {
+		label string
+		set   func(*html.Config)
+	}{
+		{"no CSS/JS", func(c *html.Config) { c.IncludeCSS = false; c.IncludeJS = false }},
+		{"no external (absolute) links", func(c *html.Config) { c.IncludeExternalLinks = false }},
+		{"no internal (relative) <a> links", func(c *html.Config) { c.IncludeContentLinks = false }},
+		{"no media URLs (img/video/audio)", func(c *html.Config) {
+			c.IncludeImages = false
+			c.IncludeVideos = false
+			c.IncludeAudios = false
+		}},
+		{"no icons", func(c *html.Config) { c.IncludeIcons = false }},
 	}
-	defer func() { _ = filterProcessor.Close() }()
 
-	filteredLinks, _ := filterProcessor.ExtractAllLinks([]byte(htmlContent))
-	fmt.Printf("Content links only (CSS/JS excluded): %d\n", len(filteredLinks))
-
-	// Internal links only. Mind the semantics: IncludeExternalLinks=false
-	// drops every ABSOLUTE link regardless of host ("external" means
-	// absolute http/https, NOT "different domain than BaseURL"); relative
-	// references survive. The fixture's absolute links — golang.org and
-	// partner.example.org — disappear from the result.
-	internalCfg := html.DefaultConfig()
-	internalCfg.IncludeExternalLinks = false
-	internalProcessor, err := html.New(internalCfg)
-	if err != nil {
-		log.Fatal(err)
+	unfiltered, _ := html.ExtractAllLinks([]byte(htmlContent))
+	fmt.Printf("  %-32s: %d\n", "unfiltered", len(unfiltered))
+	for _, s := range scenarios {
+		cfg := html.DefaultConfig()
+		s.set(&cfg)
+		filtered, _ := html.ExtractAllLinks([]byte(htmlContent), cfg)
+		fmt.Printf("  %-32s: %d\n", s.label, len(filtered))
 	}
-	defer func() { _ = internalProcessor.Close() }()
 
-	internalLinks, _ := internalProcessor.ExtractAllLinks([]byte(htmlContent))
-	hasExternal := false
-	for _, l := range internalLinks {
-		if strings.Contains(l.URL, "golang.org") {
-			hasExternal = true
-		}
-	}
-	fmt.Printf("Internal links only (external excluded): %d (golang.org present: %v)\n",
-		len(internalLinks), hasExternal)
-
-	// ============================================================
-	// PART 5: Image extraction
-	// ============================================================
+	// ============================================================ PART 5:
+	// Image extraction ============================================================
 	fmt.Println("\nPart 5: Image Extraction")
 	fmt.Println("------------------------")
 
@@ -182,14 +169,13 @@ func main() {
 	for i, img := range result.Images {
 		fmt.Printf("  %d. %s\n", i+1, img.URL)
 		fmt.Printf("     Alt: %q, Size: %sx%s\n", img.Alt, img.Width, img.Height)
-		if img.Alt == "" {
+		if strings.TrimSpace(img.Alt) == "" {
 			fmt.Printf("     ⚠ Missing alt text (bad for accessibility)\n")
 		}
 	}
 
-	// ============================================================
-	// PART 6: Video extraction
-	// ============================================================
+	// ============================================================ PART 6:
+	// Video extraction ============================================================
 	fmt.Println("\nPart 6: Video Extraction")
 	fmt.Println("------------------------")
 
@@ -206,9 +192,8 @@ func main() {
 		}
 	}
 
-	// ============================================================
-	// PART 7: Audio extraction
-	// ============================================================
+	// ============================================================ PART 7:
+	// Audio extraction ============================================================
 	fmt.Println("\nPart 7: Audio Extraction")
 	fmt.Println("------------------------")
 
@@ -222,9 +207,8 @@ func main() {
 		fmt.Printf("     Type: %s\n", audType)
 	}
 
-	// ============================================================
-	// PART 8: Selective media extraction
-	// ============================================================
+	// ============================================================ PART 8:
+	// Selective media extraction ============================================================
 	fmt.Println("\nPart 8: Selective Media Extraction")
 	fmt.Println("----------------------------------")
 
@@ -255,9 +239,7 @@ func main() {
 	fmt.Printf("Media only: %d images, %d videos, %d audio\n",
 		len(mediaResult.Images), len(mediaResult.Videos), len(mediaResult.Audios))
 
-	// ============================================================
-	// Summary
-	// ============================================================
+	// ============================================================ Summary ============================================================
 	fmt.Println("\n=== Quick Reference ===")
 	fmt.Println("Two link views:")
 	fmt.Println("  ExtractAllLinks → every resource on the whole page (LinkResource)")

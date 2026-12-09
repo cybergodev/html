@@ -1,7 +1,9 @@
 package internal
 
 import (
+	"context"
 	"fmt"
+	"math/rand"
 	"strconv"
 	"strings"
 	"testing"
@@ -15,7 +17,6 @@ func TestScoreContentNode(t *testing.T) {
 	tests := []struct {
 		name      string
 		html      string
-		wantScore int
 		checkFunc func(int) bool
 	}{
 		{
@@ -275,6 +276,19 @@ func TestCalculateContentDensity(t *testing.T) {
 			html:      `<p>text only</p>`,
 			checkFunc: func(d float64) bool { return d > 0 },
 		},
+		// NBSP rows merged from helpers_test.go's
+		// TestCalculateContentDensityWithNbsp: the density calculation must
+		// treat NBSP-separated text as real content, not tag noise.
+		{
+			name:      "pure text with nbsp",
+			html:      `<p>Hello&nbsp;World</p>`,
+			checkFunc: func(d float64) bool { return d >= 0.2 },
+		},
+		{
+			name:      "text with tags and nbsp",
+			html:      `<div><p>Hello&nbsp;World</p><p>Test&nbsp;Content</p></div>`,
+			checkFunc: func(d float64) bool { return d >= 0.3 },
+		},
 	}
 
 	for _, tt := range tests {
@@ -377,6 +391,96 @@ func TestCountSentenceTerminators(t *testing.T) {
 				t.Errorf("countSentenceTerminators(%q) = %d, want %d", tc.text, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestCountTextSignalsMatchesReference locks the fused countTextSignals scan to
+// its reference computations: strings.Count for the two comma forms and
+// countSentenceTerminators for the sentence tally (the digit tally has no
+// remaining standalone reference and is compared against a direct inline byte
+// count). The case list covers truncated multi-byte sequences at both ends,
+// lead bytes whose continuation does not form a counted character, and
+// deterministic pseudo-random byte strings over the relevant alphabet — the
+// boundary shapes where a fused scan most plausibly diverges from the
+// per-signal originals.
+func TestCountTextSignalsMatchesReference(t *testing.T) {
+	t.Parallel()
+
+	fixed := []string{
+		"",
+		"plain text",
+		"a,b.c!d?e",
+		"，，。。！！？？",
+		"trailing，",
+		"trailing。",
+		"mixed 中文，with, punctuation。and! digits 123？",
+		// Lead bytes with a non-counting continuation (E3 80 81 is "、" — not
+		// a terminator; EF BC 85 is "％" — not comma/terminator).
+		"，、。％，！",
+		// Truncated sequences: the third continuation byte missing.
+		"\xE3\x80",
+		"\xEF\xBC",
+		"\xE3",
+		"\xEF",
+		// Lone continuation bytes.
+		"\x80\x82\xBC\x81",
+		// Terminator spanning to the last byte.
+		"x\xEF\xBC\x81",
+		"。\xE3\x80\x82",
+		// Fullwidth comma at the very end must be counted (strings.Count
+		// semantics), and a truncated "，" must not.
+		"末尾全角逗号，",
+		"\xEF\xBC\x8C",
+		// Lead bytes whose sentence-scan blind spot swallows the following
+		// fullwidth sequence: the comma stream must still count the "，"
+		// (strings.Count has no blind spots) while the sentence stream must
+		// not count a swallowed "！"/"？".
+		"\xE3\xEF\xBC\x8C",
+		"\xE3\xEF\xBC\x81",
+		"\xE3\xEF\xBC\x9F",
+		"\xEF\xEF\xBC\x8C",
+		"\xEF\xE3\x80\x82",
+		"\xE3\x80\x82\xEF\xBC\x8C",
+		"\xE3\xEF\xBC\x8C\xE3\x80\x82",
+		"\xEF\xBC\x8C\xE3\xEF\xBC\x8C",
+		// Digits and ASCII commas inside a lead's blind spot.
+		"\xE3,\xE3 9\xEF,\xEF1",
+	}
+	// Deterministic pseudo-random strings assembled from fragments: whole
+	// counted characters, their individual UTF-8 bytes, lead/continuation
+	// pairs, and filler. Fragment composition aligns pathological byte
+	// patterns (a lead immediately followed by another fullwidth sequence)
+	// orders of magnitude more often than single-byte sampling does.
+	fragments := []string{
+		"，", "。", "！", "？", ",", ".", "!", "?", "0", "9", "a", " ",
+		"\xE3", "\xEF", "\xBC", "\x80", "\x82", "\x8C", "\x81", "\x9F",
+		"\x85", "\xB0", "\x01",
+		"\xE3\x80", "\xEF\xBC", "\xBC\x8C", "\xE3\xEF", "\xEF\xE3",
+		"\xE3\x80\x82", "\xEF\xBC\x8C", "\xEF\xBC\x81",
+	}
+	rng := rand.New(rand.NewSource(20261209))
+	for range 2000 {
+		var sb strings.Builder
+		for range rng.Intn(10) {
+			sb.WriteString(fragments[rng.Intn(len(fragments))])
+		}
+		fixed = append(fixed, sb.String())
+	}
+
+	for _, text := range fixed {
+		wantComma := strings.Count(text, ",") + strings.Count(text, "，")
+		wantSentence := countSentenceTerminators(text)
+		wantDigit := 0
+		for i := 0; i < len(text); i++ {
+			if text[i] >= '0' && text[i] <= '9' {
+				wantDigit++
+			}
+		}
+		gotComma, gotSentence, gotDigit := countTextSignals(text)
+		if gotComma != wantComma || gotSentence != wantSentence || gotDigit != wantDigit {
+			t.Errorf("countTextSignals(%q) = (%d, %d, %d), want (%d, %d, %d)",
+				text, gotComma, gotSentence, gotDigit, wantComma, wantSentence, wantDigit)
+		}
 	}
 }
 
@@ -1233,87 +1337,6 @@ func TestNewDefaultScorerWithConfig(t *testing.T) {
 	})
 }
 
-func TestDefaultScorerScore(t *testing.T) {
-	t.Parallel()
-
-	t.Run("nil node returns 0", func(t *testing.T) {
-		scorer := NewDefaultScorer()
-		score := scorer.Score(nil)
-		if score != 0 {
-			t.Errorf("Score(nil) = %d, want 0", score)
-		}
-	})
-
-	t.Run("text node returns 0", func(t *testing.T) {
-		scorer := NewDefaultScorer()
-		textNode := &html.Node{
-			Type: html.TextNode,
-			Data: "text",
-		}
-		score := scorer.Score(textNode)
-		if score != 0 {
-			t.Errorf("Score(textNode) = %d, want 0", score)
-		}
-	})
-
-	t.Run("non-content element returns 0", func(t *testing.T) {
-		scorer := NewDefaultScorer()
-		doc, _ := html.Parse(strings.NewReader(`<script>code</script>`))
-
-		var scriptNode *html.Node
-		WalkNodes(doc, func(n *html.Node) bool {
-			if n.Type == html.ElementNode && n.Data == "script" {
-				scriptNode = n
-				return false
-			}
-			return true
-		})
-
-		score := scorer.Score(scriptNode)
-		if score != 0 {
-			t.Errorf("Score(script) = %d, want 0", score)
-		}
-	})
-
-	t.Run("paragraph returns 0", func(t *testing.T) {
-		scorer := NewDefaultScorer()
-		doc, _ := html.Parse(strings.NewReader(`<p>text</p>`))
-
-		var pNode *html.Node
-		WalkNodes(doc, func(n *html.Node) bool {
-			if n.Type == html.ElementNode && n.Data == "p" {
-				pNode = n
-				return false
-			}
-			return true
-		})
-
-		score := scorer.Score(pNode)
-		if score != 0 {
-			t.Errorf("Score(p) = %d, want 0", score)
-		}
-	})
-
-	t.Run("article with content has positive score", func(t *testing.T) {
-		scorer := NewDefaultScorer()
-		doc, _ := html.Parse(strings.NewReader(`<article><p>Content paragraph with text.</p></article>`))
-
-		var articleNode *html.Node
-		WalkNodes(doc, func(n *html.Node) bool {
-			if n.Type == html.ElementNode && n.Data == "article" {
-				articleNode = n
-				return false
-			}
-			return true
-		})
-
-		score := scorer.Score(articleNode)
-		if score <= 0 {
-			t.Errorf("Score(article with content) = %d, want > 0", score)
-		}
-	})
-}
-
 func TestScoringConfigDefaults(t *testing.T) {
 	t.Parallel()
 
@@ -1636,7 +1659,7 @@ func TestScoreArticleCandidatesMatchesNaiveLoop(t *testing.T) {
 				return true
 			})
 
-			fast := ds.ScoreArticleCandidates(doc)
+			fast := ds.ScoreArticleCandidates(context.Background(), doc)
 
 			if len(naive) != len(fast) {
 				// Report the differing nodes to make a regression actionable.
@@ -1747,7 +1770,7 @@ func BenchmarkArticleScoring_Fast(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		_ = ds.ScoreArticleCandidates(doc)
+		_ = ds.ScoreArticleCandidates(context.Background(), doc)
 	}
 }
 
@@ -1775,7 +1798,7 @@ func TestFindBestArticleNode(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := parseMetricsDoc(t, tc.markup)
-			best := ds.FindBestArticleNode(doc)
+			best := ds.FindBestArticleNode(context.Background(), doc)
 			if tc.wantNil {
 				if best != nil {
 					t.Fatalf("FindBestArticleNode = <%s>, want nil", best.Data)
@@ -1787,7 +1810,7 @@ func TestFindBestArticleNode(t *testing.T) {
 			}
 
 			// Agree with the map path on the winner, and on the winner's score.
-			cands := ds.ScoreArticleCandidates(doc)
+			cands := ds.ScoreArticleCandidates(context.Background(), doc)
 			maxScore := 0
 			var winners []*html.Node
 			for n, sc := range cands {
@@ -1891,7 +1914,7 @@ func TestFindListingContainer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseHTML: %v", err)
 	}
-	if got := FindListingContainer(doc); got == nil {
+	if got := FindListingContainer(context.Background(), doc); got == nil {
 		t.Fatal("FindListingContainer = nil for a 3-card link-dense feed")
 	}
 }
@@ -1907,7 +1930,7 @@ func TestFindListingContainerRejectsChromeWrapper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseHTML: %v", err)
 	}
-	if got := FindListingContainer(doc); got != nil {
+	if got := FindListingContainer(context.Background(), doc); got != nil {
 		t.Fatalf("FindListingContainer returned a removal-marked wrapper (%v), want nil", got)
 	}
 }
@@ -1922,7 +1945,7 @@ func TestFindListingContainerNeedsThreeArticles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseHTML: %v", err)
 	}
-	if got := FindListingContainer(doc); got != nil {
+	if got := FindListingContainer(context.Background(), doc); got != nil {
 		t.Fatalf("FindListingContainer returned a container for 2 cards, want nil (minimum 3)")
 	}
 }
@@ -2004,7 +2027,7 @@ func TestClimbToContentWrapperGuards(t *testing.T) {
 		// The sibling holds far more text than best, so best does not carry
 		// at least half the parent's text.
 		doc, err := parseHTML(`<body><div class="wrap"><div class="prose"><p>tiny</p></div><div><p>` +
-			repeatWord("rival ", 300) + `</p></div></div></body>`)
+			strings.Repeat("rival ", 300) + `</p></div></div></body>`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2017,7 +2040,7 @@ func TestClimbToContentWrapperGuards(t *testing.T) {
 	t.Run("score regression stops the climb", func(t *testing.T) {
 		t.Parallel()
 		// A bestScore no ancestor can match (1<<30) must stop the first step.
-		doc, err := parseHTML(`<body><div class="wrap"><div class="prose"><p>` + repeatWord("body ", 60) + `</p></div></div></body>`)
+		doc, err := parseHTML(`<body><div class="wrap"><div class="prose"><p>` + strings.Repeat("body ", 60) + `</p></div></div></body>`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2031,7 +2054,7 @@ func TestClimbToContentWrapperGuards(t *testing.T) {
 		t.Parallel()
 		// bestScore of 1 is matched by the wrapper (positive "post" class,
 		// prose content), and best holds most of the parent's text.
-		doc, err := parseHTML(`<body><div class="post"><div class="prose"><p>` + repeatWord("body ", 60) + `</p></div><p>tail</p></div></body>`)
+		doc, err := parseHTML(`<body><div class="post"><div class="prose"><p>` + strings.Repeat("body ", 60) + `</p></div><p>tail</p></div></body>`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2046,15 +2069,6 @@ func TestClimbToContentWrapperGuards(t *testing.T) {
 			t.Errorf("climb = %s, want the dominating wrapper .post (score gate should pass)", gotData)
 		}
 	})
-}
-
-// repeatWord builds s repeated n times (test-local convenience for long text).
-func repeatWord(s string, n int) string {
-	var b strings.Builder
-	for range n {
-		b.WriteString(s)
-	}
-	return b.String()
 }
 
 // TestAsciiTrimSpaceLower pins the single-pass trim+lowercase helper,
@@ -2101,4 +2115,203 @@ func TestGetTagScoreDegenerateReceivers(t *testing.T) {
 	if got := NewDefaultScorer().getTagScore("definitely-not-a-real-tag"); got != 0 {
 		t.Errorf("unknown tag score = %d, want 0", got)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Scoring benchmarks (folded in from the former scoring_bench_test.go)
+// ---------------------------------------------------------------------------
+
+// benchClassHeavyHTML is the class/id-dense shape ShouldRemove sees on
+// real-world CMS output: every element carries multi-token class values that
+// force the fold + hidden-token + removal-pattern scans.
+var benchClassHeavyHTML = `<div class="site-header header-wrapper" id="page-header">` +
+	`<nav class="main-navigation nav-menu"><ul class="menu-list">` +
+	strings.Repeat(`<li class="menu-item item-a"><a class="nav-link" href="/n">Nav</a></li>`, 40) +
+	`</ul></nav></div>` +
+	`<main class="content-area main-content" role="main">` +
+	strings.Repeat(`<section class="section-block"><h2 class="section-title">H</h2>`+
+		`<div class="text-wrapper prose"><p class="paragraph text-body">Body text, with commas, and more.</p></div></section>`, 60) +
+	`</main>` +
+	`<footer class="site-footer footer-bottom"><p class="copyright">© 2026</p></footer>`
+
+// benchElements parses doc and returns its element nodes in document order.
+func benchElements(b *testing.B, doc string) []*html.Node {
+	b.Helper()
+	parsed, err := html.Parse(strings.NewReader(doc))
+	if err != nil {
+		b.Fatal(err)
+	}
+	var elems []*html.Node
+	WalkNodes(parsed, func(n *html.Node) bool {
+		if n.Type == html.ElementNode {
+			elems = append(elems, n)
+		}
+		return true
+	})
+	return elems
+}
+
+// BenchmarkShouldRemoveClassHeavy measures the removal decision the scoring
+// fold and content cleaning make once per element on every extraction. The
+// class-heavy shape is the worst case for the class/id scanning path.
+func BenchmarkShouldRemoveClassHeavy(b *testing.B) {
+	s := getDefaultScorer()
+	elems := benchElements(b, benchClassHeavyHTML)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		remove := false
+		for _, e := range elems {
+			if s.ShouldRemove(e) {
+				remove = !remove
+			}
+		}
+		_ = remove
+	}
+}
+
+// BenchmarkFoldAndScoreClassHeavy measures the full bottom-up scoring pass
+// (per-element ShouldRemove + per-text-node metric folding) that selects the
+// article node on every ExtractArticle extraction.
+func BenchmarkFoldAndScoreClassHeavy(b *testing.B) {
+	s := getDefaultScorer()
+	parsed, err := html.Parse(strings.NewReader(benchClassHeavyHTML))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		cc := &candidateCollector{bestScore: -1}
+		s.foldAndScore(context.Background(), parsed, false, cc)
+	}
+}
+
+// ---- Direct guards: degenerate receivers, cancellation, pattern edges ----
+
+// TestScorerDirectGuards drives the scorer's guard branches that the public
+// extraction path only reaches incidentally: nil receivers and configs, nil
+// and cancelled contexts, and pattern-scoring edge inputs. Each guard is a
+// documented no-panic/no-score contract, so it is driven directly.
+func TestScorerDirectGuards(t *testing.T) {
+	t.Parallel()
+
+	parsed := func(t *testing.T, src string) *html.Node {
+		t.Helper()
+		doc, err := html.Parse(strings.NewReader(src))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		return doc
+	}
+
+	t.Run("buildRemoveWordIndex skips empty pattern", func(t *testing.T) {
+		t.Parallel()
+		cfg := DefaultScoringConfig()
+		cfg.RemovePatterns[""] = true
+		index := buildRemoveWordIndex(cfg)
+		for _, bucket := range index {
+			for _, entry := range bucket {
+				if entry == "" {
+					t.Error("empty pattern registered in remove-word index")
+				}
+			}
+		}
+	})
+
+	t.Run("scoreWithMetrics degenerate inputs score 0", func(t *testing.T) {
+		t.Parallel()
+		s := NewDefaultScorer()
+		if got := s.scoreWithMetrics(nil, contentMetrics{}); got != 0 {
+			t.Errorf("nil node score = %d, want 0", got)
+		}
+		doc := parsed(t, `<div class="sidebar"><p>x</p></div>`)
+		var textNode *html.Node
+		WalkNodes(doc, func(n *html.Node) bool {
+			if n.Type == html.TextNode && textNode == nil {
+				textNode = n
+			}
+			return true
+		})
+		if got := s.scoreWithMetrics(textNode, contentMetrics{}); got != 0 {
+			t.Errorf("text-node score = %d, want 0", got)
+		}
+		if got := s.scoreWithMetrics(doc, contentMetrics{}); got != 0 {
+			t.Errorf("document-node score = %d, want 0", got)
+		}
+		// A removal-classed node is never a candidate root. A semantic
+		// <article> stays eligible even with the same class, so the fixture
+		// uses a plain div.
+		var sidebar *html.Node
+		WalkNodes(doc, func(n *html.Node) bool {
+			if n.Type == html.ElementNode && n.Data == "div" && sidebar == nil {
+				sidebar = n
+			}
+			return true
+		})
+		if sidebar == nil {
+			t.Fatal("fixture error: article node not found")
+		}
+		if got := s.scoreWithMetrics(sidebar, contentMetrics{}); got != 0 {
+			t.Errorf("ShouldRemove-classed node score = %d, want 0", got)
+		}
+	})
+
+	t.Run("nil contexts are tolerated", func(t *testing.T) {
+		t.Parallel()
+		s := NewDefaultScorer()
+		doc := parsed(t, `<article><p>prose sentence. Another one.</p></article>`)
+		if got := s.ScoreArticleCandidates(nil, doc); len(got) == 0 { //nolint:staticcheck // deliberately nil
+			t.Error("ScoreArticleCandidates(nil ctx) returned no candidates")
+		}
+		if got := s.FindBestArticleNode(nil, doc); got == nil { //nolint:staticcheck // deliberately nil
+			t.Error("FindBestArticleNode(nil ctx) = nil, want a node")
+		}
+	})
+
+	t.Run("foldAndScore nil node and cancelled context", func(t *testing.T) {
+		t.Parallel()
+		s := NewDefaultScorer()
+		if m := s.foldAndScore(context.Background(), nil, false, &candidateCollector{}); m != (contentMetrics{}) {
+			t.Errorf("nil-node metrics = %+v, want zero", m)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		doc := parsed(t, `<article><p>x</p></article>`)
+		if m := s.foldAndScore(ctx, doc, false, &candidateCollector{}); m != (contentMetrics{}) {
+			t.Errorf("cancelled-ctx metrics = %+v, want zero", m)
+		}
+	})
+
+	t.Run("ShouldRemove degenerate receivers", func(t *testing.T) {
+		t.Parallel()
+		var nilScorer *DefaultScorer
+		if nilScorer.ShouldRemove(nil) {
+			t.Error("nil scorer ShouldRemove(nil) = true, want false")
+		}
+		if (&DefaultScorer{}).ShouldRemove(nil) {
+			t.Error("nil-config ShouldRemove(nil) = true, want false")
+		}
+		if IsPrimaryContentContainer(nil) {
+			t.Error("IsPrimaryContentContainer(nil) = true, want false")
+		}
+	})
+
+	t.Run("calculatePatternScore edges", func(t *testing.T) {
+		t.Parallel()
+		s := NewDefaultScorer()
+		if got := s.calculatePatternScore(""); got != 0 {
+			t.Errorf("empty value score = %d, want 0", got)
+		}
+		// The byte fold populates the present-char index for upper-case
+		// values, but hasWordBoundary matches case-sensitively — so an
+		// upper-case class value probes the pattern bucket yet scores 0.
+		// Pinned here: changing the fold must not silently re-enable it.
+		if got := s.calculatePatternScore("CONTENT"); got != 0 {
+			t.Errorf("upper-case value score = %d, want 0 (boundary match is case-sensitive)", got)
+		}
+		if got := s.calculatePatternScore("content"); got == 0 {
+			t.Error("lower-case pattern value scored 0, want non-zero")
+		}
+	})
 }

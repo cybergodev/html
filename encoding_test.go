@@ -1,14 +1,21 @@
 package html_test
 
+// encoding_test.go — black-box tests for charset detection and conversion as
+// reached through the public Extract-family entry points (bytes input, file
+// input, forced-charset override, and per-output-format variants). Merged from
+// the encoding section of the former file_io_test.go grab-bag, where it sat
+// unrelated to the file-I/O subject.
+
 import (
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/cybergodev/html"
+	"github.com/cybergodev/html/internal/testutil"
 )
 
-// TestExtractWithEncodingDetection tests automatic encoding detection in Extract
+// TestExtractWithEncodingDetection tests automatic encoding detection in Extract.
 func TestExtractWithEncodingDetection(t *testing.T) {
 	t.Run("Windows-1252 encoded HTML", func(t *testing.T) {
 		// Read actual Windows-1252 file
@@ -35,7 +42,7 @@ func TestExtractWithEncodingDetection(t *testing.T) {
 		}
 
 		// Verify no garbled characters
-		if strings.Contains(result.Text, "\ufffd") {
+		if strings.Contains(result.Text, "�") {
 			t.Error("Found replacement character, encoding may not be detected correctly")
 		}
 	})
@@ -54,28 +61,13 @@ func TestExtractWithEncodingDetection(t *testing.T) {
 		}
 	})
 
-	t.Run("ASCII HTML", func(t *testing.T) {
-		htmlContent := `<html><body><p>Hello World</p></body></html>`
-		htmlBytes := []byte(htmlContent)
-
-		result, err := html.Extract(htmlBytes)
-		if err != nil {
-			t.Fatalf("Extract failed: %v", err)
-		}
-
-		expected := "Hello World"
-		if !strings.Contains(result.Text, expected) {
-			t.Errorf("Expected %q, got: %s", expected, result.Text)
-		}
-	})
-
 	t.Run("UTF-8 file detected correctly", func(t *testing.T) {
 		// From-file variant (moved from file_io_test.go's
 		// TestFileEncodingDetection; its "UTF-8 BOM handled" sibling was
 		// subsumed by the stronger fast/slow-parity BOM regression,
 		// TestExtractStripsUTF8BOM in regressions_internal_test.go).
 		htmlContent := `<html><head><meta charset="UTF-8"></head><body><p>UTF-8 Content: 你好</p></body></html>`
-		tmpFile := writeTempHTML(t, htmlContent)
+		tmpFile := testutil.CreateTempHTML(t, htmlContent)
 
 		result, err := html.ExtractFromFile(tmpFile)
 		if err != nil {
@@ -118,10 +110,10 @@ func TestExtractToMarkdownEncoding(t *testing.T) {
 	})
 }
 
-// TestExtractText tests automatic encoding detection in ExtractText. (The
-// former dev_test-fixture Windows-1252 subtest was removed for the same
+// TestExtractTextEncoding tests automatic encoding detection in ExtractText.
+// (The former dev_test-fixture Windows-1252 subtest was removed for the same
 // reason as in TestExtractToMarkdownEncoding above.)
-func TestExtractText(t *testing.T) {
+func TestExtractTextEncoding(t *testing.T) {
 	t.Run("UTF-8 text extraction", func(t *testing.T) {
 		htmlContent := `<html><body><p>Hello 世界 — Test</p></body></html>`
 		htmlBytes := []byte(htmlContent)
@@ -137,7 +129,7 @@ func TestExtractText(t *testing.T) {
 	})
 }
 
-// TestExtractAllLinksWithEncoding tests automatic encoding detection in ExtractAllLinks
+// TestExtractAllLinksWithEncoding tests automatic encoding detection in ExtractAllLinks.
 func TestExtractAllLinksWithEncoding(t *testing.T) {
 	t.Run("UTF-8 HTML with links", func(t *testing.T) {
 		htmlContent := `<html><body>

@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/cybergodev/html"
+	"github.com/cybergodev/html/internal/testutil"
 )
 
 // equivalenceDoc covers every extraction surface: metadata, links, images,
@@ -427,104 +428,136 @@ func TestLayerEquivalenceErrors(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// WithContext wrapper boundaries (from the dissolved boundary_test.go)
-// ---------------------------------------------------------------------------
+// ============================================================================
+// Pre-Cancelled Context Uniformity (boundary coverage)
+// ============================================================================
 
-// TestPackageLevelWithContextFunctions covers the package-level Extract family
-// WithContext entry points, including the cancelled-context error contract.
-func TestPackageLevelWithContextFunctions(t *testing.T) {
-	t.Parallel()
+// TestPublicAPIPreCancelledContext pins the boundary contract of every
+// WithContext entry point: an already-cancelled context must short-circuit to
+// context.Canceled (or a per-item context.Canceled for the batch APIs)
+// without any document processing. Historically several of these checks were
+// unreachable from tests and silently drifted; one table covers them all.
+func TestPublicAPIPreCancelledContext(t *testing.T) {
+	// Not parallel: it creates the shared fixture file and relies on
+	// immediate short-circuit semantics only.
+	doc := `<html><body><p>Cancelled context must never process this.</p></body></html>`
+	file := testutil.CreateTempHTML(t, doc)
 
-	t.Run("ExtractWithContext", func(t *testing.T) {
-		result, err := html.ExtractWithContext(context.Background(), []byte(boundaryTestHTML))
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if result.Title != "Boundary Test" {
-			t.Errorf("Title = %q, want 'Boundary Test'", result.Title)
-		}
-	})
-
-	t.Run("ExtractTextWithContext", func(t *testing.T) {
-		text, err := html.ExtractTextWithContext(context.Background(), []byte(boundaryTestHTML))
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if text == "" {
-			t.Error("expected non-empty text")
-		}
-	})
-
-	t.Run("ExtractFromFileWithContext", func(t *testing.T) {
-		tmpFile := writeTempHTML(t, boundaryTestHTML)
-
-		result, err := html.ExtractFromFileWithContext(context.Background(), tmpFile)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if result.Title != "Boundary Test" {
-			t.Errorf("Title = %q, want 'Boundary Test'", result.Title)
-		}
-	})
-
-	t.Run("ExtractTextFromFileWithContext", func(t *testing.T) {
-		tmpFile := writeTempHTML(t, boundaryTestHTML)
-
-		text, err := html.ExtractTextFromFileWithContext(context.Background(), tmpFile)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if text == "" {
-			t.Error("expected non-empty text")
-		}
-	})
-
-	t.Run("cancelled context returns error", func(t *testing.T) {
+	// cancelled returns an already-cancelled context.
+	cancelled := func() context.Context {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
+		return ctx
+	}
 
-		_, err := html.ExtractWithContext(ctx, []byte(boundaryTestHTML))
-		if !errors.Is(err, context.Canceled) {
-			t.Errorf("expected context.Canceled, got: %v", err)
+	nonBatch := []struct {
+		name string
+		call func(ctx context.Context) error
+	}{
+		{"ExtractWithContext", func(ctx context.Context) error {
+			_, err := html.ExtractWithContext(ctx, []byte(doc))
+			return err
+		}},
+		{"ExtractFromFileWithContext", func(ctx context.Context) error {
+			_, err := html.ExtractFromFileWithContext(ctx, file)
+			return err
+		}},
+		{"ExtractTextWithContext", func(ctx context.Context) error {
+			_, err := html.ExtractTextWithContext(ctx, []byte(doc))
+			return err
+		}},
+		{"ExtractTextFromFileWithContext", func(ctx context.Context) error {
+			_, err := html.ExtractTextFromFileWithContext(ctx, file)
+			return err
+		}},
+		{"ExtractAllLinksWithContext", func(ctx context.Context) error {
+			_, err := html.ExtractAllLinksWithContext(ctx, []byte(doc))
+			return err
+		}},
+		{"ExtractAllLinksFromFileWithContext", func(ctx context.Context) error {
+			_, err := html.ExtractAllLinksFromFileWithContext(ctx, file)
+			return err
+		}},
+		{"ExtractToMarkdownWithContext", func(ctx context.Context) error {
+			_, err := html.ExtractToMarkdownWithContext(ctx, []byte(doc))
+			return err
+		}},
+		{"ExtractToMarkdownFromFileWithContext", func(ctx context.Context) error {
+			_, err := html.ExtractToMarkdownFromFileWithContext(ctx, file)
+			return err
+		}},
+		{"ExtractToJSONWithContext", func(ctx context.Context) error {
+			_, err := html.ExtractToJSONWithContext(ctx, []byte(doc))
+			return err
+		}},
+		{"ExtractToJSONFromFileWithContext", func(ctx context.Context) error {
+			_, err := html.ExtractToJSONFromFileWithContext(ctx, file)
+			return err
+		}},
+		{"ReadPageWithContext", func(ctx context.Context) error {
+			_, err := html.ReadPageWithContext(ctx, []byte(doc))
+			return err
+		}},
+		{"ReadPageFromFileWithContext", func(ctx context.Context) error {
+			_, err := html.ReadPageFromFileWithContext(ctx, file)
+			return err
+		}},
+		{"ReadPageToMarkdownWithContext", func(ctx context.Context) error {
+			_, err := html.ReadPageToMarkdownWithContext(ctx, []byte(doc))
+			return err
+		}},
+		{"ReadPageFromFileToMarkdownWithContext", func(ctx context.Context) error {
+			_, err := html.ReadPageFromFileToMarkdownWithContext(ctx, file)
+			return err
+		}},
+		{"ReadPageToMarkdownTextWithContext", func(ctx context.Context) error {
+			_, err := html.ReadPageToMarkdownTextWithContext(ctx, []byte(doc))
+			return err
+		}},
+		{"ReadPageFromFileToMarkdownTextWithContext", func(ctx context.Context) error {
+			_, err := html.ReadPageFromFileToMarkdownTextWithContext(ctx, file)
+			return err
+		}},
+		{"Processor.ExtractWithContext", func(ctx context.Context) error {
+			p, err := html.New()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = p.Close() }()
+			_, err = p.ExtractWithContext(ctx, []byte(doc))
+			return err
+		}},
+	}
+
+	for _, tc := range nonBatch {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.call(cancelled()); !errors.Is(err, context.Canceled) {
+				t.Fatalf("pre-cancelled ctx: err = %v, want context.Canceled", err)
+			}
+		})
+	}
+
+	t.Run("ExtractBatchWithContext", func(t *testing.T) {
+		br := html.ExtractBatchWithContext(cancelled(), [][]byte{[]byte(doc), []byte(doc)})
+		if br.Cancelled != 2 {
+			t.Fatalf("Cancelled = %d, want 2", br.Cancelled)
+		}
+		for i, err := range br.Errors {
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("item %d: err = %v, want context.Canceled", i, err)
+			}
 		}
 	})
-}
 
-// TestExtractTextFromFileWithContext_Coverage covers the Processor-method
-// variant of ExtractTextFromFileWithContext on both its happy and error paths.
-func TestExtractTextFromFileWithContext_Coverage(t *testing.T) {
-	t.Parallel()
-
-	t.Run("valid file", func(t *testing.T) {
-		t.Parallel()
-		p, err := html.New()
-		if err != nil {
-			t.Fatal(err)
+	t.Run("ExtractBatchFilesWithContext", func(t *testing.T) {
+		br := html.ExtractBatchFilesWithContext(cancelled(), []string{file, file})
+		if br.Cancelled != 2 {
+			t.Fatalf("Cancelled = %d, want 2", br.Cancelled)
 		}
-		defer func() { _ = p.Close() }()
-
-		tmpFile := writeTempHTML(t, boundaryTestHTML)
-		text, err := p.ExtractTextFromFileWithContext(context.Background(), tmpFile)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if text == "" {
-			t.Error("expected non-empty text")
-		}
-	})
-
-	t.Run("non-existent file", func(t *testing.T) {
-		t.Parallel()
-		p, err := html.New()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = p.Close() }()
-
-		_, err = p.ExtractTextFromFileWithContext(context.Background(), "nonexistent.html")
-		if err == nil {
-			t.Error("expected error for non-existent file")
+		for i, err := range br.Errors {
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("item %d: err = %v, want context.Canceled", i, err)
+			}
 		}
 	})
 }

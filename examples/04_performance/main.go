@@ -1,9 +1,11 @@
+// Package main demonstrates performance-oriented usage: batching, caching, and processor reuse.
 package main
 
 import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -56,9 +58,7 @@ func main() {
 	fmt.Println("2. Caching Benefits")
 	fmt.Println("-------------------")
 
-	// Use the SAME iteration count for both loops so the comparison is
-	// per-operation and not confounded by different run lengths. (Comparing
-	// total time across unequal counts previously masked the real speedup.)
+	// Use the SAME iteration count for both loops so the comparison is per-operation and not confounded by different run lengths. (Comparing total time across unequal counts previously masked the real speedup.)
 	const cacheIters = 1000
 
 	cacheBody := "<p>This is a longer article used for caching demonstration. It contains multiple paragraphs to produce measurable extraction times on modern hardware. The cache stores results by content hash, so extracting the same document twice returns the cached result instantly.</p><p>Cache hits reduce both CPU time and memory allocations, which is especially valuable in web services processing repeated content.</p>"
@@ -83,9 +83,16 @@ func main() {
 	missPerOp := missTime / cacheIters
 	hitPerOp := hitTime / cacheIters
 	fmt.Printf("%d unique docs (misses): %v (%v/op)\n", cacheIters, missTime, missPerOp)
-	fmt.Printf("%d repeat  docs (hits):   %v (%v/op)\n", cacheIters, hitTime, hitPerOp)
-	if hitPerOp > 0 {
-		fmt.Printf("Per-op speedup: %.1fx\n\n", float64(missPerOp)/float64(hitPerOp))
+	// Coarse monotonic clocks (Windows granularity ~0.5ms) can round a cache-hit loop down to 0;
+	// report that honestly instead of printing a misleading "0s".
+	if hitTime == 0 {
+		fmt.Println("Repeat  docs (hits):   below clock resolution — effectively free")
+		fmt.Println()
+	} else {
+		fmt.Printf("%d repeat  docs (hits):   %v (%v/op)\n", cacheIters, hitTime, hitPerOp)
+		if hitPerOp > 0 {
+			fmt.Printf("Per-op speedup: %.1fx\n\n", float64(missPerOp)/float64(hitPerOp))
+		}
 	}
 
 	// ============================================================
@@ -94,17 +101,16 @@ func main() {
 	fmt.Println("3. Batch Processing")
 	fmt.Println("-------------------")
 
-	// Create test documents. Each carries enough real content that
-	// extraction takes measurable time, so the sequential-vs-batch
-	// comparison reflects parallelism rather than per-doc overhead.
+	// Create test documents. Per-document extraction must cost far more than the worker pool's dispatch overhead, or the comparison measures the pool itself and batch lands slower than sequential. Repeating the body raises the per-doc cost without changing the workload shape.
 	const numDocs = 100
-	docBody := "<p>Go makes concurrent programming approachable through goroutines and channels, " +
+	paragraph := "<p>Go makes concurrent programming approachable through goroutines and channels, " +
 		"offering a lightweight model for building services that scale across CPU cores.</p>" +
 		"<p>The runtime multiplexes goroutines onto a small pool of OS threads, so launching " +
 		"thousands of concurrent tasks is cheap and does not require manual thread management.</p>"
 	docs := make([][]byte, numDocs)
 	for i := range numDocs {
-		docs[i] = fmt.Appendf(nil, `<html><body><article><h1>Doc %d</h1>%s</article></body></html>`, i, docBody)
+		docs[i] = fmt.Appendf(nil, `<html><body><article><h1>Doc %d</h1>%s</article></body></html>`,
+			i, strings.Repeat(paragraph, 50))
 	}
 
 	// Sequential processing (same document set, for a fair comparison)
@@ -133,8 +139,9 @@ func main() {
 
 	fmt.Printf("  Success: %d/%d\n\n", batchResult.Success, len(batchResult.Results))
 
-	// Package-level convenience: html.ExtractBatch needs no explicit Processor
-	// (it borrows one from an internal pool), handy for one-off batch jobs.
+	// Package-level convenience:
+	// html.ExtractBatch needs no explicit Processor (it borrows one from an internal pool),
+	// handy for one-off batch jobs.
 	pkgBatch := html.ExtractBatch(docs)
 	fmt.Printf("html.ExtractBatch (package-level): %d/%d success\n\n",
 		pkgBatch.Success, len(pkgBatch.Results))
@@ -194,8 +201,7 @@ func main() {
 	concurrentTime := time.Since(start)
 
 	fmt.Printf("Processed %d docs concurrently in %v\n", numGoroutines*docsPerGoroutine, concurrentTime)
-	// Reuse docsPerSec (not a raw division) so a sub-microsecond run reports
-	// 0 docs/sec instead of +Inf — the helper exists for exactly this case.
+	// Reuse docsPerSec (not a raw division) so a sub-microsecond run reports 0 docs/sec instead of +Inf — the helper exists for exactly this case.
 	fmt.Printf("(%.2f docs/sec)\n\n", docsPerSec(numGoroutines*docsPerGoroutine, concurrentTime))
 
 	// ============================================================
@@ -217,8 +223,9 @@ func main() {
 	defer func() { _ = perfProcessor.Close() }()
 
 	fmt.Println("Performance-optimized config:")
-	fmt.Printf("  MaxCacheEntries: %d\n", perfCfg.MaxCacheEntries)
+	fmt.Printf("  MaxCacheEntries: %d (0 disables caching entirely)\n", perfCfg.MaxCacheEntries)
 	fmt.Printf("  CacheTTL: %v\n", perfCfg.CacheTTL)
+	fmt.Printf("  MaxCacheMemoryBytes: %d (0 = no byte budget)\n", perfCfg.MaxCacheMemoryBytes)
 	fmt.Printf("  WorkerPoolSize: %d\n", perfCfg.WorkerPoolSize)
 	fmt.Printf("  CacheCleanup: %v\n\n", perfCfg.CacheCleanup)
 
@@ -254,9 +261,7 @@ func main() {
 	stats = processor2.GetStatistics()
 	fmt.Printf("\nAfter ClearCache/ResetStatistics: %d processed\n", stats.TotalProcessed)
 
-	// ============================================================
-	// Summary
-	// ============================================================
+	// ============================================================ Summary ============================================================
 	fmt.Println("\n=== Performance Recommendations ===")
 	fmt.Println()
 	fmt.Println("Use Case: Single extraction")
@@ -276,8 +281,7 @@ func main() {
 }
 
 // docsPerSec reports throughput for n items processed in duration d.
-// It returns 0 for a negligible duration to avoid a meaningless +Inf
-// when the work completes faster than the clock resolution.
+// It returns 0 for a negligible duration to avoid a meaningless +Inf when the work completes faster than the clock resolution.
 func docsPerSec(n int, d time.Duration) float64 {
 	if d <= 0 {
 		return 0
