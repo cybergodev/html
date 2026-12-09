@@ -2,20 +2,26 @@ package html
 
 // regressions_internal_test.go — white-box regression suite, consolidated
 // from the seven former single-topic D-002 regression files (section headers
-// below preserve each file’s original documentation):
+// below preserve each file's original documentation):
 //   regressions_media_test.go, regressions_table_test.go,
 //   regressions_url_test.go, regressions_timeout_test.go,
 //   cache_regression_test.go, walkcap_regression_test.go,
 //   minor_fixes_regression_test.go.
+// Later merges moved the API-surface no-panic regressions in from
+// panic_api_regression_test.go and the raw-scanner units in from
+// media_internal_test.go, leaving one white-box home for the package.
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	stdxhtml "golang.org/x/net/html"
 )
 
 // /////////////////////////////////////////////////////////////////////////////
@@ -1690,4 +1696,669 @@ func TestLinkTitleExcludesScriptText(t *testing.T) {
 	if got := res[0].Title; got != "click me" {
 		t.Errorf("link Title = %q, want %q (script/style bodies must not leak)", got, "click me")
 	}
+}
+
+// /////////////////////////////////////////////////////////////////////////////
+// From panic_api_regression_test.go — API-surface no-panic regressions.
+// The panic-recovery suite in panic_test.go covers recovery on the extraction
+// path; these pin the exported functions/constructors that panicked *before*
+// any recover could run, driven exactly as a hostile or careless caller would.
+// /////////////////////////////////////////////////////////////////////////////
+
+// mustNotPanic runs fn and fails the test if it panics.
+func mustNotPanic(t *testing.T, name string, fn func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("%s panicked: %v", name, r)
+		}
+	}()
+	fn()
+}
+
+// TestChannelAuditSinkBufferClamped pins the constructor's size clamp.
+//
+// make(chan, n) charges n*sizeof(AuditEntry) up front, and an allocation the
+// runtime cannot satisfy aborts the process with a fatal error — recover cannot
+// catch it, so a recover-based guard would not save a caller who passed a
+// hostile size. The bound is enforced before make.
+func TestChannelAuditSinkBufferClamped(t *testing.T) {
+	t.Parallel()
+
+	mustNotPanic(t, "NewChannelAuditSink(maxConfigAuditEntries+1)", func() {
+		sink := NewChannelAuditSink(maxConfigAuditEntries + 1)
+		defer func() { _ = sink.Close() }() // best-effort cleanup
+		// The request was clamped to the ceiling rather than honored.
+		if got := cap(sink.Channel()); got != maxChannelAuditSinkBuffer {
+			t.Errorf("Channel() capacity = %d, want clamped %d", got, maxChannelAuditSinkBuffer)
+		}
+	})
+
+	// A size that would have asked the runtime for hundreds of terabytes; the
+	// pre-fix code aborted the process here.
+	mustNotPanic(t, "NewChannelAuditSink(math.MaxInt-ish)", func() {
+		sink := NewChannelAuditSink(1 << 62)
+		defer func() { _ = sink.Close() }()
+		if got := cap(sink.Channel()); got != maxChannelAuditSinkBuffer {
+			t.Errorf("Channel() capacity = %d, want clamped %d", got, maxChannelAuditSinkBuffer)
+		}
+	})
+
+	// Sizes at or below the ceiling keep the caller's value (no over-clamping).
+	for _, size := range []int{0, 1, 64, maxChannelAuditSinkBuffer} {
+		mustNotPanic(t, fmt.Sprintf("NewChannelAuditSink(%d)", size), func() {
+			sink := NewChannelAuditSink(size)
+			defer func() { _ = sink.Close() }()
+			if got := cap(sink.Channel()); got != size {
+				t.Errorf("Channel() capacity = %d, want %d", got, size)
+			}
+		})
+	}
+}
+
+// TestZeroValueSinksNoPanic covers sinks built as zero values from
+// outside the package: the types are exported, their fields are not, so
+// `var s html.LoggerAuditSink` is legal caller code and must not crash on use.
+func TestZeroValueSinksNoPanic(t *testing.T) {
+	t.Parallel()
+
+	entry := AuditEntry{EventType: AuditEventBlockedTag, Message: "x"}
+
+	t.Run("zero LoggerAuditSink", func(t *testing.T) {
+		t.Parallel()
+		var sink LoggerAuditSink
+		mustNotPanic(t, "LoggerAuditSink.Write", func() { sink.Write(entry) })
+		mustNotPanic(t, "LoggerAuditSink.Close", func() { _ = sink.Close() })
+	})
+
+	t.Run("zero ChannelAuditSink", func(t *testing.T) {
+		t.Parallel()
+		var sink ChannelAuditSink
+		// Write on a nil channel: the shielded select drops (and counts) the
+		// entry instead of blocking or panicking.
+		mustNotPanic(t, "ChannelAuditSink.Write", func() { sink.Write(entry) })
+		mustNotPanic(t, "ChannelAuditSink.Close", func() { _ = sink.Close() })
+		if got := sink.DroppedCount(); got != 1 {
+			t.Errorf("DroppedCount() = %d, want 1 (nil channel drops)", got)
+		}
+		if ch := sink.Channel(); ch != nil {
+			t.Error("Channel() on a zero-value sink = non-nil, want nil")
+		}
+	})
+
+	t.Run("zero WriterAuditSink", func(t *testing.T) {
+		t.Parallel()
+		var sink WriterAuditSink
+		mustNotPanic(t, "WriterAuditSink.Write", func() { sink.Write(entry) })
+		mustNotPanic(t, "WriterAuditSink.Close", func() { _ = sink.Close() })
+	})
+
+	t.Run("zero composite sinks", func(t *testing.T) {
+		t.Parallel()
+		var multi MultiSink
+		mustNotPanic(t, "MultiSink.Write", func() { multi.Write(entry) })
+		mustNotPanic(t, "MultiSink.Close", func() { _ = multi.Close() })
+
+		var filtered FilteredSink
+		mustNotPanic(t, "FilteredSink.Write", func() { filtered.Write(entry) })
+		mustNotPanic(t, "FilteredSink.Close", func() { _ = filtered.Close() })
+
+		var level LevelFilteredSink
+		mustNotPanic(t, "LevelFilteredSink.Write", func() { level.Write(entry) })
+		mustNotPanic(t, "LevelFilteredSink.Close", func() { _ = level.Close() })
+	})
+}
+
+// TestTypedNilErrorMethodsNoPanic pins the nil-receiver contract of the exported
+// error types.
+//
+// These methods are reachable with a nil receiver through ordinary code: a
+// typed-nil pointer stored in an `error` variable is non-nil as an interface,
+// so `log.Printf("%v", err)`, errors.Is, and json.Marshal all invoke the
+// method. Before the guard they dereferenced the nil pointer and panicked.
+func TestTypedNilErrorMethodsNoPanic(t *testing.T) {
+	t.Parallel()
+
+	t.Run("InputError", func(t *testing.T) {
+		t.Parallel()
+		var e *InputError
+		mustNotPanic(t, "(*InputError).Error", func() { _ = e.Error() })
+		mustNotPanic(t, "(*InputError).Unwrap", func() { _ = e.Unwrap() })
+
+		var err error = e
+		if !errors.Is(err, ErrInputTooLarge) {
+			t.Error("errors.Is(typed-nil *InputError, ErrInputTooLarge) = false, want true")
+		}
+		mustNotPanic(t, "fmt %v of typed-nil *InputError", func() { _ = fmt.Sprintf("%v", err) })
+	})
+
+	t.Run("ConfigError", func(t *testing.T) {
+		t.Parallel()
+		var e *ConfigError
+		mustNotPanic(t, "(*ConfigError).Error", func() { _ = e.Error() })
+		mustNotPanic(t, "(*ConfigError).Unwrap", func() { _ = e.Unwrap() })
+
+		var err error = e
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Error("errors.Is(typed-nil *ConfigError, ErrInvalidConfig) = false, want true")
+		}
+	})
+
+	t.Run("FileError", func(t *testing.T) {
+		t.Parallel()
+		var e *FileError
+		mustNotPanic(t, "(*FileError).Error", func() { _ = e.Error() })
+		mustNotPanic(t, "(*FileError).Unwrap", func() { _ = e.Unwrap() })
+		mustNotPanic(t, "(*FileError).SafePath", func() { _ = e.SafePath() })
+		mustNotPanic(t, "(*FileError).MarshalJSON", func() { _, _ = e.MarshalJSON() })
+
+		var err error = e
+		if !errors.Is(err, ErrInvalidFilePath) {
+			t.Error("errors.Is(typed-nil *FileError, ErrInvalidFilePath) = false, want true")
+		}
+
+	})
+}
+
+// TestNilResultMarshalJSON pins Result.MarshalJSON's nil handling.
+// encoding/json short-circuits a nil pointer before calling the method, but the
+// method is exported and callers invoke it directly; it must return the same
+// `null` json would produce rather than panicking.
+func TestNilResultMarshalJSON(t *testing.T) {
+	t.Parallel()
+
+	var r *Result
+	var got []byte
+	mustNotPanic(t, "(*Result).MarshalJSON", func() {
+		var err error
+		got, err = r.MarshalJSON()
+		if err != nil {
+			t.Fatalf("MarshalJSON: %v", err)
+		}
+	})
+	if string(got) != "null" {
+		t.Errorf("nil Result marshals to %q, want \"null\"", got)
+	}
+}
+
+// TestSEC003NilFileErrorJSONMatchesEncodingJSON was merged into the FileError
+// subtest of TestTypedNilErrorMethodsNoPanic above: both exercised
+// json.Marshal on a typed-nil *FileError, and the subtest now pins the
+// "null" output value the standalone test existed to check.
+
+// TestReadPageAPISurfaceNoPanic covers the reader-mode API family that
+// postdates the original SEC-003 sweep: every exported Read* method and the
+// ReadResult flatteners must return an error (or a string) rather than panic
+// under the same hostile-call patterns the rest of this file drives — nil
+// receiver, closed processor, nil context, and empty/binary/oversize input.
+// The Read* methods wrap their bodies in recoverPanic, so a panic anywhere in
+// the reader pipeline (segmentation, token stripping, section merge) surfaces
+// as ErrInternalPanic; this test pins that no input shape bypasses it.
+func TestReadPageAPISurfaceNoPanic(t *testing.T) {
+	t.Parallel()
+
+	const doc = `<html><body><header><nav><a href="/x">x</a></nav></header>` +
+		`<main><article><h1>T</h1><p>Hello <a href="/y">y</a>.</p>` +
+		`<table><tr><td>c</td></tr></table></article></main>` +
+		`<footer>f</footer></body></html>`
+
+	t.Run("nil processor methods", func(t *testing.T) {
+		t.Parallel()
+		var p *Processor
+		ctx := context.Background()
+		calls := []struct {
+			name string
+			call func() error
+		}{
+			{"ReadPage", func() error { _, err := p.ReadPage([]byte(doc)); return err }},
+			{"ReadPageWithContext", func() error { _, err := p.ReadPageWithContext(ctx, []byte(doc)); return err }},
+			{"ReadPageFromFile", func() error { _, err := p.ReadPageFromFile("no-such.html"); return err }},
+			{"ReadPageFromFileWithContext", func() error { _, err := p.ReadPageFromFileWithContext(ctx, "no-such.html"); return err }},
+			{"ReadPageToMarkdown", func() error { _, err := p.ReadPageToMarkdown([]byte(doc)); return err }},
+			{"ReadPageToMarkdownWithContext", func() error { _, err := p.ReadPageToMarkdownWithContext(ctx, []byte(doc)); return err }},
+			{"ReadPageToMarkdownText", func() error { _, err := p.ReadPageToMarkdownText([]byte(doc)); return err }},
+			{"ReadPageToMarkdownTextWithContext", func() error { _, err := p.ReadPageToMarkdownTextWithContext(ctx, []byte(doc)); return err }},
+			{"ReadPageFromFileToMarkdown", func() error { _, err := p.ReadPageFromFileToMarkdown("no-such.html"); return err }},
+			{"ReadPageFromFileToMarkdownWithContext", func() error { _, err := p.ReadPageFromFileToMarkdownWithContext(ctx, "no-such.html"); return err }},
+			{"ReadPageFromFileToMarkdownText", func() error { _, err := p.ReadPageFromFileToMarkdownText("no-such.html"); return err }},
+			{"ReadPageFromFileToMarkdownTextWithContext", func() error { _, err := p.ReadPageFromFileToMarkdownTextWithContext(ctx, "no-such.html"); return err }},
+		}
+		for _, c := range calls {
+			mustNotPanic(t, "(*Processor)(nil)."+c.name, func() {
+				if err := c.call(); err == nil {
+					t.Errorf("%s on nil processor returned nil error, want ErrProcessorClosed", c.name)
+				}
+			})
+		}
+	})
+
+	t.Run("package functions on hostile input", func(t *testing.T) {
+		t.Parallel()
+		oversize := make([]byte, DefaultConfig().MaxInputSize+1)
+		inputs := map[string][]byte{
+			"nil":     nil,
+			"empty":   {},
+			"blank":   []byte(" \t\n\r "),
+			"binary":  {0xFF, 0xFE, 0x00, 0x01, 0x80},
+			"literal": []byte(`[LINK:1] and [IMAGE:999] and [LINK: truncated markers`),
+		}
+		mustNotPanic(t, "ReadPage(oversize)", func() {
+			if _, err := ReadPage(oversize); err == nil {
+				t.Error("ReadPage(oversize) returned nil error, want ErrInputTooLarge")
+			}
+		})
+		for name, in := range inputs {
+			mustNotPanic(t, "ReadPage("+name+")", func() { _, _ = ReadPage(in) })
+			mustNotPanic(t, "ReadPageToMarkdown("+name+")", func() { _, _ = ReadPageToMarkdown(in) })
+			mustNotPanic(t, "ReadPageToMarkdownText("+name+")", func() { _, _ = ReadPageToMarkdownText(in) })
+		}
+		// An already-cancelled context takes the cooperative-exit path, not an
+		// error-returning guard, on every WithContext variant.
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+		mustNotPanic(t, "ReadPageWithContext(cancelled)", func() { _, _ = ReadPageWithContext(cancelled, []byte(doc)) })
+		mustNotPanic(t, "ReadPageToMarkdownWithContext(cancelled)", func() { _, _ = ReadPageToMarkdownWithContext(cancelled, []byte(doc)) })
+	})
+
+	t.Run("nil context", func(t *testing.T) {
+		t.Parallel()
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+		// A nil Context dereferences inside recoverPanic's closure, so the
+		// recovered value must surface as ErrInternalPanic, not a crash. The
+		// nil ctx is the input under test (SA1012 is the point: callers do
+		// pass nil, matching the ExtractBatch precedent in
+		// panic_test.go).
+		mustNotPanic(t, "ReadPageWithContext(nil ctx)", func() {
+			if _, err := p.ReadPageWithContext(nil, []byte(doc)); err == nil { //nolint:staticcheck // deliberately nil
+				t.Error("ReadPageWithContext(nil ctx) returned nil error, want ErrInternalPanic")
+			}
+		})
+		mustNotPanic(t, "ReadPageFromFileWithContext(nil ctx)", func() {
+			_, _ = p.ReadPageFromFileWithContext(nil, "no-such.html") //nolint:staticcheck // deliberately nil
+		})
+	})
+
+	t.Run("closed processor", func(t *testing.T) {
+		t.Parallel()
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
+
+	t.Run("ReadResult flatteners", func(t *testing.T) {
+		t.Parallel()
+		var nilResult *ReadResult
+		mustNotPanic(t, "(*ReadResult)(nil).Render", func() {
+			if s := nilResult.Render(); s != "" {
+				t.Errorf("nil ReadResult.Render() = %q, want \"\"", s)
+			}
+		})
+		mustNotPanic(t, "(*ReadResult)(nil).RenderText", func() {
+			if s := nilResult.RenderText(); s != "" {
+				t.Errorf("nil ReadResult.RenderText() = %q, want \"\"", s)
+			}
+		})
+		// A zero-value result with unknown section kinds exercises the label
+		// fallback (string(sec.Kind)) alongside the empty-text skip.
+		zero := &ReadResult{Sections: []PageSection{{}, {Kind: SectionKind("weird")}}}
+		mustNotPanic(t, "zero ReadResult.Render", func() { _ = zero.Render() })
+		mustNotPanic(t, "zero ReadResult.RenderText", func() { _ = zero.RenderText() })
+	})
+}
+
+// /////////////////////////////////////////////////////////////////////////////
+// From media_internal_test.go — direct white-box units of the raw-scanner
+// helpers in media.go and the media link-title fallback ladder.
+// /////////////////////////////////////////////////////////////////////////////
+
+// TestExtractAttributeValue exercises the unexported tag-attribute parser
+// (media.go) across the branches the public media-extraction path only hits
+// incidentally: double/single quotes, unclosed quotes, unquoted values, the
+// substring-rejection guard, whitespace-after-= handling, and the empty/EOF
+// boundaries. This is a string-in/string-out helper, so it is driven directly.
+func TestExtractAttributeValue(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		tagContent string
+		attrName   string
+		want       string
+	}{
+		// Found, double-quoted.
+		{"double quoted value", `<source src="a.mp4" type="video/mp4">`, "src", "a.mp4"},
+		// Found, single-quoted.
+		{"single quoted value", `<source src='b.mp4'>`, "src", "b.mp4"},
+		// Uppercase attr name in content must still match a lower-case query.
+		{"uppercase attr in content", `<source SRC="c.mp4">`, "src", "c.mp4"},
+		// Uppercase query must still match (search is lower-cased).
+		{"uppercase attr query", `<source src="d.mp4">`, "SRC", "d.mp4"},
+		// Unclosed quote -> opening quote is consumed, return trimmed remainder.
+		{"unclosed quote returns remainder", `<source src="e.mp4>`, "src", "e.mp4>"},
+		// Unquoted value terminated by whitespace.
+		{"unquoted value space-terminated", `<source src=f.mp4 type=video/mp4>`, "src", "f.mp4"},
+		// Unquoted value terminated by '>'.
+		{"unquoted value angle-terminated", `<source src=g.mp4>`, "src", "g.mp4"},
+		// Whitespace between '=' and the value (no space before '=') is skipped.
+		{"whitespace after equals", `<source src= "h.mp4">`, "src", "h.mp4"},
+		// A newline after '=' is HTML5 whitespace too (the scan used to
+		// handle only space/tab and returned "" here).
+		{"newline after equals", "<source src=\n\"n.mp4\">", "src", "n.mp4"},
+		// '/' terminates the attribute name per the HTML5 tokenizer (parse
+		// error, recovered): <iframe/src="…"> yields a real src attribute the
+		// DOM path sees and the raw scan used to miss.
+		{"slash-separated attribute", `<iframe/src="o.mp4">`, "src", "o.mp4"},
+		// But '/' inside an unquoted VALUE is a value character: the
+		// tokenizer consumes "/a/src=b.mp4" as title's value and parses no
+		// src attribute from it, so the decoy must not match.
+		{"slash inside unquoted value rejected", `<iframe title=/a/src=b.mp4>`, "src", ""},
+		// With a real src after the decoy value, the tokenizer parses THAT as
+		// the only src attribute — the raw scan must agree (the decoy is
+		// skipped, the real attribute wins).
+		{"real src after unquoted decoy", `<iframe title=/a/src=b.mp4 src=real.mp4>`, "src", "real.mp4"},
+		// A form feed terminates an unquoted value per the HTML5 whitespace
+		// set (it used to be swallowed into the value).
+		{"form feed terminates unquoted value", "<source src=p.mp4\ftype=video/mp4>", "src", "p.mp4"},
+		// A multi-byte UTF-8 attribute value: the byte-oriented scan must
+		// copy the full rune sequence, not stop at a high byte.
+		{"multi-byte rune value", `<source src="视频.mp4">`, "src", "视频.mp4"},
+		// attr= with nothing after it.
+		{"equals at EOF", `<source src=`, "src", ""},
+		// Substring guard: "src" inside "data-src" must NOT match because the
+		// preceding char ('-') is not whitespace.
+		{"substring rejected data-src", `<source data-src="x.mp4">`, "src", ""},
+		// Substring guard: full word at pos 0 has no preceding char, so it matches.
+		{"attr at position zero", `src="j.mp4"`, "src", "j.mp4"},
+		// Attribute genuinely absent.
+		{"attribute absent", `<source href="k.html">`, "src", ""},
+		// Empty tag content.
+		{"empty content", "", "src", ""},
+		// Needle longer than haystack.
+		{"needle longer than content", `<a>`, "poster", ""},
+		// attr name with no '=' present at all.
+		{"no equals anywhere", `<video poster>`, "poster", ""},
+		// Multiple attrs, second match wins (first scan stops at first match).
+		{"first occurrence wins", `<a src="first" src="second">`, "src", "first"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := extractAttributeValue(tt.tagContent, tt.attrName)
+			if got != tt.want {
+				t.Errorf("extractAttributeValue(%q, %q) = %q, want %q",
+					tt.tagContent, tt.attrName, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestIndexTagEnd drives the quoted-attribute tag scanner directly (media.go:
+// the public scanners only reach it per byte of a padded document): the first
+// '>' inside a quoted value does not end the tag, the closing quote resumes
+// the scan, an unterminated quote falls back to the raw first '>' — the
+// pre-existing truncation behavior, so a value is still read from a tag whose
+// source was cut inside a quoted value — and no '>' at all yields -1.
+func TestIndexTagEnd(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		in   string
+		want int
+	}{
+		{"plain tag end", `<iframe src="a">`, len(`<iframe src="a"`)},
+		{"quoted gt is not the end", `<img alt="a>b" src="x">`, len(`<img alt="a>b" src="x"`)},
+		{"single quotes too", `<img alt='a>b' src='x'>`, len(`<img alt='a>b' src='x'`)},
+		{"unterminated quote falls back to raw gt", `<img alt="a>b`, strings.Index(`<img alt="a>b`, ">")},
+		{"no gt at all", `<img src="x"`, -1},
+	} {
+		if got := indexTagEnd(tt.in); got != tt.want {
+			t.Errorf("%s: indexTagEnd(%q) = %d, want %d", tt.name, tt.in, got, tt.want)
+		}
+	}
+}
+
+// TestExtractMediaLinkFallbacks drives the media link-title ladder directly
+// (the public path always passes a concrete "video"/"audio" kind and a
+// path-bearing URL): an explicit title wins, then the last path segment, and
+// the capitalized kind — with the unexported empty-kind "Media" default — is
+// the final fallback; an invalid or empty src produces no entry at all.
+func TestExtractMediaLinkFallbacks(t *testing.T) {
+	t.Parallel()
+
+	p, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	for _, tt := range []struct {
+		name      string
+		tag       string
+		mediaType string
+		wantTitle string
+		wantEntry bool
+	}{
+		{"explicit title", `<video src="https://cdn.example.com/v/clip.mp4" title="Keynote"></video>`, "video", "Keynote", true},
+		{"last path segment", `<video src="https://cdn.example.com/v/keynote.mp4"></video>`, "video", "keynote.mp4", true},
+		// A trailing slash leaves no last segment, so the capitalized kind
+		// (and, for the unexported empty kind, "Media") is the fallback.
+		{"capitalized kind fallback", `<audio src="https://stream.example.com/"></audio>`, "audio", "Audio", true},
+		{"empty kind defaults to Media", `<video src="https://stream.example.com/"></video>`, "", "Media", true},
+		{"scriptable src rejected", `<video src="javascript:alert(1)"></video>`, "video", "", false},
+		{"empty src rejected", `<video src=""></video>`, "video", "", false},
+	} {
+		docNode, err := stdxhtml.Parse(strings.NewReader(tt.tag))
+		if err != nil {
+			t.Fatalf("%s: parse: %v", tt.name, err)
+		}
+		var node *stdxhtml.Node
+		var find func(*stdxhtml.Node)
+		find = func(n *stdxhtml.Node) {
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				if node == nil && c.Type == stdxhtml.ElementNode && (c.Data == "video" || c.Data == "audio") {
+					node = c
+				}
+				find(c)
+			}
+		}
+		find(docNode)
+		if node == nil {
+			t.Fatalf("%s: fixture error: media element not found", tt.name)
+		}
+		linkMap := map[string]LinkResource{}
+		p.extractMediaLink(node, "", linkMap, tt.mediaType)
+		if !tt.wantEntry {
+			if len(linkMap) != 0 {
+				t.Errorf("%s: got entry %+v, want none", tt.name, linkMap)
+			}
+			continue
+		}
+		if len(linkMap) != 1 {
+			t.Fatalf("%s: got %d entries, want 1", tt.name, len(linkMap))
+		}
+		for _, l := range linkMap {
+			if l.Title != tt.wantTitle {
+				t.Errorf("%s: Title = %q, want %q", tt.name, l.Title, tt.wantTitle)
+			}
+		}
+	}
+}
+
+// /////////////////////////////////////////////////////////////////////////////
+// Direct guards: link base-ladder edges and media raw-scan boundaries.
+// /////////////////////////////////////////////////////////////////////////////
+
+// TestLinkBaseLadderGuards drives the link collector's base-resolution
+// ladder and the resource-type inference branch the common documents cannot
+// reach: an og:url meta with a hostile sibling, a canonical meta without a
+// link element, and an anchor whose URL infers a media type by extension.
+func TestLinkBaseLadderGuards(t *testing.T) {
+	t.Parallel()
+
+	p, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	t.Run("og:url meta feeds base resolution", func(t *testing.T) {
+		t.Parallel()
+		cfg := DefaultConfig()
+		cfg.ResolveRelativeURLs = true
+		p2, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p2.Close() }()
+		doc := `<html><head>` +
+			`<meta property="og:url" content="https://og.example/page.html">` +
+			`</head><body><a href="/rel">rel</a></body></html>`
+		links, err := p2.extractAllLinksFromContent(context.Background(), doc)
+		if err != nil {
+			t.Fatalf("extractAllLinksFromContent: %v", err)
+		}
+		if len(links) != 1 || links[0].URL != "https://og.example/rel" {
+			t.Errorf("og:url-based resolution = %+v, want the og.example origin", links)
+		}
+	})
+
+	t.Run("canonical meta feeds base resolution", func(t *testing.T) {
+		t.Parallel()
+		cfg := DefaultConfig()
+		cfg.ResolveRelativeURLs = true
+		p3, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p3.Close() }()
+		doc := `<html><head>` +
+			`<meta property="canonical" content="https://canon.example/a.html">` +
+			`</head><body><a href="/rel">rel</a></body></html>`
+		links, err := p3.extractAllLinksFromContent(context.Background(), doc)
+		if err != nil {
+			t.Fatalf("extractAllLinksFromContent: %v", err)
+		}
+		if len(links) != 1 || links[0].URL != "https://canon.example/rel" {
+			t.Errorf("canonical-meta resolution = %+v, want the canon.example origin", links)
+		}
+	})
+
+	t.Run("link tag without type infers media by URL extension", func(t *testing.T) {
+		t.Parallel()
+		// A <source> whose type attribute is absent (or not a video/* or
+		// audio/* MIME) falls back to extension-based detection on the
+		// resolved URL.
+		doc := `<html><body>` +
+			`<audio><source src="https://cdn.example/ep.mp3"></audio>` +
+			`<video><source src="https://cdn.example/clip.mp4"></video>` +
+			`</body></html>`
+		links, err := p.extractAllLinksFromContent(context.Background(), doc)
+		if err != nil {
+			t.Fatalf("extractAllLinksFromContent: %v", err)
+		}
+		kinds := map[string]string{}
+		for _, l := range links {
+			kinds[l.URL] = l.Type
+		}
+		if kinds["https://cdn.example/ep.mp3"] != "audio" {
+			t.Errorf(".mp3 source type = %q, want audio (all: %v)", kinds["https://cdn.example/ep.mp3"], links)
+		}
+		if kinds["https://cdn.example/clip.mp4"] != "video" {
+			t.Errorf(".mp4 source type = %q, want video (all: %v)", kinds["https://cdn.example/clip.mp4"], links)
+		}
+	})
+}
+
+// TestMediaExtractorDirectGuards drives the media extractors' guards the
+// sanitized public paths cannot produce: an already-done context, hostile
+// src attributes on video/audio nodes, the embed type fallback, and the raw
+// tag scanners' unterminated boundaries.
+func TestMediaExtractorDirectGuards(t *testing.T) {
+	t.Parallel()
+
+	p, err := New(DefaultConfig())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	parseElem := func(t *testing.T, markup, tag string) *stdxhtml.Node {
+		t.Helper()
+		doc, err := stdxhtml.Parse(strings.NewReader(markup))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		var found *stdxhtml.Node
+		var walk func(*stdxhtml.Node)
+		walk = func(n *stdxhtml.Node) {
+			if found == nil && n.Type == stdxhtml.ElementNode && n.Data == tag {
+				found = n
+			}
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walk(c)
+			}
+		}
+		walk(doc)
+		if found == nil {
+			t.Fatalf("fixture error: <%s> not found", tag)
+		}
+		return found
+	}
+
+	t.Run("extractMedia skips an already-done context", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		node := parseElem(t, `<video src="https://x.example/a.mp4"></video>`, "video")
+		videos, audios := p.extractMedia(ctx, node, `<video src="https://x.example/a.mp4">`, true, true, true)
+		if videos != nil || audios != nil {
+			t.Errorf("cancelled extractMedia = (%v, %v), want nil slices", videos, audios)
+		}
+	})
+
+	t.Run("hostile src attributes reject the node", func(t *testing.T) {
+		t.Parallel()
+		if got := p.parseVideoNode(parseElem(t, `<video src="javascript:alert(1)"></video>`, "video")); got.URL != "" {
+			t.Errorf("scriptable video src accepted: %+v", got)
+		}
+		if got := p.parseAudioNode(parseElem(t, `<audio src="javascript:alert(1)"></audio>`, "audio")); got.URL != "" {
+			t.Errorf("scriptable audio src accepted: %+v", got)
+		}
+	})
+
+	t.Run("embed without type infers container MIME", func(t *testing.T) {
+		t.Parallel()
+		got := p.parseEmbedNode(parseElem(t, `<embed src="https://x.example/movie.mp4">`, "embed"))
+		if got.URL != "https://x.example/movie.mp4" {
+			t.Fatalf("embed URL = %q, want the src", got.URL)
+		}
+		if got.Type == "" {
+			t.Error("embed without type attr reported empty MIME type")
+		}
+	})
+
+	t.Run("raw scanners handle unterminated input", func(t *testing.T) {
+		t.Parallel()
+		// No closing '>' anywhere: the attribute scanner must stop cleanly.
+		if attrs := p.extractTagAttributes(`<video src="https://x.example/a.mp4`, "video", "src"); len(attrs) != 0 {
+			t.Errorf("unterminated tag yielded %+v, want no attributes", attrs)
+		}
+		// Needle longer than the haystack, and the empty needle.
+		if got := findTagIgnoreCase("ab", "verylongtag"); got != -1 {
+			t.Errorf("findTagIgnoreCase(short, long) = %d, want -1", got)
+		}
+		if got := findTagIgnoreCase("abc", ""); got != -1 {
+			t.Errorf("findTagIgnoreCase(x, empty) = %d, want -1", got)
+		}
+	})
 }

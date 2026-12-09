@@ -1119,11 +1119,12 @@ func TestConcurrentPackageLevelMixedAPIs(t *testing.T) {
 // TestTimeoutStragglerRacesTeardown pins the straggler contract documented on
 // withTimeout and detectEncoding: when the processing timeout fires, Extract
 // returns immediately while the watchdog goroutine keeps running fn until its
-// next cooperative cancellation check. On the one-shot (non-pooled) package
-// path, withProcessor's deferred Close() therefore runs concurrently with the
-// straggler's remaining work. The straggler must touch no state that Close
-// mutates (closed flag, cache lifecycle, audit sink); the race detector fails
-// this test if that contract regresses.
+// next cooperative cancellation check — now one of the in-phase checkpoints
+// (stage selects or the per-node walk probes), so the wind-down is short. On the
+// one-shot (non-pooled) package path, withProcessor's deferred Close() therefore
+// runs concurrently with the straggler's remaining work. The straggler must touch
+// no state that Close mutates (closed flag, cache lifecycle, audit sink); the
+// race detector fails this test if that contract regresses.
 func TestTimeoutStragglerRacesTeardown(t *testing.T) {
 	// Large enough that parsing exceeds the 1ms deadline on any machine, so
 	// the straggler is reliably inside the parse (touching only locals and the
@@ -1148,9 +1149,28 @@ func TestTimeoutStragglerRacesTeardown(t *testing.T) {
 	wg.Wait()
 }
 
-// ============================================================================
-// Resource Leak & Lifecycle Regression (merged from leak_test.go)
-// ============================================================================
+// TestTimeoutStragglerWindsDownAtCheckpoint pins the in-phase cancellation
+// contract end to end: with an already-expired processing deadline
+// (ProcessingTimeout=1ns), the watchdog goroutine must stop at fn's FIRST
+// cooperative check instead of running the remaining extraction phases. The
+// document is large enough that a full extraction takes far longer than the
+// settle window; before the in-phase stage selects and the per-node walk
+// checks existed, the straggler here ran the entire extraction to completion
+// and the goroutine census could not settle.
+func TestTimeoutStragglerWindsDownAtCheckpoint(t *testing.T) {
+	// Serial: spawns a watchdog straggler goroutine that touches shared counters.
+	big := strings.Repeat("<p>filler paragraph with <a href='/f'>link</a> content</p>", 70000)
+	doc := []byte("<html><body><article>" + big + "</article></body></html>")
+
+	assertNoGoroutineLeak(t, 800*time.Millisecond, 2, func() {
+		cfg := DefaultConfig()
+		cfg.ProcessingTimeout = time.Nanosecond
+		_, err := Extract(doc, cfg)
+		if !errors.Is(err, ErrProcessingTimeout) {
+			t.Errorf("Extract with expired deadline: err = %v, want ErrProcessingTimeout", err)
+		}
+	})
+}
 
 // assertNoGoroutineLeak brackets workload between two goroutine censuses and
 // fails when the count grows beyond tolerance. It centralizes the
@@ -1178,7 +1198,9 @@ func assertNoGoroutineLeak(t *testing.T, settle time.Duration, tolerance int, wo
 	}
 }
 
-// TestGoroutineLeakInBatchProcessing tests that batch processing doesn't leak goroutines.
+// TestGoroutineLeakInBatchProcessing tests that batch processing does not
+// leak goroutines, across both entry paths: the plain API and the
+// context-carrying variant with an already-cancelled context.
 func TestGoroutineLeakInBatchProcessing(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MaxCacheEntries = 100
@@ -1195,40 +1217,32 @@ func TestGoroutineLeakInBatchProcessing(t *testing.T) {
 		contents[i] = doc
 	}
 
-	assertNoGoroutineLeak(t, 100*time.Millisecond, 5, func() {
-		for range 10 {
+	runs := []struct {
+		name  string
+		batch func()
+	}{
+		{"plain API", func() {
 			br := processor.ExtractBatch(contents)
 			if br.Failed > 0 {
 				t.Fatalf("Batch extraction failed: %v", br.Errors[0])
 			}
-		}
-	})
-}
-
-// TestGoroutineLeakInBatchWithContext tests that batch processing with context doesn't leak goroutines.
-func TestGoroutineLeakInBatchWithContext(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.MaxCacheEntries = 100
-	cfg.CacheTTL = time.Minute
-	processor, err := New(cfg)
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
-	}
-	defer func() { _ = processor.Close() }()
-
-	doc := []byte(`<html><body><p>Test content</p></body></html>`)
-	contents := make([][]byte, 100)
-	for i := range contents {
-		contents[i] = doc
-	}
-
-	assertNoGoroutineLeak(t, 100*time.Millisecond, 5, func() {
-		for range 10 {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		}},
+		{"context API", func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 			_ = processor.ExtractBatchWithContext(ctx, contents)
-			cancel()
-		}
-	})
+		}},
+	}
+
+	for _, run := range runs {
+		t.Run(run.name, func(t *testing.T) {
+			assertNoGoroutineLeak(t, 100*time.Millisecond, 5, func() {
+				for range 10 {
+					run.batch()
+				}
+			})
+		})
+	}
 }
 
 // TestGoroutineLeakInCancelledContext tests goroutine cleanup when context is cancelled.
@@ -1395,9 +1409,11 @@ func TestMemoryLeakInProcessorClose(t *testing.T) {
 // TestWithTimeoutGoroutineCleanup tests that withTimeout properly cleans up goroutines.
 // This test verifies that when timeout occurs, the background goroutine is eventually cleaned up.
 //
-// IMPORTANT: The withTimeout function has a known limitation - when timeout occurs,
-// the background goroutine continues running until fn() completes. This test ensures
-// that after fn() completes, goroutines are properly cleaned up.
+// The background goroutine winds down at its next cooperative cancellation check:
+// the stage selects in processContentWithContext plus the per-node checks in every
+// traversal walk, so a timed-out extraction no longer runs the remaining phases to
+// completion (see TestTimeoutStragglerWindsDownAtCheckpoint). This test exercises the
+// non-timeout path: goroutines from completed extractions are reclaimed promptly.
 func TestWithTimeoutGoroutineCleanup(t *testing.T) {
 	assertNoGoroutineLeak(t, 200*time.Millisecond, 5, func() {
 		// Run many quick operations - these should NOT timeout

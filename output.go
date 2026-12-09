@@ -270,6 +270,7 @@ func (p *Processor) buildFormatProcessor(imageFormat, linkFormat string) *Proces
 	// so zero the entry budget too: this short-circuits the cache-key generation and Get/Set calls in Extract,
 	// which would otherwise run as no-ops while still paying the cost of hashing the input on every format conversion.
 	cfg.MaxCacheEntries = 0
+	cfg.MaxCacheMemoryBytes = 0
 
 	return &Processor{
 		config:      &cfg,

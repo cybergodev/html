@@ -24,12 +24,11 @@ import (
 //
 // # Complexity contract
 //
-// Score is invoked once per non-inline element of the document (roughly once per block node),
-// so its cost multiplies by the element count.
-// A Score that re-walks its whole subtree makes extraction O(N²) on an N-node document — seconds of CPU on large pages.
+// Score is invoked once per non-inline element (roughly once per block node),
+// so its cost multiplies by the element count:
+// a Score that re-walks its whole subtree makes extraction O(N²) on an N-node document — seconds of CPU on large pages.
 // Prefer O(1) node-local inspection (tag name, attributes, immediate children);
-// when subtree text statistics are required,
-// cache them by node across calls rather than recomputing per invocation.
+// when subtree statistics are required, cache them by node across calls.
 type Scorer interface {
 	// Score calculates a relevance score for a content node.
 	// Higher scores indicate more likely main content.
@@ -56,6 +55,8 @@ type Scorer interface {
 // so they can be cached and returned as-is.
 // A node of any other implementation is ignored and the default enumeration runs instead.
 type ArticleFinder interface {
+	// FindArticleNode locates the article-root element;
+	// the interface documentation above specifies the full contract.
 	FindArticleNode(root ContentNode) ContentNode
 }
 
@@ -188,29 +189,16 @@ type processorStats struct {
 // New creates a new HTML processor with optional configuration.
 // If no configuration is provided, DefaultConfig() is used.
 //
-// Example usage:
-//
-//	// Simple usage with default configuration
-//	processor, err := html.New()
+//	cfg := html.DefaultConfig()
+//	cfg.MaxInputSize = 10 * 1024 * 1024
+//	cfg.Scorer = myScorer // optional: custom content scorer
+//	processor, err := html.New(cfg)
 //	if err != nil {
 //		log.Fatal(err)
 //	}
 //	defer processor.Close()
 //
-//	// With custom configuration
-//	cfg := html.DefaultConfig()
-//	cfg.MaxInputSize = 10 * 1024 * 1024
-//	cfg.InlineImageFormat = "markdown"
-//	processor, err = html.New(cfg)
-//
-//	// Or use preset configurations
-//	processor, err = html.New(html.HighSecurityConfig())
-//
-// To use a custom Scorer, set the Scorer field:
-//
-//	cfg = html.DefaultConfig()
-//	cfg.Scorer = myScorer
-//	processor, err = html.New(cfg)
+// Preset configurations (HighSecurityConfig, TextOnlyConfig, MarkdownConfig) can be passed directly.
 //
 // Returns:
 //   - ErrMultipleConfigs if more than one Config is provided
@@ -225,19 +213,16 @@ func New(cfg ...Config) (*Processor, error) {
 		return nil, err
 	}
 
-	// Pool scratch hygiene is process-global (sync.Pool): package-level calls
-	// lazily build pooled processors from poolCfg (SecurePoolClear=false), so
-	// storing c.SecurePoolClear verbatim let any unrelated package-level call
-	// silently downgrade a security posture a previous New had raised. The
-	// wiring is therefore upgrade-only: once enabled, the flag stays on for
-	// the process lifetime (see Config.SecurePoolClear).
+	// Pool scratch hygiene is process-global (sync.Pool):
+	// package-level calls lazily build pooled processors from poolCfg (SecurePoolClear=false),
+	// so storing c.SecurePoolClear verbatim let any unrelated package-level call silently downgrade a security posture a previous New had raised. The wiring is therefore upgrade-only: once enabled, the flag stays on for the process lifetime (see Config.SecurePoolClear).
 	if c.SecurePoolClear {
 		internal.SetPoolSecureClear(true)
 	}
 
 	p := &Processor{
 		config: &c,
-		cache:  internal.NewCache[[16]byte](c.MaxCacheEntries, c.CacheTTL),
+		cache:  internal.NewBoundedCache[[16]byte](c.MaxCacheEntries, c.CacheTTL, c.MaxCacheMemoryBytes, cacheResultSize),
 		audit:  newAuditCollector(c.Audit),
 		stats:  &processorStats{},
 	}
@@ -255,11 +240,7 @@ func New(cfg ...Config) (*Processor, error) {
 		p.scorer = internal.SharedDefaultScorer()
 	}
 
-	// Start background cache cleanup if caching is enabled at all and TTL and
-	// cleanup interval are configured: with MaxCacheEntries=0 the cache is
-	// disabled and always empty, so a lifetime ticker sweeping it would be
-	// pure overhead (the package-level paths zero all three knobs; a caller
-	// zeroing only MaxCacheEntries gets the same treatment here).
+	// Start background cache cleanup if caching is enabled at all and TTL and cleanup interval are configured: with MaxCacheEntries=0 the cache is disabled and always empty, so a lifetime ticker sweeping it would be pure overhead (the package-level paths zero all three knobs; a caller zeroing only MaxCacheEntries gets the same treatment here).
 	if c.MaxCacheEntries > 0 && c.CacheTTL > 0 && c.CacheCleanup > 0 {
 		p.cache.StartCleanup(c.CacheCleanup)
 	}
@@ -388,8 +369,8 @@ func (p *Processor) inputTooLargeError(op string, size int) error {
 
 // errFileTooLarge returns an *InputError when a regular file's size exceeds MaxInputSize,
 // so the file is rejected before its contents are read into memory.
-// Non-regular files (pipes, devices, sockets) report an implausible Stat size (often 0),
-// so they are never rejected here — they are bounded instead by the MaxInputSize+1 read cap in readBounded at read time. op names the public file API the caller serves,
+// Non-regular files are rejected by the ErrNotRegularFile type gate before open,
+// so the !regular passthrough now serves only directories (plausible size, exempt from the gate) and files whose type changed between Stat and read. op names the public file API the caller serves,
 // so the error identifies its true source.
 // Returns nil when the file is within the limit.
 func (p *Processor) errFileTooLarge(regular bool, size int64, op string) error {
@@ -477,6 +458,17 @@ func (p *Processor) validateAndReadFile(filePath, op string) ([]byte, error) {
 		}
 		return nil, newFileError("ReadFile", cleanPath, err)
 	}
+
+	// Type-gate before open: a FIFO blocks in open(2) until a writer appears, and devices/sockets never yield usable HTML.
+	// open(2) is not interruptible by ProcessingTimeout, so waiting there would hang the caller before any size cap can apply.
+	// Directories are exempt: opening one never blocks, preserving the long-standing "is a directory" read failure callers match on.
+	// Residual window: a path swapped to a FIFO between this Stat and the open below still
+	// blocks in open(2) — no portable Go primitive aborts an in-progress open, so the window
+	// is narrowed (not closed); readContained's same-handle re-check closes the read side.
+	if mode := info.Mode(); !mode.IsRegular() && !mode.IsDir() {
+		return nil, newFileError("ReadFile", cleanPath, ErrNotRegularFile)
+	}
+
 	if err := p.errFileTooLarge(info.Mode().IsRegular(), info.Size(), op); err != nil {
 		return nil, err
 	}
@@ -505,9 +497,8 @@ func hasParentComponent(cleanPath string) bool {
 }
 
 // readBounded reads the remaining contents of r, hard-capped at MaxInputSize+1 bytes.
-// Non-regular files (FIFOs, character devices, sockets) report an implausible Stat size — often 0 — so the Stat-based pre-checks in validateAndReadFile and readContained never reject them,
-// and a regular file can also grow between its Stat and the read.
-// Without this cap those inputs streamed unbounded bytes into memory before validateInput ever saw the length.
+// Non-regular files are rejected before open (ErrNotRegularFile), but a regular file can still grow between its Stat and the read.
+// Without this cap such a file streamed unbounded bytes into memory before validateInput ever saw the length.
 // Reading one byte past the limit distinguishes "exactly at the limit" from "over the limit" so the standard ErrInputTooLarge error is produced here,
 // identical to the byte-input path. op names the public file API the caller serves (see validateAndReadFile).
 func (p *Processor) readBounded(r io.Reader, path, op string) ([]byte, error) {
@@ -541,6 +532,15 @@ func (p *Processor) readContained(cleanPath, op string) ([]byte, error) {
 		return nil, newFileError("ReadFile", cleanPath, fmt.Errorf("invalid AllowedBaseDir: %w", err))
 	}
 
+	// Type-gate before open on the path; Stat errors are deliberately ignored so a missing or
+	// unreadable target keeps failing in the open below and the base-resolution error precedence is unchanged.
+	// Without this gate a FIFO inside the allowed tree would block in open(2) before any other check runs.
+	if info, err := os.Stat(cleanPath); err == nil {
+		if mode := info.Mode(); !mode.IsRegular() && !mode.IsDir() {
+			return nil, newFileError("ReadFile", cleanPath, ErrNotRegularFile)
+		}
+	}
+
 	f, err := os.Open(cleanPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -568,14 +568,17 @@ func (p *Processor) readContained(cleanPath, op string) ([]byte, error) {
 	}
 
 	// Pre-check size against MaxInputSize on the same verified handle (no second path resolution, no TOCTOU window) so an oversized file inside the allowed tree is rejected before its contents are loaded into memory.
+	// The same handle stat re-checks the file type, closing the window where a path swapped to a FIFO between the pre-open Stat and open.
 	if info, err := f.Stat(); err == nil {
+		if mode := info.Mode(); !mode.IsRegular() && !mode.IsDir() {
+			return nil, newFileError("ReadFile", cleanPath, ErrNotRegularFile)
+		}
 		if err := p.errFileTooLarge(info.Mode().IsRegular(), info.Size(), op); err != nil {
 			return nil, err
 		}
 	}
 
-	// The Stat pre-check cannot see non-regular files (pipes under the allowed tree, devices) or growth since the Stat;
-	// readBounded enforces the byte ceiling on the actual read.
+	// readBounded still enforces the byte ceiling on the actual read for files that grow after the Stat pre-check.
 	return p.readBounded(f, cleanPath, op)
 }
 

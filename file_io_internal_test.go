@@ -14,6 +14,7 @@ package html
 //     still are.
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -195,4 +196,77 @@ func TestReadContainedOpenErrors(t *testing.T) {
 	if _, err := p.readContained("bad\x00name.html", "ExtractFromFile"); err == nil {
 		t.Error("readContained(NUL in name) = nil error, want an open error")
 	}
+}
+
+// ---- Direct guards: file pipeline and containment edges ----
+
+// TestFileIODirectGuards drives the file pipeline's guard branches the
+// well-formed caller paths cannot reach: nil/closed processors on the
+// format-switch helpers, the contained-read file-not-found branch, and the
+// containment comparison helpers across case and length boundaries.
+func TestFileIODirectGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("extractFromFileWithFormats degenerate receivers", func(t *testing.T) {
+		t.Parallel()
+		var nilP *Processor
+		if _, err := nilP.extractFromFileWithFormats("x.html", "markdown", "markdown"); err == nil {
+			t.Error("nil processor returned nil error")
+		}
+		p, err := New(DefaultConfig())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := p.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if _, err := p.extractFromFileWithFormats("x.html", "markdown", "markdown"); err != ErrProcessorClosed {
+			t.Errorf("closed processor error = %v, want ErrProcessorClosed", err)
+		}
+		if _, err := p.extractFromFileWithFormatsWithContext(context.Background(), "no-such-file.html", "markdown", "markdown"); err == nil {
+			t.Error("missing file returned nil error")
+		}
+	})
+
+	t.Run("readContained missing file inside base", func(t *testing.T) {
+		t.Parallel()
+		base := t.TempDir()
+		cfg := DefaultConfig()
+		cfg.AllowedBaseDir = base
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+		missing := filepath.Join(base, "missing.html")
+		_, err = p.readContained(missing, "ExtractFromFile")
+		if err == nil {
+			t.Fatal("missing file inside the allowed base returned nil error")
+		}
+		var fileErr *FileError
+		if !errors.As(err, &fileErr) {
+			t.Fatalf("error = %T (%v), want *FileError", err, err)
+		}
+	})
+
+	t.Run("pathWithin boundaries", func(t *testing.T) {
+		t.Parallel()
+		// Casing differences must not break containment on case-insensitive
+		// filesystems, and a shorter target outside the base must fail.
+		cases := []struct {
+			base, target string
+			want         bool
+		}{
+			{"C:/base", "C:/base/sub/x.html", true},
+			{"C:/Base", "c:/base/sub/x.html", true},
+			{"C:/base", "C:/beyond/x.html", false},
+			{"C:/base", "C:/base", true},
+			{"C:/base", "C:/b", false},
+		}
+		for _, tc := range cases {
+			if got := pathWithin(tc.base, tc.target); got != tc.want {
+				t.Errorf("pathWithin(%q, %q) = %v, want %v", tc.base, tc.target, got, tc.want)
+			}
+		}
+	})
 }

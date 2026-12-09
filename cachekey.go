@@ -61,6 +61,9 @@ func (p *Processor) generateCacheKey(data []byte) [16]byte {
 	// which is correct because auto-detect is deterministic for the same bytes.
 	_, _ = h.WriteString(p.config.Encoding)
 
+	// Completeness note: the key deliberately mixes only a subset of Config.
+	// That is sound because a Processor's Config is immutable after New — every other output-affecting field (BaseURL, ResolveRelativeURLs, EnableSanitization, ...) is constant for the cache's lifetime, so the mixed fields are defense-in-depth against future per-call config mutation, not an exhaustive enumeration. If Config ever becomes mutable per call, every output-affecting field must join the key.
+
 	// Hash the entire input.
 	// An earlier version sampled five windows (about 4KB) of documents larger than 64KB,
 	// which made the key blind to every byte outside those windows: two same-length documents differing only in the unsampled middle produced the same key,

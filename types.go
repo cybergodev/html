@@ -1,7 +1,6 @@
 package html
 
-// ============================================================================
-// ContentNode Interface (for Scorer abstraction)
+// ============================================================================ ContentNode Interface (for Scorer abstraction)
 // ============================================================================
 
 // NodeAttr represents a single HTML node attribute.

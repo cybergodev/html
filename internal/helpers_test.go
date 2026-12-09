@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -1399,7 +1400,7 @@ func TestExtractTextWithStructureHTMLEntities(t *testing.T) {
 			}
 
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(doc, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
 			result := CleanText(tb.String())
 
 			for _, mustContain := range tt.contains {
@@ -1429,4 +1430,134 @@ func ExampleGetTextContent() {
 	result := GetTextContent(doc)
 	fmt.Println(result)
 	// Output:  © 2025 — All rights reserved
+}
+
+// ---- Direct guards: walker cancellation, empty text nodes, list edges ----
+
+// TestHelpersDirectGuards drives the helper guards that the document-shaped
+// public paths cannot reach: nil and mid-walk-cancelled contexts in
+// WalkNodesCtx, empty text nodes in the content-length walks, the NBSP and
+// '\r' branches of normalizedLength, and the malformed-list prefix edges.
+func TestHelpersDirectGuards(t *testing.T) {
+	t.Parallel()
+
+	emptyTextNode := &html.Node{Type: html.TextNode, Data: ""}
+
+	t.Run("WalkNodesCtx nil ctx defaults to background", func(t *testing.T) {
+		t.Parallel()
+		doc, _ := html.Parse(strings.NewReader(`<body><p>x</p></body>`))
+		visited := 0
+		if err := WalkNodesCtx(nil, doc, func(*html.Node) bool { //nolint:staticcheck // deliberately nil
+			visited++
+			return true
+		}); err != nil {
+			t.Errorf("WalkNodesCtx(nil ctx) error = %v, want nil", err)
+		}
+		if visited == 0 {
+			t.Error("WalkNodesCtx(nil ctx) visited no nodes")
+		}
+	})
+
+	t.Run("WalkNodesCtx reports mid-walk cancellation", func(t *testing.T) {
+		t.Parallel()
+		doc, _ := html.Parse(strings.NewReader(`<body><p>one</p><p>two</p><p>three</p></body>`))
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		err := WalkNodesCtx(ctx, doc, func(n *html.Node) bool {
+			if n.Type == html.ElementNode && n.Data == "p" {
+				cancel() // second paragraph aborts the walk
+			}
+			return true
+		})
+		if err == nil {
+			t.Error("mid-walk cancel returned nil error, want context cancellation")
+		}
+	})
+
+	t.Run("empty text nodes are no-ops in length walks", func(t *testing.T) {
+		t.Parallel()
+		root := &html.Node{Type: html.ElementNode, Data: "p"}
+		root.AppendChild(emptyTextNode)
+		root.AppendChild(&html.Node{Type: html.TextNode, Data: "tail"})
+		if got := textContentImpl(root, false); got != "tail" {
+			t.Errorf("textContentImpl with empty text node = %q, want %q", got, "tail")
+		}
+		if got := TextContentLength(root); got != len("tail") {
+			t.Errorf("TextContentLength with empty text node = %d, want %d", got, len("tail"))
+		}
+	})
+
+	t.Run("normalizedLength newline and NBSP triggers", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name string
+			in   string
+			want int
+		}{
+			{"carriage return counts", "a\rb", 3},
+			{"NBSP pair folds to one", "a\xc2\xa0b", 3},
+			{"lone C2 lead byte passes through", "a\xc2!", 3},
+		}
+		for _, tt := range tests {
+			if got := normalizedLength(tt.in); got != tt.want {
+				t.Errorf("%s: normalizedLength(%q) = %d, want %d", tt.name, tt.in, got, tt.want)
+			}
+		}
+	})
+
+	t.Run("ExtractPaddingLeft rejects unparseable values", func(t *testing.T) {
+		t.Parallel()
+		doc, _ := html.Parse(strings.NewReader(`<div style="padding-left: garbage">x</div>`))
+		var div *html.Node
+		walkAll(doc, func(n *html.Node) {
+			if n.Type == html.ElementNode && n.Data == "div" && div == nil {
+				div = n
+			}
+		})
+		if got := extractPaddingLeft(div); got != 0 {
+			t.Errorf("extractPaddingLeft(garbage) = %d, want 0", got)
+		}
+	})
+
+	t.Run("getListPrefix three-deep nesting", func(t *testing.T) {
+		t.Parallel()
+		if got := getListPrefix(100); got != "      - " {
+			t.Errorf("getListPrefix(100) = %q, want the 6-space level-3 marker", got)
+		}
+	})
+
+	t.Run("listItemPrefix guards", func(t *testing.T) {
+		t.Parallel()
+		if got := listItemPrefix(nil); got != "" {
+			t.Errorf("listItemPrefix(nil) = %q, want empty", got)
+		}
+		// An <li> with no list ancestor must produce no marker rather than
+		// indexing out of range.
+		doc, _ := html.Parse(strings.NewReader(`<li>orphan</li>`))
+		var li *html.Node
+		walkAll(doc, func(n *html.Node) {
+			if n.Type == html.ElementNode && n.Data == "li" && li == nil {
+				li = n
+			}
+		})
+		if got := listItemPrefix(li); got != "" {
+			t.Errorf("listItemPrefix(orphan li) = %q, want empty", got)
+		}
+	})
+
+	t.Run("definitionPrefix guards", func(t *testing.T) {
+		t.Parallel()
+		// A <dd> with no <dl> ancestor must produce no prefix rather than
+		// underflowing the depth.
+		doc, _ := html.Parse(strings.NewReader(`<dd>orphan</dd>`))
+		var dd *html.Node
+		walkAll(doc, func(n *html.Node) {
+			if n.Type == html.ElementNode && n.Data == "dd" && dd == nil {
+				dd = n
+			}
+		})
+		if got := definitionPrefix(dd); got != "" {
+			t.Errorf("definitionPrefix(orphan dd) = %q, want empty", got)
+		}
+	})
 }

@@ -201,7 +201,7 @@ func (p *Processor) ReadPageWithContext(ctx context.Context, htmlBytes []byte) (
 	})
 }
 
-// readPageFromFileCore is the shared preamble of the eight ReadPageFromFile* methods: panic recovery,
+// readPageFromFileCore is the shared preamble of the six ReadPageFromFile* methods: panic recovery,
 // the early cancellation check (WithContext variants only), the closed-processor guard,
 // and the bounded, security-checked file read. ctxAware marks the WithContext variants,
 // whose documented contract observes ctx before the uncancellable file read so a cancelled context outranks a *FileError — without that check the same input returned context.Canceled on one path and a *FileError on the other.
@@ -229,7 +229,7 @@ func (p *Processor) readPageFromFileCore(ctx context.Context, ctxAware bool, fil
 // use this when you have a file path instead of raw bytes.
 //
 // Returns the same errors as [Processor.ReadPage],
-// plus a *FileError wrapping ErrFileNotFound or ErrInvalidFilePath,
+// plus a *FileError wrapping ErrFileNotFound, ErrInvalidFilePath, or ErrNotRegularFile (FIFOs, devices, sockets are rejected before open),
 // or a path-traversal rejection (which wraps ErrInvalidFilePath) for file-access failures (see Config.AllowedBaseDir to confine reads to a trusted directory).
 func (p *Processor) ReadPageFromFile(filePath string) (*ReadResult, error) {
 	data, err := p.readPageFromFileCore(context.Background(), false, filePath, "ReadPageFromFile")
@@ -310,7 +310,7 @@ func (p *Processor) ReadPageToMarkdownTextWithContext(ctx context.Context, htmlB
 // For the link-free form see ReadPageFromFileToMarkdownText.
 //
 // Returns the same errors as [Processor.ReadPage],
-// plus a *FileError wrapping ErrFileNotFound or ErrInvalidFilePath,
+// plus a *FileError wrapping ErrFileNotFound, ErrInvalidFilePath, or ErrNotRegularFile (FIFOs, devices, sockets are rejected before open),
 // or a path-traversal rejection (which wraps ErrInvalidFilePath) for file-access failures (see Config.AllowedBaseDir to confine reads to a trusted directory).
 func (p *Processor) ReadPageFromFileToMarkdown(filePath string) (string, error) {
 	data, err := p.readPageFromFileCore(context.Background(), false, filePath, "ReadPageFromFileToMarkdown")
@@ -338,7 +338,7 @@ func (p *Processor) ReadPageFromFileToMarkdownWithContext(ctx context.Context, f
 // use this when you have a file path instead of raw bytes.
 //
 // Returns the same errors as [Processor.ReadPage],
-// plus a *FileError wrapping ErrFileNotFound or ErrInvalidFilePath,
+// plus a *FileError wrapping ErrFileNotFound, ErrInvalidFilePath, or ErrNotRegularFile (FIFOs, devices, sockets are rejected before open),
 // or a path-traversal rejection (which wraps ErrInvalidFilePath) for file-access failures (see Config.AllowedBaseDir).
 func (p *Processor) ReadPageFromFileToMarkdownText(filePath string) (string, error) {
 	data, err := p.readPageFromFileCore(context.Background(), false, filePath, "ReadPageFromFileToMarkdownText")
@@ -360,11 +360,10 @@ func (p *Processor) ReadPageFromFileToMarkdownTextWithContext(ctx context.Contex
 	return p.ReadPageToMarkdownTextWithContext(ctx, data)
 }
 
-// readPageWithContext is the shared ReadPage pipeline: the runPipeline
-// skeleton (validation, encoding detection, timeout-wrapped processing,
-// statistics and audit accounting) with the segmentation stage body. ReadPage
-// does not cache, so the returned result is owned by the caller without
-// cloning.
+// readPageWithContext is the shared ReadPage pipeline: the runPipeline skeleton (validation,
+// encoding detection, timeout-wrapped processing,
+// statistics and audit accounting) with the segmentation stage body. ReadPage does not cache,
+// so the returned result is owned by the caller without cloning.
 func (p *Processor) readPageWithContext(ctx context.Context, htmlBytes []byte) (*ReadResult, error) {
 	result, elapsed, err := runPipeline(p, ctx, "ReadPage", htmlBytes, nil, func(stageCtx context.Context, utf8Content string) (*ReadResult, error) {
 		return p.readContentWithContext(stageCtx, utf8Content)
@@ -408,7 +407,7 @@ func (p *Processor) readContentWithContext(ctx context.Context, htmlContent stri
 	default:
 	}
 
-	if err := p.validateDepthTraversal(doc, 0); err != nil {
+	if err := p.validateDepthTraversal(ctx, doc, 0); err != nil {
 		return nil, err
 	}
 
@@ -431,20 +430,22 @@ func (p *Processor) readContentWithContext(ctx context.Context, htmlContent stri
 	default:
 	}
 
-	return p.readFromDocument(doc, meta)
+	return p.readFromDocument(ctx, doc, meta)
 }
 
 // readFromDocument segments the sanitized document and builds the ReadResult: per-section text with inline links (and images) formatted per config,
 // links resolved against the page base, empty sections dropped,
 // and adjacent same-kind sections merged.
-func (p *Processor) readFromDocument(doc *stdxhtml.Node, meta internal.Metadata) (*ReadResult, error) {
+// ctx is checked before each section and inside the per-section walks;
+// a done context abandons the remaining sections and the caller reports the error.
+func (p *Processor) readFromDocument(ctx context.Context, doc *stdxhtml.Node, meta internal.Metadata) (*ReadResult, error) {
 	result := &ReadResult{}
 
 	// Resolve the base once: sections' link/image URLs are resolved against it before inline formatting,
 	// so the rendered [text](URL)/<a href> forms carry absolute URLs — what a text-only consumer needs to act on a link.
 	baseURL := p.config.BaseURL
 	if p.config.ResolveRelativeURLs && baseURL == "" {
-		baseURL = p.detectBaseURL(doc)
+		baseURL = p.detectBaseURL(ctx, doc)
 	}
 
 	// The article-node fallback for pages whose regions are all div soup with no landmarks: reuse the exact selection logic of the Extract path so custom scorers and the listing heuristic keep working.
@@ -454,7 +455,7 @@ func (p *Processor) readFromDocument(doc *stdxhtml.Node, meta internal.Metadata)
 		if !p.config.ExtractArticle {
 			return nil
 		}
-		if n, m := p.extractArticleNode(d); n != nil &&
+		if n, m := p.extractArticleNode(ctx, d); n != nil &&
 			(m == extractionMethodArticle || m == extractionMethodListing) {
 			return n
 		}
@@ -476,7 +477,7 @@ func (p *Processor) readFromDocument(doc *stdxhtml.Node, meta internal.Metadata)
 	if mainNode != nil {
 		titleMethod = extractionMethodArticle
 	}
-	result.Title = p.resolveTitle(doc, mainNode, titleMethod, meta)
+	result.Title = p.resolveTitle(ctx, doc, mainNode, titleMethod, meta)
 	if p.config.ExtractMetadata {
 		result.Author = meta.Author
 		result.PublishedTime = parsePublishedTime(meta.PublishedTime)
@@ -497,12 +498,19 @@ func (p *Processor) readFromDocument(doc *stdxhtml.Node, meta internal.Metadata)
 	}
 	needsImageTokens := imageFormat != FormatNone
 	wantImages := p.config.PreserveImages || needsImageTokens
-	// Link tokens are always emitted: "none" became "markdown" above, so
-	// unlike images there is no format knob that turns them off.
+	// Link tokens are always emitted: "none" became "markdown" above,
+	// so unlike images there is no format knob that turns them off.
 	wantLinks := true
 
 	sections := make([]PageSection, 0, len(specs))
 	for i := range specs {
+		// Cooperative cancellation checkpoint: one iteration per page section.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+		}
+
 		spec := &specs[i]
 
 		// A section root that is itself hidden is invisible content: drop the whole section (cleaning never removes roots, so the check belongs here).
@@ -523,10 +531,10 @@ func (p *Processor) readFromDocument(doc *stdxhtml.Node, meta internal.Metadata)
 		if spec.Chrome {
 			internal.RemoveHiddenElementsReader(spec.Node)
 		} else {
-			internal.CleanContentNode(spec.Node)
+			internal.CleanContentNode(ctx, spec.Node)
 		}
 
-		images, links := p.extractImagesAndLinks(spec.Node, wantImages, wantLinks, spec.Chrome)
+		images, links := p.extractImagesAndLinks(ctx, spec.Node, wantImages, wantLinks, spec.Chrome)
 		// The ResolveRelativeURLs contract lives in resolveURLIfEnabled (links.go);
 		// a hand-inlined gate here could drift from the rest of the link family.
 		for j := range images {
@@ -546,7 +554,7 @@ func (p *Processor) readFromDocument(doc *stdxhtml.Node, meta internal.Metadata)
 			imgCounter = &imageCounter
 		}
 		linkCounterPtr = &linkCounter // wantLinks is invariantly true
-		raw := p.sectionText(spec, imgCounter, linkCounterPtr)
+		raw := p.sectionText(ctx, spec, imgCounter, linkCounterPtr)
 		// Links before images (same order as the Extract path): labels carry [IMAGE:n] placeholders through the link pass,
 		// then the image pass nests their markdown inside the constructs.
 		// Re-normalize after the substitution: a placeholder that collapses to nothing (an empty-label anchor with no usable href) leaves its two flanking spaces adjacent,
@@ -573,6 +581,15 @@ func (p *Processor) readFromDocument(doc *stdxhtml.Node, meta internal.Metadata)
 			section.Images = images
 		}
 		sections = append(sections, section)
+	}
+
+	// Cancellation during the final section's processing would otherwise return that
+	// section's partial text/links as a successful read (the per-section checkpoints
+	// above only guard earlier iterations).
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
 	}
 
 	// Dedup before merging: merge fuses adjacent same-kind sections first and would bake the duplicate's text into the kept section,
@@ -723,12 +740,13 @@ func removeImageTokenSpans(s string) string {
 
 // sectionText extracts spec's text through the mode-appropriate walker.
 // The pooled TrackedBuilder is obtained and returned here so both modes share the buffer-reuse discipline of the Extract path.
-func (p *Processor) sectionText(spec *internal.PageSectionSpec, imageCounter, linkCounter *int) string {
+// On cancellation the text is partial; the section-loop checkpoint discards it.
+func (p *Processor) sectionText(ctx context.Context, spec *internal.PageSectionSpec, imageCounter, linkCounter *int) string {
 	tb := internal.GetTrackedBuilder()
 	if spec.Chrome {
-		internal.ExtractChromeTextWithStructure(spec.Node, tb, imageCounter, linkCounter, p.config.TableFormat)
+		internal.ExtractChromeTextWithStructure(ctx, spec.Node, tb, imageCounter, linkCounter, p.config.TableFormat)
 	} else {
-		internal.ExtractTextWithStructureAndImages(spec.Node, tb, imageCounter, linkCounter, p.config.TableFormat)
+		internal.ExtractTextWithStructureAndImages(ctx, spec.Node, tb, imageCounter, linkCounter, p.config.TableFormat)
 	}
 	text := internal.CleanTextBytes(tb.Bytes())
 	internal.PutTrackedBuilder(tb)

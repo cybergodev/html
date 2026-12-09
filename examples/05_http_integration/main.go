@@ -1,3 +1,4 @@
+// Package main demonstrates integrating extraction into an HTTP service.
 package main
 
 import (
@@ -30,8 +31,8 @@ func main() {
 	defer func() { _ = processor.Close() }()
 
 	// All fetches go through one shared client with an explicit timeout.
-	// Never use the default client behind http.Get in production: it has no
-	// timeout, so a stalled server stalls the caller forever.
+	// Never use the default client behind http.Get in production: it has no timeout,
+	// so a stalled server stalls the caller forever.
 	httpClient := createHTTPClient(10 * time.Second)
 
 	// ============================================================
@@ -86,8 +87,8 @@ func main() {
 	fmt.Println("\n3. Configure HTTP Client")
 	fmt.Println("-------------------------")
 
-	// This is the client sections 1-2 already used; its transport tuning
-	// (idle-connection reuse) pays off when fetching many URLs from one host.
+	// This is the client sections 1-2 already used;
+	// its transport tuning (idle-connection reuse) pays off when fetching many URLs from one host.
 	fmt.Println("HTTP Client Configuration (used throughout):")
 	fmt.Println("  Timeout: 10 seconds")
 	fmt.Println("  Max Idle Conns: 10 (per host: 10)")
@@ -123,9 +124,7 @@ func main() {
 	fmt.Printf("Success: %d, Failed: %d, Cancelled: %d\n",
 		batchResult.Success, batchResult.Failed, batchResult.Cancelled)
 
-	// ============================================================
-	// Summary
-	// ============================================================
+	// ============================================================ Summary ============================================================
 	fmt.Println("\n=== Best Practices ===")
 	fmt.Println("• Set HTTP timeouts (10-30 seconds)")
 	fmt.Println("• Reuse processor across requests")
@@ -134,8 +133,7 @@ func main() {
 	fmt.Println("• Validate responses before processing")
 }
 
-// fetchURL fetches content from a URL using the given client (which should
-// carry a timeout — see createHTTPClient).
+// fetchURL fetches content from a URL using the given client (which should carry a timeout — see createHTTPClient).
 func fetchURL(client *http.Client, url string) ([]byte, error) {
 	resp, err := client.Get(url)
 	if err != nil {
@@ -150,8 +148,8 @@ func fetchURL(client *http.Client, url string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-// processURLsConcurrently processes multiple URLs concurrently, sharing one
-// processor and one HTTP client across all worker goroutines.
+// processURLsConcurrently processes multiple URLs concurrently,
+// sharing one processor and one HTTP client across all worker goroutines.
 func processURLsConcurrently(client *http.Client, processor *html.Processor, urls []string) []URLResult {
 	var wg sync.WaitGroup
 	results := make([]URLResult, len(urls))
@@ -189,16 +187,18 @@ func createHTTPClient(timeout time.Duration) *http.Client {
 			MaxIdleConns:        10,
 			MaxIdleConnsPerHost: 10,
 			IdleConnTimeout:     90 * time.Second,
-			DisableCompression:  false,
 		},
 	}
 }
 
 // URLResult represents the result of processing a URL
 type URLResult struct {
-	URL    string
+	// URL is the requested address.
+	URL string
+	// Result is the extraction result; nil when processing failed.
 	Result *html.Result
-	Error  error
+	// Error is the failure reason; nil on success.
+	Error error
 }
 
 // createMockServer creates a test server with sample HTML content

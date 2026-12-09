@@ -1,8 +1,7 @@
 package internal
 
 // AuditRecorder defines the interface for recording security audit events.
-// This interface is used internally to decouple the sanitization code from
-// the main audit implementation.
+// This interface is used internally to decouple the sanitization code from the main audit implementation.
 type AuditRecorder interface {
 	// RecordBlockedTag records when a dangerous tag is removed.
 	RecordBlockedTag(tag string)

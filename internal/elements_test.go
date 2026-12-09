@@ -176,3 +176,96 @@ func TestInsidePrimaryContent(t *testing.T) {
 		}
 	})
 }
+
+// ---- Direct guards: namespace/block predicates and hidden-policy edges ----
+
+// TestElementPredicateDirectGuards drives the element-classification
+// predicates' nil guards and the branch edges the parsed-document paths
+// cannot produce: custom-tag namespace handling, multi-line block rules,
+// structured-data tags, and the responsive-suffix/hidden-element boundaries.
+func TestElementPredicateDirectGuards(t *testing.T) {
+	t.Parallel()
+
+	node := func(src string) *html.Node {
+		doc, err := html.Parse(strings.NewReader(src))
+		if err != nil {
+			panic(err)
+		}
+		var found *html.Node
+		var walk func(*html.Node)
+		walk = func(n *html.Node) {
+			if found == nil && n.Type == html.ElementNode {
+				found = n
+			}
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walk(c)
+			}
+		}
+		walk(doc)
+		return found
+	}
+
+	t.Run("ShouldTreatNamespaceTagAsInline nil and long content", func(t *testing.T) {
+		t.Parallel()
+		if ShouldTreatNamespaceTagAsInline(nil) {
+			t.Error("nil node reported inline")
+		}
+		long := node(`<ix:nonNumeric>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</ix:nonNumeric>`)
+		if ShouldTreatNamespaceTagAsInline(long) {
+			t.Error(">50-char namespace content reported inline")
+		}
+	})
+
+	t.Run("ShouldTreatAsBlockElement guards and multi-line rule", func(t *testing.T) {
+		t.Parallel()
+		if ShouldTreatAsBlockElement(nil) {
+			t.Error("nil node reported block")
+		}
+		multiline := node(`<ix:header>` + "\nline1\nline2\n" + `</ix:header>`)
+		if !ShouldTreatAsBlockElement(multiline) {
+			t.Error("multi-line namespace content not reported block")
+		}
+	})
+
+	t.Run("isStructuredDataTag boundaries", func(t *testing.T) {
+		t.Parallel()
+		// Heuristic: hyphen/underscore or a name longer than 8 bytes reads as
+		// a structured-data field; short plain tags do not.
+		for _, tag := range []string{"", "p", "div", "script"} {
+			if isStructuredDataTag(tag) {
+				t.Errorf("isStructuredDataTag(%q) = true, want false", tag)
+			}
+		}
+		for _, tag := range []string{"ix:non-numeric", "data_table", "longtagname"} {
+			if !isStructuredDataTag(tag) {
+				t.Errorf("isStructuredDataTag(%q) = false, want true", tag)
+			}
+		}
+	})
+
+	t.Run("responsive-hidden suffix boundary", func(t *testing.T) {
+		t.Parallel()
+		// "hidden" with no responsive suffix left to match is the boundary
+		// the suffix scanner must decline.
+		if isResponsiveHiddenSuffix("hidden", len("hidden")) {
+			t.Error("bare hidden token treated as responsive-suffixed")
+		}
+		if hasBreakpointDisplayClass("xl:hidden") != hasBreakpointDisplayClass("hidden") {
+			t.Error("breakpoint-prefixed and bare hidden disagree unexpectedly")
+		}
+	})
+
+	t.Run("isHiddenElement nil guard", func(t *testing.T) {
+		t.Parallel()
+		if isHiddenElement(nil, func(string) bool { return true }) {
+			t.Error("nil node reported hidden")
+		}
+	})
+
+	t.Run("asciiTrimSpaceLower all-whitespace", func(t *testing.T) {
+		t.Parallel()
+		if got := asciiTrimSpaceLower("  \t "); got != "" {
+			t.Errorf("asciiTrimSpaceLower(whitespace) = %q, want empty", got)
+		}
+	})
+}

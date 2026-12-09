@@ -19,6 +19,7 @@ package table
 // machinery was deleted (owner decision) rather than kept aligned.
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"testing"
@@ -131,7 +132,7 @@ func TestExtractTableDataExpansionCapMultiRow(t *testing.T) {
 	const rows, colspan = 100, 1000
 	markup := "<table>" + strings.Repeat(`<tr><td colspan="1000">x</td></tr>`, rows) + "</table>"
 	p := NewProcessor(capTestAccessor{}, capTestWalker{})
-	data := p.extractTableData(parseCapTestTable(t, markup), "markdown", nil)
+	data := p.extractTableData(context.Background(), parseCapTestTable(t, markup), "markdown", nil)
 
 	total := 0
 	for _, row := range data {
@@ -158,7 +159,7 @@ func TestExtractTableDataExpansionCap(t *testing.T) {
 
 	markup := "<table><tr>" + strings.Repeat(`<td colspan="1000">x</td>`, 20) + "</tr></table>"
 	p := NewProcessor(capTestAccessor{}, capTestWalker{})
-	rows := p.extractTableData(parseCapTestTable(t, markup), "markdown", nil)
+	rows := p.extractTableData(context.Background(), parseCapTestTable(t, markup), "markdown", nil)
 
 	total := 0
 	for _, row := range rows {
@@ -361,7 +362,7 @@ func TestExtractWithCellTextOverride(t *testing.T) {
 
 	p := NewProcessor(capTestAccessor{}, capTestWalker{})
 	tb := NewTrackedBuilder()
-	p.ExtractWithCellText(parseCapTestTable(t, markup), tb, "markdown", cellText)
+	p.ExtractWithCellText(context.Background(), parseCapTestTable(t, markup), tb, "markdown", cellText)
 	out := tb.String()
 
 	if !strings.Contains(out, "CB:th") || !strings.Contains(out, "CB:td") {
@@ -377,8 +378,8 @@ func TestExtractWithCellTextOverride(t *testing.T) {
 	// A nil callback takes the accessor path and matches Extract byte-for-byte.
 	tbl := parseCapTestTable(t, markup)
 	tbNil, tbPlain := NewTrackedBuilder(), NewTrackedBuilder()
-	p.ExtractWithCellText(tbl, tbNil, "markdown", nil)
-	p.Extract(tbl, tbPlain, "markdown")
+	p.ExtractWithCellText(context.Background(), tbl, tbNil, "markdown", nil)
+	p.Extract(context.Background(), tbl, tbPlain, "markdown")
 	if tbNil.String() != tbPlain.String() {
 		t.Errorf("nil cellText diverged from Extract:\n%q\n%q", tbNil.String(), tbPlain.String())
 	}
@@ -488,4 +489,80 @@ func TestWriteMarkdownCellTextControlChars(t *testing.T) {
 	if got, want := tb.String(), `a\|b\\c d e`; got != want {
 		t.Errorf("writeMarkdownCellText = %q, want %q", got, want)
 	}
+}
+
+// ---- Direct guards: renderer boundaries reached only off the main path ----
+
+// TestRendererDirectGuards drives the renderer helpers' boundary branches
+// that the public render paths cannot reach: rowspan fills longer than the
+// span, the grid-cell clamp on huge tables, alignment defaults for empty
+// input, width sanitization edges, and the TrackedBuilder Grow contract.
+func TestRendererDirectGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("spannedFill pads short fill with spaces", func(t *testing.T) {
+		t.Parallel()
+		cell := spannedFill("")
+		if cell.Text != " " {
+			t.Errorf("spannedFill(empty) = %q, want a single-space cell", cell.Text)
+		}
+	})
+
+	t.Run("calculateMaxColumns clamps to the grid budget", func(t *testing.T) {
+		t.Parallel()
+		// One row of many columns: the clamp must keep rows*cols under
+		// maxGridCells and never return zero.
+		wide := [][]CellData{make([]CellData, 1<<22)}
+		got := calculateMaxColumns(wide)
+		if got < 1 || got*len(wide) > maxGridCells {
+			t.Errorf("calculateMaxColumns(wide) = %d rows=%d, outside the grid budget", got, len(wide))
+		}
+	})
+
+	t.Run("column alignments default to --- for empty input", func(t *testing.T) {
+		t.Parallel()
+		aligns := calculateColumnAlignments(nil, 3)
+		for i, a := range aligns {
+			if a != "---" {
+				t.Errorf("aligns[%d] = %q, want ---", i, a)
+			}
+		}
+	})
+
+	t.Run("sanitizeCSSWidth edges", func(t *testing.T) {
+		t.Parallel()
+		if got := sanitizeCSSWidth(""); got != "" {
+			t.Errorf("sanitizeCSSWidth(empty) = %q, want empty", got)
+		}
+		if got := sanitizeCSSWidth(`120px"; alert(`); got != "120pxalert" {
+			t.Errorf("sanitizeCSSWidth(injection) = %q, want stripped to 120pxalert", got)
+		}
+	})
+
+	t.Run("TrackedBuilder Grow contract", func(t *testing.T) {
+		t.Parallel()
+		tb := NewTrackedBuilder()
+		defer func() {
+			if r := recover(); r == nil {
+				t.Error("Grow(-1) did not panic")
+			}
+		}()
+		tb.Grow(-1)
+	})
+
+	t.Run("extract normalizes empty and spaced table formats", func(t *testing.T) {
+		t.Parallel()
+		acc := capTestAccessor{}
+		p := NewProcessor(acc, capTestWalker{})
+		doc := parseCapTestTable(t, `<table><tr><td>a</td></tr></table>`)
+		// The format normalization (trim + lower + empty→markdown) must not
+		// panic or miss-render on values config validation never sees.
+		for _, format := range []string{"", "  ", "MARKDOWN", "HTML"} {
+			tb := NewTrackedBuilder()
+			p.Extract(context.Background(), doc, tb, format)
+			if tb.Len() == 0 {
+				t.Errorf("format %q produced empty output", format)
+			}
+		}
+	})
 }

@@ -4,6 +4,55 @@ All notable changes to the cybergodev/html library will be documented in this fi
 
 ---
 
+## v1.5.2 - Encoding Robustness, Bounded Cache & Full-Pipeline Cancellation (2026-12-10)
+
+### Fixed
+- Encoding: documents with scattered invalid UTF-8 bytes no longer flip wholesale to windows-1252 (mojibake) or fail extraction — invalid runs substitute U+FFFD instead
+- Encoding: BOM-less UTF-16 documents decode as UTF-16LE/BE instead of passing NUL-interleaved bytes through as "utf-8"
+- Encoding: `iso-8859-1`/`latin1` decode as windows-1252 per WHATWG (0x80–0x9F no longer yield invisible C1 controls)
+- Encoding: `charset=` declarations are honored only inside `<meta>` tag spans, and an explicit legacy declaration now wins over UTF-8 tolerance end-to-end, matching browsers
+- Cache hits return directly with the original `ProcessingTime` — the redundant deep copy is gone and TTL no longer slides on every hit
+- Cooperative cancellation spans the whole processing phase (scorer fold, text/link/media walks, table rows, reader sections) — a fired timeout winds down at the next checkpoint instead of running every remaining stage to completion
+- Synchronous cancellation no longer returns silent partial results — post-phase cancellation surfaces the context error
+- Plain-path table cells and captions no longer leak `<template>`/`<svg>` text; svg/math no longer leak when `EnableSanitization=false`
+- `ExtractArticle=false` narrows content to `<body>` per the documented contract — the page `<title>` no longer prepends to `Text`
+- `rel="nofollow"` matches whole space-separated tokens ("notnofollow" is no longer flagged); `IsDecorative` is true for whitespace-only `alt`
+- Canonical URL detection unified: case/whitespace-insensitive matching with one resolution ladder (`rel=canonical` > `og:url` > meta) shared by Extract and ExtractAllLinks
+- Title separators pick the split with the shortest tail — `"Headline - Subtitle | Site"` keeps its headline instead of losing it to the `" - "` split
+- Markdown link labels collapse alt-text whitespace — newlines/tabs from `alt` attributes no longer leak into labels
+- Table cells resolve duplicate `text-align` declarations by CSS cascade (last wins) — `"left;center"` keeps center
+- Godoc: `ReadPageToMarkdown` documentation restored; package-level caching wording and stale doc references corrected
+- Examples 01/04/05/13: error-elision note covers both paths, cache-hit display handles sub-clock-resolution timings, the section table reports images, and inline-image format rules are stated accurately
+
+### Added
+- `Config.MaxCacheMemoryBytes` — byte budget for total cached results (default 128 MB, 0 disables; `HighSecurityConfig` sets 16 MB)
+- `ErrNotRegularFile` sentinel — wrapped by `FileError`, `errors.Is`-matchable, returned for FIFOs/devices/sockets before open
+- `Config.SecurePoolClear` — zeroes pooled scratch buffers before reuse (process-global, most recent `New` wins); previously an internal-only mechanism with no reachable activation path despite being announced in v1.3.2
+- Regression suites for cancellation checkpoints, cache byte budget, encoding fallbacks and boundary coverage
+
+### Security
+- Non-regular files (FIFOs, devices, sockets) are rejected before open — a named pipe no longer blocks in `open(2)` until a writer appears (behavior change: `/dev/zero`-style devices now return `ErrNotRegularFile` instead of a bounded `ErrInputTooLarge` read)
+- Cache entries are bounded by a byte budget, not just entry count — thousands of distinct large documents can no longer pin tens of GB
+- Reader-mode landmark containment is memoized — deep wrapper chains no longer amplify to minutes of CPU on large reader-mode inputs (O(N), was O(N·depth))
+- `AuditConfig.MaxRawValueLength` is capped at 8192 — one setting can no longer retain attacker-sized raw values per audit entry
+- `IsValidURL` blocks `..\` traversal spellings; the media attribute scan rejects `/` inside unquoted values (decoy `src=` injection)
+- Data URLs: `;base64` matched case-insensitively per RFC 2397; multi-parameter uppercase forms rejected
+- Full-library security/concurrency/panic audits completed with no Critical or Major findings; govulncheck clean; fuzz targets now assert no internal panic escapes
+
+### Changed
+- `SecurePoolClear` wiring is upgrade-only — a later default `New` no longer silently downgrades a security posture raised by `New(HighSecurityConfig())`
+- Godoc re-flowed across all public files (one sentence per line, wrapped only at clause boundaries) — comment-only, verified word-identical
+- Test suite consolidated with coverage held or improved (root ~98%, internal ~95%, table ~96%)
+- Internal consolidation with no behavior change: one pipeline orchestrator for Extract/links/read, a shared CSS declaration matcher, and unified embed-video predicates
+- Docs synced: READMEs, `docs/COMPATIBILITY.md` and `docs/SECURITY.md` updated for the new config field, sentinel, cache budget and cancellation contract
+
+### Performance
+- Realistic benchmark suite geomean −13% (Extract −37%, large documents −23%, article extraction −22%); allocs/op unchanged
+- `HasMediaReference` dot-jump scan ~2.6× faster on media-free documents; text-signal counting fused into one pass; link/image formatters bulk-copy token-free runs
+- Cache-hit path drops redundant timing and clone work
+
+---
+
 ## v1.5.1 - Correctness Fixes, Reader-Mode Navigation & Performance (2026-10-27)
 
 ### Fixed

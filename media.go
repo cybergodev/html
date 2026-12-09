@@ -1,6 +1,7 @@
 package html
 
 import (
+	"context"
 	htmlstd "html"
 	"strings"
 
@@ -42,7 +43,14 @@ func appendUniqueVideoURLs(urls []string, seen map[string]bool, videos []VideoIn
 // including a whole extra ScanMediaURLs pass over the document.
 //
 // Both returned slices are non-nil: an empty but present result is what callers marshal (JSON "videos": [] rather than null) and what the tests assert on.
-func (p *Processor) extractMedia(node *stdxhtml.Node, htmlContent string, canContainMedia, wantVideos, wantAudios bool) (videos []VideoInfo, audios []AudioInfo) {
+// A done ctx abandons the DOM walk; the caller's next checkpoint reports the error and the partial slices are discarded.
+func (p *Processor) extractMedia(ctx context.Context, node *stdxhtml.Node, htmlContent string, canContainMedia, wantVideos, wantAudios bool) (videos []VideoInfo, audios []AudioInfo) {
+	// Entry check: skip the raw-HTML scans and the walk entirely on an already-done
+	// context (the caller's final checkpoint discards the result either way).
+	if err := ctx.Err(); err != nil {
+		return nil, nil
+	}
+
 	var videoSeen, audioSeen map[string]bool
 
 	// ensure lazily allocates the per-kind slice and dedup set,
@@ -98,7 +106,7 @@ func (p *Processor) extractMedia(node *stdxhtml.Node, htmlContent string, canCon
 	}
 
 	// One DOM walk serves both kinds.
-	internal.WalkNodes(node, func(n *stdxhtml.Node) bool {
+	_ = internal.WalkNodesCtx(ctx, node, func(n *stdxhtml.Node) bool {
 		if n.Type != stdxhtml.ElementNode {
 			return true
 		}
@@ -127,7 +135,9 @@ func (p *Processor) extractMedia(node *stdxhtml.Node, htmlContent string, canCon
 	// which reach content that never becomes a media element (JSON payloads, comments).
 	// ScanMediaURLs hands back substrings of htmlContent,
 	// so the retained URL is cloned (see appendUniqueVideoURLs for why that matters).
-	if canContainMedia {
+	// The scan itself is not ctx-aware; this gate keeps a cancellation from paying up to
+	// three passes over the document before the caller's final checkpoint runs.
+	if canContainMedia && ctx.Err() == nil {
 		if wantVideos {
 			ensureVideo()
 			internal.ScanMediaURLs(htmlContent, true, maxRegexMatches, func(url string) bool {

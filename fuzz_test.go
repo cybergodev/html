@@ -3,6 +3,7 @@
 package html_test
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -38,6 +39,13 @@ func FuzzExtract(f *testing.F) {
 		// Should never panic
 		result, err := p.Extract([]byte(input))
 
+		// A recovered panic surfaces as ErrInternalPanic; the recover backstop must
+		// never fire on hostile input — failing here means an internal panic is
+		// being masked as an error instead of fixed (SEC-003).
+		if errors.Is(err, html.ErrInternalPanic) {
+			t.Fatalf("internal panic recovered: %v", err)
+		}
+
 		// If no error, result should be valid
 		if err == nil && result == nil {
 			t.Error("Nil result with no error")
@@ -67,8 +75,11 @@ func FuzzEncodingDetection(f *testing.F) {
 		}
 		defer func() { _ = p.Close() }()
 
-		// Should handle any byte sequence without panic
-		_, _ = p.Extract(input)
+		// Should handle any byte sequence without panic; a recovered internal
+		// panic (ErrInternalPanic) fails the target like an escaping one would.
+		if _, err := p.Extract(input); errors.Is(err, html.ErrInternalPanic) {
+			t.Fatalf("internal panic recovered: %v", err)
+		}
 	})
 }
 
@@ -97,7 +108,10 @@ func FuzzTableParsing(f *testing.F) {
 		defer func() { _ = p.Close() }()
 
 		htmlContent := `<html><body>` + tableHTML + `</body></html>`
-		result, _ := p.Extract([]byte(htmlContent))
+		result, err := p.Extract([]byte(htmlContent))
+		if errors.Is(err, html.ErrInternalPanic) {
+			t.Fatalf("internal panic recovered: %v", err)
+		}
 
 		// Result text should not contain unescaped HTML tags if table was processed
 		if result != nil && strings.Contains(result.Text, "<table>") {
@@ -128,8 +142,9 @@ func FuzzExtractAllLinks(f *testing.F) {
 		defer func() { _ = p.Close() }()
 
 		htmlContent := `<html><body>` + input + `</body></html>`
-		_, err = p.ExtractAllLinks([]byte(htmlContent))
-
+		if _, err := p.ExtractAllLinks([]byte(htmlContent)); errors.Is(err, html.ErrInternalPanic) {
+			t.Fatalf("internal panic recovered: %v", err)
+		}
 	})
 }
 
@@ -176,6 +191,9 @@ func FuzzMediaExtraction(f *testing.F) {
 
 		htmlContent := `<html><body><article>` + input + `</article></body></html>`
 		result, err := p.Extract([]byte(htmlContent))
+		if errors.Is(err, html.ErrInternalPanic) {
+			t.Fatalf("internal panic recovered: %v", err)
+		}
 		if err != nil {
 			return
 		}
@@ -218,6 +236,9 @@ func FuzzReadPage(f *testing.F) {
 		defer func() { _ = p.Close() }()
 
 		page, err := p.ReadPage([]byte(input))
+		if errors.Is(err, html.ErrInternalPanic) {
+			t.Fatalf("internal panic recovered: %v", err)
+		}
 		if err != nil {
 			return
 		}

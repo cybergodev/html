@@ -68,6 +68,7 @@ cfg := html.Config{
     MaxCacheEntries:   2000,             // Cache up to 2000 results (default)
     CacheTTL:          time.Hour,        // 1 hour TTL (default)
     CacheCleanup:      5 * time.Minute,  // Background cleanup interval (default)
+    MaxCacheMemoryBytes: 128 * 1024 * 1024, // Byte budget for cached results (default)
     WorkerPoolSize:    4,                // 4 parallel workers (default)
     ProcessingTimeout: 30 * time.Second, // 30s timeout (default)
 
@@ -427,7 +428,7 @@ type ImageInfo struct {
     Title        string // Title attribute
     Width        string // Width attribute
     Height       string // Height attribute
-    IsDecorative bool   // True if alt text is empty
+    IsDecorative bool   // True if alt text is empty or whitespace-only
     Position     int    // Position in text (for inline formatting)
 }
 ```
@@ -532,6 +533,8 @@ if err != nil {
         // Configuration validation failed
     } else if errors.Is(err, html.ErrInvalidFilePath) {
         // File path validation failed
+    } else if errors.Is(err, html.ErrNotRegularFile) {
+        // Non-regular file (FIFO/device/socket) rejected before open
     } else if errors.Is(err, html.ErrInternalPanic) {
         // Internal panic recovered (indicates a bug)
     } else if errors.Is(err, html.ErrMultipleConfigs) {
@@ -634,9 +637,11 @@ cfg.MaxCacheEntries = 500            // Cache 500 recent pages
 cfg.WorkerPoolSize = 8               // 8 workers for batch processing
 
 // Bad: Values that exceed validation limits — New() rejects these with
-// ErrInvalidConfig (MaxInputSize is hard-capped at 50MB, MaxCacheEntries at 100,000)
+// ErrInvalidConfig (MaxInputSize is hard-capped at 50MB, MaxCacheEntries at 100,000,
+// MaxCacheMemoryBytes at 1GiB)
 cfg.MaxInputSize = 1024 * 1024 * 1024 // 1GB - exceeds the 50MB hard cap
 cfg.MaxCacheEntries = 1000000          // 1M entries - exceeds the 100,000 hard cap
+cfg.MaxCacheMemoryBytes = 2 * 1024 * 1024 * 1024 // 2GB - exceeds the 1GiB hard cap
 ```
 
 ### 5. Use Package-Level Functions for One-Off Extractions
@@ -665,7 +670,7 @@ text, err := html.ExtractText(htmlBytes, cfg)
 
 ### Caching
 
-Content-addressable caching keyed by a 128-bit `hash/maphash` digest (AES-NI accelerated, seeded randomly per process) — the 64-bit maphash sum plus a splitmix64-derived second half. Cache entries expire based on TTL and are evicted using LRU when full.
+Content-addressable caching keyed by a 128-bit `hash/maphash` digest (AES-NI accelerated, seeded randomly per process) — the 64-bit maphash sum plus a splitmix64-derived second half. Cache entries expire based on TTL and are evicted using LRU when either bound is exceeded — the entry-count limit (`MaxCacheEntries`, default 2,000) or the total-size byte budget (`MaxCacheMemoryBytes`, default 128 MB, 0 = no budget); a single result larger than the budget is never cached.
 
 ```go
 processor, err := html.New()
@@ -692,7 +697,7 @@ fmt.Printf("Cache hit rate: %.1f%%\n",
 
 ### Unicode Normalization Data by Go Version
 
-`golang.org/x/text` v0.43.0 ships its `unicode/norm` tables in two
+`golang.org/x/text` v0.44.0 ships its `unicode/norm` tables in two
 version-gated files: `tables15.0.0.go` (`//go:build !go1.27`) and
 `tables17.0.0.go` (`//go:build go1.27`). As a result, the NFC normalization
 the sanitizer applies before its URL-scheme checks uses Unicode 15.0 data
@@ -745,7 +750,7 @@ Run any one directly, e.g. `go run ./examples/01_quick_start/`, or build all at 
 **A:** Two dependencies: `golang.org/x/net/html` (HTML parsing) and `golang.org/x/text` (encoding detection).
 
 ### Q: How does caching work?
-**A:** Content-addressable caching keyed by a 128-bit `hash/maphash` digest (AES-NI accelerated, seeded randomly per process). Cache entries expire based on TTL (default: 1 hour) and are evicted using LRU when the cache is full (default: 2000 entries).
+**A:** Content-addressable caching keyed by a 128-bit `hash/maphash` digest (AES-NI accelerated, seeded randomly per process). Cache entries expire based on TTL (default: 1 hour) and are evicted using LRU when either the entry count (default: 2000) or the byte budget (`MaxCacheMemoryBytes`, default: 128 MB) is exceeded.
 
 ## License
 

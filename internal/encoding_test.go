@@ -233,8 +233,15 @@ func TestNormalizeCharsetSlowFallback(t *testing.T) {
 		{"codepage- prefix stripped", "codepage-1252", "windows-1252"},
 		{"ibm- prefix stripped", "ibm-1252", "windows-1252"},
 		{"latin-3 family member", "latin-3", "iso-8859-3"},
+		{"latin-4 family member", "latin4", "iso-8859-4"},
 		{"latin-5 family member", "latin-5", "iso-8859-9"},
+		{"latin-6 family member", "latin-6", "iso-8859-10"},
+		{"latin-7 family member", "latin-7", "iso-8859-13"},
 		{"latin-8 family member", "latin-8", "iso-8859-14"},
+		{"windows-1255", "windows-1255", "windows-1255"},
+		{"windows-1256", "WINDOWS-1256", "windows-1256"},
+		{"windows-1258", "windows-1258", "windows-1258"},
+		{"koi8-r", "koi8-r", "koi8-r"},
 		{"utf_16 underscore alias", "utf_16", "utf-16le"},
 		{"euc_jp underscore alias", "euc_jp", "euc-jp"},
 		{"euckr alias", "euckr", "euc-kr"},
@@ -1658,4 +1665,200 @@ func TestDeclaredLegacyCharsetHonoredEndToEnd(t *testing.T) {
 	// charset decision itself. The utf-8 mis-verdict this test guards against
 	// produced Latin-Extended mojibake of the BODY with a nil error.)
 	_ = out
+}
+
+// ---- Boundary guards: byte-level scanners, detection fallbacks, scoring ----
+
+// TestEncodingScanGuards drives the byte-level charset scanners across the
+// empty and boundary inputs the public detection paths only reach
+// incidentally: empty data, whitespace-only and quote-less attribute values,
+// and the case-fold search edges.
+func TestEncodingScanGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("extractCharsetFromBytes empty and declared", func(t *testing.T) {
+		t.Parallel()
+		for _, in := range [][]byte{nil, {}} {
+			if got := extractCharsetFromBytes(in); got != "" {
+				t.Errorf("extractCharsetFromBytes(%v) = %q, want empty", in, got)
+			}
+		}
+		if got := extractCharsetFromBytes([]byte(`<meta charset="utf-8">`)); got != "utf-8" {
+			t.Errorf("declared charset = %q, want utf-8", got)
+		}
+	})
+
+	t.Run("asciiIndexIgnoreCaseBytes", func(t *testing.T) {
+		t.Parallel()
+		if got := asciiIndexIgnoreCaseBytes([]byte("charset=x"), nil); got != 0 {
+			t.Errorf("empty pattern = %d, want 0", got)
+		}
+		if got := asciiIndexIgnoreCaseBytes([]byte("Hello CHARSET=utf-8"), []byte("charset=")); got != 6 {
+			t.Errorf("case-folded hit = %d, want 6", got)
+		}
+		if got := asciiIndexIgnoreCaseBytes([]byte("ABC"), []byte("Z")); got != -1 {
+			t.Errorf("absent = %d, want -1", got)
+		}
+		if got := asciiIndexIgnoreCaseBytes([]byte("AB"), []byte("ABC")); got != -1 {
+			t.Errorf("pattern longer than data = %d, want -1", got)
+		}
+	})
+
+	t.Run("extractAttributeValueBytes", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{"empty", "", ""},
+			{"whitespace-only value", "   \t\n ", ""},
+			{"closed double quote", `"utf-8"`, "utf-8"},
+			{"unclosed quote", `"utf-8`, ""},
+			{"unquoted ends at semicolon", `utf-8;`, "utf-8"},
+			{"unquoted empty before '>'", `>`, ""},
+			{"unquoted ends at quote char", `utf-8"`, "utf-8"},
+		}
+		for _, tt := range tests {
+			if got := extractAttributeValueBytes([]byte(tt.in)); got != tt.want {
+				t.Errorf("%s: extractAttributeValueBytes(%q) = %q, want %q", tt.name, tt.in, got, tt.want)
+			}
+		}
+	})
+}
+
+// TestEncodingDetectionFallbackPaths covers the detection fallbacks the happy
+// paths skip: forced short-circuit, BOM-less UTF-16 verdicts, the
+// low-confidence basic-charset fallback, the windows-1252 prior confidence
+// clamp, the non-smart DetectAndConvert branch, sample-bounded scoring, and
+// the pure-ASCII tail loop.
+func TestEncodingDetectionFallbackPaths(t *testing.T) {
+	t.Parallel()
+
+	t.Run("forced encoding short-circuits DetectCharset", func(t *testing.T) {
+		t.Parallel()
+		ed := &EncodingDetector{ForcedEncoding: "SHIFT_JIS"}
+		if got := ed.DetectCharset([]byte("<html></html>")); got != "shift_jis" {
+			t.Errorf("forced DetectCharset = %q, want lowercased passthrough shift_jis", got)
+		}
+	})
+
+	t.Run("BOM-less UTF-16 via DetectCharsetSmart", func(t *testing.T) {
+		t.Parallel()
+		body := utf16.Encode([]rune("<html><body>ok</body></html>"))
+		var le []byte
+		for _, r := range body {
+			le = binary.LittleEndian.AppendUint16(le, r)
+		}
+		match := (&EncodingDetector{}).DetectCharsetSmart(le)
+		if match.Charset != "utf-16le" || match.Confidence != 100 || !match.Valid {
+			t.Errorf("BOM-less UTF-16LE verdict = %+v, want utf-16le/100/valid", match)
+		}
+	})
+
+	t.Run("control-byte soup floors at utf-8 confidence 60", func(t *testing.T) {
+		t.Parallel()
+		// Pure control bytes with no declaration or BOM: basic detection
+		// answers utf-8 and every statistical candidate scores its floor —
+		// x/text decoders emit replacement-valid output, so no candidate can
+		// drop below ~60 and the sub-50 basic fallback stays unreachable.
+		// GBK-style byte soup would NOT do — the CJK double-byte charsets
+		// decode almost anything into printable glyphs and win at ~97.
+		garbage := bytes.Repeat([]byte{0x01, 0x02, 0x03}, 40)
+		match := (&EncodingDetector{}).DetectCharsetSmart(garbage)
+		if match.Confidence != 60 {
+			t.Errorf("control-soup confidence = %d, want floor 60 (verdict %+v)", match.Confidence, match)
+		}
+		if !match.Valid {
+			t.Errorf("garbage marked valid = false, want true (ASCII control bytes are valid UTF-8) (verdict %+v)", match)
+		}
+		if match.Charset != "utf-8" {
+			t.Errorf("garbage charset = %q, want utf-8 (verdict %+v)", match.Charset, match)
+		}
+	})
+
+	t.Run("windows-1252 prior confidence clamped at 100", func(t *testing.T) {
+		t.Parallel()
+		// Latin-1 text that is invalid UTF-8: basic detection defaults to
+		// windows-1252 and decodes it cleanly, so the prior boost pushes the
+		// confidence past the documented ceiling and must clamp.
+		latin1 := []byte("caf\xe9 cr\xe8me br\xfbl\xe9e r\xe9sum\xe9 na\xefve, caf\xe9, cr\xe8me, br\xfbl\xe9e.")
+		match := (&EncodingDetector{}).DetectCharsetSmart(latin1)
+		if match.Confidence > 100 {
+			t.Errorf("windows-1252 confidence = %d, want clamped to 100", match.Confidence)
+		}
+		if match.Charset != "windows-1252" {
+			t.Errorf("latin-1 verdict = %q, want windows-1252", match.Charset)
+		}
+	})
+
+	t.Run("DetectAndConvert honors smart-detection toggle", func(t *testing.T) {
+		t.Parallel()
+		doc := []byte(`<html><head><meta charset="iso-8859-2"></head><body><p>Łódź</p></body></html>`)
+		smart := &EncodingDetector{}
+		plain := &EncodingDetector{}
+		plain.EnableSmartDetection = false
+		for _, ed := range []*EncodingDetector{smart, plain} {
+			converted, charset, err := ed.DetectAndConvert(doc)
+			if err != nil {
+				t.Fatalf("smart=%v: DetectAndConvert: %v", ed.EnableSmartDetection, err)
+			}
+			if !utf8.Valid(converted) || !strings.Contains(string(converted), "Łódź") {
+				t.Errorf("smart=%v: decoded %q / %q", ed.EnableSmartDetection, charset, converted)
+			}
+		}
+	})
+
+	t.Run("sample cap bounds statistical scoring", func(t *testing.T) {
+		t.Parallel()
+		ed := &EncodingDetector{}
+		ed.SetMaxSampleSize(64)
+		doc := bytes.Repeat([]byte("abcdefgh"), 64) // 512 bytes, ASCII tail
+		if got := ed.DetectCharset(doc); got != "utf-8" {
+			t.Errorf("sampled ASCII verdict = %q, want utf-8", got)
+		}
+	})
+
+	t.Run("scoreDecodedData penalizes invalid UTF-8 output", func(t *testing.T) {
+		t.Parallel()
+		ed := &EncodingDetector{}
+		base := ed.scoreDecodedData([]byte("plain ascii prose text"), "utf-8")
+		penalized := ed.scoreDecodedData([]byte{0xff, 0xfe, 0x00, 0xd8}, "utf-8")
+		if penalized >= base {
+			t.Errorf("invalid-UTF-8 score %d not below valid score %d", penalized, base)
+		}
+	})
+
+	t.Run("calculateConfidence clamps and priority bonuses", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name        string
+			score, prio int
+			want        int
+		}{
+			{"clamped high", 98, 95, 100},
+			{"clamped low", -5, 10, 0},
+			{"priority >= 90 bonus", 90, 90, 95},
+			{"priority >= 70 bonus", 90, 70, 92},
+			{"low priority unchanged", 42, 10, 42},
+		}
+		for _, tt := range tests {
+			if got := calculateConfidence(tt.score, tt.prio); got != tt.want {
+				t.Errorf("%s: calculateConfidence(%d, %d) = %d, want %d", tt.name, tt.score, tt.prio, got, tt.want)
+			}
+		}
+	})
+
+	t.Run("isPureASCII byte-tail loop", func(t *testing.T) {
+		t.Parallel()
+		// 33 bytes: the vectorized 32-byte chunk passes, the tail byte holds
+		// the high bit, forcing the per-byte remainder loop to answer.
+		withTail := append(bytes.Repeat([]byte{0x01}, 32), 0x80)
+		if isPureASCII(withTail) {
+			t.Error("high byte in SIMD tail reported as pure ASCII")
+		}
+		if !isPureASCII(append(bytes.Repeat([]byte{0x01}, 32), 0x7f)) {
+			t.Error("printable tail byte misclassified as non-ASCII")
+		}
+	})
 }

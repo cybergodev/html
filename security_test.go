@@ -627,3 +627,206 @@ func TestExtractAllLinksRejectsScriptableDataURLs(t *testing.T) {
 		})
 	}
 }
+
+// ---- Output-security contract battery (merged from sec001_audit_test.go) ----
+// Payloads from the SEC-001 audit checklist run through the public API: each
+// case asserts a dangerous construct never reaches caller-consumed output.
+// The unsanitized collection paths (ExtractAllLinks, ExtractAllMedia) and the
+// output emitters are where these defenses are load-bearing.
+
+// outputAttackPayloads are href/src values that must never appear in extraction
+// results as executable links. Each entry: the raw attribute value.
+var outputAttackPayloads = []string{
+	`javascript:alert(1)`,
+	`JaVaScRiPt:alert(1)`,
+	`java	script:alert(1)`, // embedded tab, WHATWG-stripped by browsers
+	"java\nscript:alert(1)",
+	"java\rscript:alert(1)",
+	"\x01javascript:alert(1)", // leading C0 control
+	"\x1fjavascript:alert(1)",
+	`  javascript:alert(1)`, // leading spaces
+	`ｊａｖａｓｃｒｉｐｔ：alert(1)`,   // fullwidth disguise — no ASCII colon though
+	`//javascript:alert(1)`, // protocol-relative dangerous form
+	`  //javascript:alert(1)`,
+	"//\tjavascript:alert(1)",
+	`vbscript:msgbox(1)`,
+	`file:///etc/passwd`,
+	`data:text/html,<script>alert(1)</script>`,
+	`DATA:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==`,
+	`data:image/svg+xml,<svg onload=alert(1)>`,
+	`data:;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==`, // no media type
+	`data:text/html;charset=utf-8,x`,
+}
+
+// TestNoExecutableLinksInCollectionResults runs every payload through the paths
+// that deliberately bypass the DOM sanitizer (ExtractAllLinks, ExtractAllMedia)
+// and asserts no emitted URL carries an executable scheme.
+func TestNoExecutableLinksInCollectionResults(t *testing.T) {
+	for i, payload := range outputAttackPayloads {
+		doc := []byte(`<html><body><a href="` + payload + `">x</a>` +
+			`<img src="` + payload + `">` +
+			`<video src="` + payload + `">` +
+			`<embed src="` + payload + `">` +
+			`</body></html>`)
+
+		links, err := html.ExtractAllLinks(doc)
+		if err != nil {
+			t.Fatalf("payload %d (%q): ExtractAllLinks: %v", i, payload, err)
+		}
+		for _, l := range links {
+			if isExecutableResultURL(l.URL) {
+				t.Errorf("payload %d (%q): executable URL in links: %q", i, payload, l.URL)
+			}
+		}
+
+		medias, err := html.Extract(doc)
+		if err != nil {
+			t.Fatalf("payload %d (%q): Extract: %v", i, payload, err)
+		}
+		for _, m := range medias.Videos {
+			if isExecutableResultURL(m.URL) {
+				t.Errorf("payload %d (%q): executable URL in videos: %q", i, payload, m.URL)
+			}
+		}
+		for _, m := range medias.Audios {
+			if isExecutableResultURL(m.URL) {
+				t.Errorf("payload %d (%q): executable URL in audios: %q", i, payload, m.URL)
+			}
+		}
+		for _, img := range medias.Images {
+			if isExecutableResultURL(img.URL) {
+				t.Errorf("payload %d (%q): executable URL in images: %q", i, payload, img.URL)
+			}
+		}
+	}
+}
+
+// isExecutableResultURL reports whether url's scheme is one a browser would
+// execute or that reaches the local filesystem, after the same edge trimming
+// browsers apply (WHATWG C0/space strip + tab/LF/CR removal). The extraction
+// gates must already have rejected these; this check is independent of the
+// library's own helpers on purpose — a helper bug and a check bug cannot
+// cancel out.
+func isExecutableResultURL(url string) bool {
+	u := strings.Trim(url, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f"+
+		"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f ")
+	u = strings.ReplaceAll(u, "\t", "")
+	u = strings.ReplaceAll(u, "\n", "")
+	u = strings.ReplaceAll(u, "\r", "")
+	lower := strings.ToLower(u)
+	for _, p := range []string{"javascript:", "vbscript:", "file:"} {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	if strings.HasPrefix(lower, "//") {
+		for _, p := range []string{"javascript:", "vbscript:", "data:", "file:"} {
+			if strings.HasPrefix(strings.TrimLeft(lower[2:], "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f "), p) {
+				return true
+			}
+		}
+	}
+	if strings.HasPrefix(lower, "data:") {
+		// Only image/font/pdf types on the whitelist are allowed through; any
+		// text/html or svg flavor in results is a sanitizer+gate failure.
+		if strings.Contains(lower, "svg") || strings.Contains(lower, "html") || strings.Contains(lower, "xml") {
+			return true
+		}
+		if !strings.Contains(lower[:min(30, len(lower))], "image/") &&
+			!strings.Contains(lower[:min(30, len(lower))], "font/") &&
+			!strings.Contains(lower[:min(30, len(lower))], "pdf") {
+			return true // non-whitelisted or missing media type
+		}
+	}
+	return false
+}
+
+// TestHostileBaseCannotPoisonResolution asserts a hostile <base> cannot move a
+// relative link onto a dangerous scheme: the base ladder only accepts
+// http(s)/protocol-relative bases, and resolution output must stay scheme-safe.
+func TestHostileBaseCannotPoisonResolution(t *testing.T) {
+	docs := [][]byte{
+		[]byte(`<html><head><base href="javascript:alert(1)"></head><body><a href="x">l</a></body></html>`),
+		[]byte(`<html><head><base href="data:text/html,x"></head><body><a href="x">l</a></body></html>`),
+		[]byte(`<html><head><base href="vbscript:x"></head><body><a href="x">l</a></body></html>`),
+	}
+	for i, doc := range docs {
+		links, err := html.ExtractAllLinks(doc)
+		if err != nil {
+			t.Fatalf("doc %d: ExtractAllLinks: %v", i, err)
+		}
+		for _, l := range links {
+			if isExecutableResultURL(l.URL) {
+				t.Errorf("doc %d: hostile base leaked into resolved URL: %q", i, l.URL)
+			}
+		}
+	}
+}
+
+// TestMarkdownOutputStructureUnbroken runs markdown metachar payloads
+// through the formatted extraction and asserts the emitters keep every label
+// and destination inside its construct: labels escape \[]|, destinations
+// percent-encode the bytes that would terminate them.
+func TestMarkdownOutputStructureUnbroken(t *testing.T) {
+	cfg := html.DefaultConfig()
+	cfg.InlineLinkFormat = html.FormatMarkdown
+	cfg.InlineImageFormat = html.FormatMarkdown
+
+	label := `x](http://evil.example "injected")`
+	dest := `http://ok.example/a b(c)|d]e[f`
+	doc := []byte(`<html><body><article><a href="` + dest + `">` + label + `</a></article></body></html>`)
+
+	md, err := html.ExtractToMarkdown(doc, cfg)
+	if err != nil {
+		t.Fatalf("ExtractToMarkdown: %v", err)
+	}
+	// The link destination opened with "](" must be terminated by exactly one
+	// ")" whose percent-encodings stayed intact: no raw '(' or ')' inside the
+	// destination span, no raw ']' inside the label span.
+	open := strings.Index(md, "](")
+	if open < 0 {
+		t.Fatalf("no markdown link in output:\n%s", md)
+	}
+	destSpan := md[open+2:]
+	closeIdx := strings.Index(destSpan, ")")
+	if closeIdx < 0 {
+		t.Fatalf("markdown link never terminates:\n%s", md)
+	}
+	inner := destSpan[:closeIdx]
+	if strings.ContainsAny(inner, "()") {
+		t.Errorf("unencoded parenthesis inside markdown destination:\n%s", md)
+	}
+}
+
+// TestHTMLOutputEscaped asserts the HTML inline format and HTML table
+// output escape attribute values and text: a payload built to break out of an
+// attribute or a cell must come back entity-encoded. The formats apply to
+// Result.Text (ExtractToMarkdown forces markdown regardless of config, so this
+// goes through Extract).
+func TestHTMLOutputEscaped(t *testing.T) {
+	cfg := html.DefaultConfig()
+	cfg.InlineLinkFormat = html.FormatHTML
+	cfg.InlineImageFormat = html.FormatHTML
+	cfg.TableFormat = html.FormatHTML
+
+	breakout := `x" onmouseover="alert(1)" data-y="`
+	// angle is entity-encoded in the SOURCE so it reaches the extractor as a
+	// text node (a raw <script> would be parsed and sanitized as an element,
+	// a different defense); the HTML emitters must re-escape it.
+	doc := []byte(`<html><body><article><a href="http://ok.example/">` + breakout + `</a>` +
+		`<table><tr><td>` + breakout + `angle &lt;b&gt; tag</td></tr></table></article></body></html>`)
+
+	result, err := html.Extract(doc, cfg)
+	if err != nil {
+		t.Fatalf("Extract(html formats): %v", err)
+	}
+	if strings.Contains(result.Text, `onmouseover="alert`) {
+		t.Errorf("HTML attribute breakout survived in output:\n%s", result.Text)
+	}
+	if !strings.Contains(result.Text, "&lt;b&gt;") {
+		t.Errorf("angle brackets not re-escaped in HTML cell output:\n%s", result.Text)
+	}
+	if strings.Count(result.Text, "&#34;") < 4 {
+		t.Errorf("expected entity-encoded quotes in output, got:\n%s", result.Text)
+	}
+}

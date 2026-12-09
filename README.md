@@ -450,9 +450,9 @@ html.ReadPage(htmlBytes []byte, cfg ...Config) (*ReadResult, error)
 html.ReadPageFromFile(filePath string, cfg ...Config) (*ReadResult, error)
 html.ReadPageWithContext(ctx context.Context, htmlBytes []byte, cfg ...Config) (*ReadResult, error)
 html.ReadPageFromFileWithContext(ctx context.Context, filePath string, cfg ...Config) (*ReadResult, error)
-html.ReadPageToMarkdown(htmlBytes []byte, cfg ...Config) (string, error)          // with links
-html.ReadPageToMarkdownText(htmlBytes []byte, cfg ...Config) (string, error)      // without links
-html.ReadPageFromFileToMarkdown(filePath string, cfg ...Config) (string, error)   // with links
+html.ReadPageToMarkdown(htmlBytes []byte, cfg ...Config) (string, error)            // with links
+html.ReadPageToMarkdownText(htmlBytes []byte, cfg ...Config) (string, error)        // without links
+html.ReadPageFromFileToMarkdown(filePath string, cfg ...Config) (string, error)     // with links
 html.ReadPageFromFileToMarkdownText(filePath string, cfg ...Config) (string, error) // without links
 html.ReadPageToMarkdownWithContext(ctx context.Context, htmlBytes []byte, cfg ...Config) (string, error)
 html.ReadPageToMarkdownTextWithContext(ctx context.Context, htmlBytes []byte, cfg ...Config) (string, error)
@@ -659,6 +659,7 @@ type Config struct {
     MaxCacheEntries   int           // Maximum cache entries (default: 2000, 0=disabled)
     CacheTTL          time.Duration // Cache time-to-live (default: 1 hour)
     CacheCleanup      time.Duration // Background cleanup interval (default: 5 min)
+    MaxCacheMemoryBytes int64       // Byte budget for total cached-result size (default: 128MB, 0=no budget)
     WorkerPoolSize    int           // Concurrent workers for batch (default: 4)
     ProcessingTimeout time.Duration // Max processing time (default: 30s, 0=no timeout)
 
@@ -709,6 +710,7 @@ type Config struct {
 | `MaxInputSize` | 1 – 50 MB |
 | `MaxCacheEntries` | 0 – 100,000 (0 = disabled) |
 | `CacheTTL`, `CacheCleanup` | ≥ 0 |
+| `MaxCacheMemoryBytes` | 0 – 1 GiB (0 = no byte budget) |
 | `WorkerPoolSize` | 1 – 256 |
 | `MaxDepth` | 1 – 500 |
 | `ProcessingTimeout` | ≥ 0 (0 = no timeout) |
@@ -723,6 +725,7 @@ type Config struct {
 | MaxCacheEntries | 2000 | 500 |
 | CacheTTL | 1 hour | 30 min |
 | CacheCleanup | 5 min | 1 min |
+| MaxCacheMemoryBytes | 128 MB | 16 MB |
 | WorkerPoolSize | 4 | 2 |
 | ProcessingTimeout | 30s | 10s |
 | MaxDepth | 500 | 100 |
@@ -993,6 +996,8 @@ if err != nil {
         // File doesn't exist
     case errors.Is(err, html.ErrInvalidFilePath):
         // Invalid file path
+    case errors.Is(err, html.ErrNotRegularFile):
+        // Not a regular file (FIFO/device/socket rejected before open)
     case errors.Is(err, html.ErrProcessorClosed):
         // Processor was closed
     case errors.Is(err, html.ErrInvalidConfig):
@@ -1015,7 +1020,7 @@ For more context, match the typed errors with `errors.As()`:
 - `*InputError` — rejected input; fields `Op`, `Size`, `MaxSize`
 - `*ConfigError` — invalid configuration; fields `Field`, `Value`, `Message`
 
-Each unwraps to its sentinel error, so the `errors.Is` checks above keep working.
+`*InputError` and `*ConfigError` always unwrap to their sentinel (`ErrInputTooLarge` / `ErrInvalidConfig`); `*FileError` unwraps to `ErrFileNotFound` / `ErrInvalidFilePath` for not-found and path-traversal rejections, to `ErrNotRegularFile` for non-regular files, and to the underlying `os` error otherwise — so the `errors.Is` checks above hold for the cases they describe.
 
 ---
 

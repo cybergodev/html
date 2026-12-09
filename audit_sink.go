@@ -1,7 +1,7 @@
 // audit_sink.go holds the built-in AuditSink implementations (logger, writer,
-// channel, multi, and filtered variants) split out of audit.go, which carried
-// the audit types and collector alongside them; the test file was already
-// named audit_sink_test.go.
+// channel, multi, and filtered variants) split out of audit.go,
+// which carried the audit types and collector alongside them;
+// the test file was already named audit_sink_test.go.
 
 package html
 

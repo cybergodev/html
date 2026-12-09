@@ -8,14 +8,13 @@ import (
 
 // The element classifications below are switch-based rather than map-based.
 // These predicates run once or more per node on every tree walk (extraction,
-// scoring, sanitization, cleaning — ~7 walks per Extract), and the profiler
-// showed string-map hashing (mapaccess1_faststr) at ~8% of Extract CPU, with
-// IsNonContentElement alone responsible for ~45% of those lookups. A string
-// switch compiles to length + byte comparisons with no hashing, and reads the
-// same as the map literal it replaces.
+// scoring, sanitization, cleaning — ~7 walks per Extract),
+// and the profiler showed string-map hashing (mapaccess1_faststr) at ~8% of Extract CPU,
+// with IsNonContentElement alone responsible for ~45% of those lookups.
+// A string switch compiles to length + byte comparisons with no hashing,
+// and reads the same as the map literal it replaces.
 
-// knownInlineNamespacePrefixes contains namespace prefixes that are typically
-// used for inline data markers in structured documents like XBRL/SEC filings.
+// knownInlineNamespacePrefixes contains namespace prefixes that are typically used for inline data markers in structured documents like XBRL/SEC filings.
 var knownInlineNamespacePrefixes = map[string]bool{
 	"ix":      true, // Inline XBRL - used for inline facts in documents
 	"xbrl":    true, // XBRL core elements
@@ -31,14 +30,9 @@ func IsKnownInlineNamespacePrefix(prefix string) bool {
 	return knownInlineNamespacePrefixes[prefix]
 }
 
-// isBlockElementForScoring reports whether a tag is a block-level element that
-// should count toward a candidate's blockCount. It is deliberately narrower than
-// IsBlockElement: table-cell wrappers (td/th/tr) and structural shells
-// (body/html/head) contribute no block worth dividing text by, and counting them
-// skewed the density denominator on table-heavy and deeply-nested pages.
+// isBlockElementForScoring reports whether a tag is a block-level element that should count toward a candidate's blockCount. It is deliberately narrower than IsBlockElement: table-cell wrappers (td/th/tr) and structural shells (body/html/head) contribute no block worth dividing text by, and counting them skewed the density denominator on table-heavy and deeply-nested pages.
 //
-// (The doc comment that used to sit here described IsBlockElement but was
-// physically attached to this function; it has moved to IsBlockElement below.)
+// (The doc comment that used to sit here described IsBlockElement but was physically attached to this function; it has moved to IsBlockElement below.)
 func isBlockElementForScoring(tag string) bool {
 	switch tag {
 	case "p", "div", "pre", "blockquote",
@@ -57,8 +51,8 @@ func isBlockElementForScoring(tag string) bool {
 func IsBlockElement(tag string) bool {
 	switch tag {
 	// Text containers; headings; semantic HTML5 sections; lists; tables; forms;
-	// interactive elements; other block elements; structural elements (low
-	// priority, rarely appear in content extraction); deprecated elements;
+	// interactive elements; other block elements; structural elements (low priority,
+	// rarely appear in content extraction); deprecated elements;
 	// media/interactive elements.
 	case "p", "div", "pre", "blockquote",
 		"h1", "h2", "h3", "h4", "h5", "h6",
@@ -85,11 +79,9 @@ func IsInlineElement(tag string) bool {
 	// Text formatting (presentational); semantic inline; media and embedded;
 	// form controls; line break (special inline); metadata (no layout effect).
 	//
-	// canvas is intentionally NOT here: it is a block-level element (see
-	// IsBlockElement / IsParagraphLevelBlockElement) and survives sanitization,
-	// so classifying it inline too made IsInlineElement and IsBlockElement both
-	// return true and caused the article scorer to skip <canvas> subtrees
-	// (extract.go extractArticleNode) while extraction treated them as blocks.
+	// canvas is intentionally NOT here:
+	// it is a block-level element (see IsBlockElement / IsParagraphLevelBlockElement) and survives sanitization,
+	// so classifying it inline too made IsInlineElement and IsBlockElement both return true and caused the article scorer to skip <canvas> subtrees (extract.go extractArticleNode) while extraction treated them as blocks.
 	case "font", "b", "i", "u", "s", "strike",
 		"del", "ins", "strong", "em",
 		"mark", "small", "sub", "sup",
@@ -112,16 +104,13 @@ func IsInlineElement(tag string) bool {
 }
 
 // IsNonContentElement returns true if the tag is typically not part of main content.
-// Note: <form> is intentionally excluded. Server-side frameworks (ASP.NET
-// WebForms, JSF, JSP) wrap the entire page body in a single <form>; marking it
-// non-content would cause ShouldRemove/CleanContentNode and the text extractor
-// to drop the whole page body.
+// Note: <form> is intentionally excluded. Server-side frameworks (ASP.NET WebForms, JSF,
+// JSP) wrap the entire page body in a single <form>;
+// marking it non-content would cause ShouldRemove/CleanContentNode and the text extractor to drop the whole page body.
 //
 // The header/footer/aside entries here are the *categorical* classification:
-// they are page chrome by default. Whether a specific <header>/<footer>/<aside>
-// node is actually dropped is decided by isSkipElement, which keeps them when
-// they nest inside a primary-content container (<article>/<main>) where they
-// are article furniture (byline, author footer, pull-quote) rather than chrome.
+// they are page chrome by default.
+// Whether a specific <header>/<footer>/<aside> node is actually dropped is decided by isSkipElement, which keeps them when they nest inside a primary-content container (<article>/<main>) where they are article furniture (byline, author footer, pull-quote) rather than chrome.
 func IsNonContentElement(tag string) bool {
 	switch tag {
 	case "script", "style", "noscript", "nav", "aside", "footer", "header":
@@ -130,13 +119,12 @@ func IsNonContentElement(tag string) bool {
 	return false
 }
 
-// IsRawTextElement reports whether the tag's subtree is raw text (script/
-// style code), inert metadata, or a template fragment — content that must be
-// skipped in EVERY extraction mode. It is the complete skip policy for
-// page-chrome regions (ExtractChromeTextWithStructure), where content-oriented
-// skipping must not apply: a header's nested <nav> menu is the region's
-// substance, but a stray <script> is noise in a nav bar just as it is in an
-// article.
+// IsRawTextElement reports whether the tag's subtree is raw text (script/ style code),
+// inert metadata, or a template fragment — content that must be skipped in EVERY extraction mode.
+// It is the complete skip policy for page-chrome regions (ExtractChromeTextWithStructure),
+// where content-oriented skipping must not apply:
+// a header's nested <nav> menu is the region's substance,
+// but a stray <script> is noise in a nav bar just as it is in an article.
 func IsRawTextElement(tag string) bool {
 	switch tag {
 	case "script", "style", "noscript", "template":
@@ -145,17 +133,17 @@ func IsRawTextElement(tag string) bool {
 	return false
 }
 
-// ExtractionSkipTag reports whether the tag's subtree is excluded from
-// extracted main content: a <template> fragment (inert by definition),
-// embedded SVG/MathML (browser-visible, but not main-content prose —
-// svg <text> is a label and svg <a> is chrome, and the scorer has skipped
-// these subtrees all along via metricsSkipTags), or <head>/<title> document
-// metadata. It is the content-mode subtree skip shared by the text pass
-// (extractTextWithStructure), the image/link collector, the table token
-// emitter, the plain-path cell/caption text (GetVisibleTextContent), and the
-// scoring metric fold (metricsSkipTags), so all five observe the same node
-// set and neither the scoring invariant nor the [LINK:n]/[IMAGE:n] position
-// lockstep depends on SanitizeDOM having removed these tags.
+// ExtractionSkipTag reports whether the tag's subtree is excluded from extracted main content:
+// a <template> fragment (inert by definition),
+// embedded SVG/MathML (browser-visible,
+// but not main-content prose — svg <text> is a label and svg <a> is chrome,
+// and the scorer has skipped these subtrees all along via metricsSkipTags),
+// or <head>/<title> document metadata.
+// It is the content-mode subtree skip shared by the text pass (extractTextWithStructure),
+// the image/link collector, the table token emitter,
+// the plain-path cell/caption text (GetVisibleTextContent),
+// and the scoring metric fold (metricsSkipTags),
+// so all five observe the same node set and neither the scoring invariant nor the [LINK:n]/[IMAGE:n] position lockstep depends on SanitizeDOM having removed these tags.
 func ExtractionSkipTag(tag string) bool {
 	switch tag {
 	case "template", "svg", "math", "head", "title":
@@ -164,10 +152,7 @@ func ExtractionSkipTag(tag string) bool {
 	return false
 }
 
-// hardNonContent reports whether tag is categorically non-content and must be
-// skipped on every extraction/scoring walk regardless of position: raw-text and
-// embedding elements plus <nav>. <nav> stays hard even though it can nest inside
-// an <article>: menus there are still navigation, not prose.
+// hardNonContent reports whether tag is categorically non-content and must be skipped on every extraction/scoring walk regardless of position: raw-text and embedding elements plus <nav>. <nav> stays hard even though it can nest inside an <article>: menus there are still navigation, not prose.
 func hardNonContent(tag string) bool {
 	switch tag {
 	case "script", "style", "noscript", "nav":
@@ -176,9 +161,7 @@ func hardNonContent(tag string) bool {
 	return false
 }
 
-// isSoftLandmark reports whether tag is a semantic landmark whose content may be
-// article furniture (byline <header>, author <footer>, pull-quote <aside>) when
-// it sits inside a primary-content container, but is page chrome when it does not.
+// isSoftLandmark reports whether tag is a semantic landmark whose content may be article furniture (byline <header>, author <footer>, pull-quote <aside>) when it sits inside a primary-content container, but is page chrome when it does not.
 func isSoftLandmark(tag string) bool {
 	switch tag {
 	case "header", "footer", "aside":
@@ -187,22 +170,16 @@ func isSoftLandmark(tag string) bool {
 	return false
 }
 
-// primaryContentClassTokens are the positive class/id tokens that mark a
-// non-semantic element as a CMS content wrapper in the spirit of <article>.
+// primaryContentClassTokens are the positive class/id tokens that mark a non-semantic element as a CMS content wrapper in the spirit of <article>.
 // They are deliberately narrower than the scorer's full positive set: "content",
-// "text", "page", and "blog"/"news"/"detail" are excluded because they also name
-// page-level chrome ("page-header", "main-content-wrapper" around a whole layout,
-// "blog-nav"), where treating the wrapper as primary content would wrongly keep
-// a page-level <footer>/<header>. The tokens kept here are the ones that almost
-// always name the article body itself: "article", "post", "story", "entry",
+// "text", "page", and "blog"/"news"/"detail" are excluded because they also name page-level chrome ("page-header", "main-content-wrapper" around a whole layout,
+// "blog-nav"), where treating the wrapper as primary content would wrongly keep a page-level <footer>/<header>. The tokens kept here are the ones that almost always name the article body itself: "article", "post", "story", "entry",
 // "body", "main".
 var primaryContentClassTokens = [...]string{
 	"article", "post", "story", "entry", "body", "main",
 }
 
-// hasPrimaryContentClassToken reports whether node's class or id attribute
-// contains any primaryContentClassToken as a word-bounded match. It backs the
-// div-based extension of insidePrimaryContent.
+// hasPrimaryContentClassToken reports whether node's class or id attribute contains any primaryContentClassToken as a word-bounded match. It backs the div-based extension of insidePrimaryContent.
 func hasPrimaryContentClassToken(node *html.Node) bool {
 	if node == nil || node.Type != html.ElementNode {
 		return false
@@ -221,22 +198,15 @@ func hasPrimaryContentClassToken(node *html.Node) bool {
 	return false
 }
 
-// isPositiveContentContainer reports whether node is a non-semantic element
-// whose class/id carries a primary-content token. It is the div-based analogue
-// of IsPrimaryContentContainer: semantic tags and ARIA roles are checked there;
-// class tokens are checked here so insidePrimaryContent can stop at the right
-// wrapper.
+// isPositiveContentContainer reports whether node is a non-semantic element whose class/id carries a primary-content token. It is the div-based analogue of IsPrimaryContentContainer: semantic tags and ARIA roles are checked there;
+// class tokens are checked here so insidePrimaryContent can stop at the right wrapper.
 func isPositiveContentContainer(node *html.Node) bool {
 	return hasPrimaryContentClassToken(node)
 }
 
-// insidePrimaryContent reports whether node is nested inside a primary-content
-// container: a semantic <article>/<main> (or role=main/article), or a
-// non-semantic element whose class/id carries a primary-content token
-// (article/post/story/entry/body/main). The walk stops at the first
-// hard-non-content or soft-landmark ancestor, so a <footer> inside a page-level
-// <header> is not mistaken for article furniture, and a positive-token wrapper
-// that lies inside a page-level landmark is not reached.
+// insidePrimaryContent reports whether node is nested inside a primary-content container:
+// a semantic <article>/<main> (or role=main/article),
+// or a non-semantic element whose class/id carries a primary-content token (article/post/story/entry/body/main). The walk stops at the first hard-non-content or soft-landmark ancestor, so a <footer> inside a page-level <header> is not mistaken for article furniture, and a positive-token wrapper that lies inside a page-level landmark is not reached.
 func insidePrimaryContent(node *html.Node) bool {
 	for p := node.Parent; p != nil; p = p.Parent {
 		if p.Type != html.ElementNode {
@@ -253,13 +223,7 @@ func insidePrimaryContent(node *html.Node) bool {
 }
 
 // isSkipElement reports whether extraction and scoring must skip node entirely:
-// it is hard non-content, or a soft landmark (header/footer/aside) that lies
-// outside a primary-content container. This is the single contextual skip
-// predicate shared by the text extraction, the scoring metric fold, and
-// ShouldRemove, so a landmark inside <article> is preserved consistently by
-// every pass. Previously IsNonContentElement dropped header/footer/aside
-// unconditionally, silently discarding bylines, author footers, and pull-quotes
-// inside real articles.
+// it is hard non-content, or a soft landmark (header/footer/aside) that lies outside a primary-content container. This is the single contextual skip predicate shared by the text extraction, the scoring metric fold, and ShouldRemove, so a landmark inside <article> is preserved consistently by every pass. Previously IsNonContentElement dropped header/footer/aside unconditionally, silently discarding bylines, author footers, and pull-quotes inside real articles.
 func isSkipElement(node *html.Node) bool {
 	if node == nil || node.Type != html.ElementNode {
 		return false
@@ -270,8 +234,7 @@ func isSkipElement(node *html.Node) bool {
 	return isSoftLandmark(node.Data) && !insidePrimaryContent(node)
 }
 
-// IsParagraphLevelBlockElement returns true if the element is a block element that should
-// be separated by paragraph spacing (double newlines) in the output.
+// IsParagraphLevelBlockElement returns true if the element is a block element that should be separated by paragraph spacing (double newlines) in the output.
 //
 // Paragraph-level block elements create visual separation with blank lines in Markdown:
 //   - Text containers: p, div, pre, blockquote
@@ -335,8 +298,7 @@ func GetNamespacePrefix(tag string) string {
 	return ""
 }
 
-// ShouldTreatNamespaceTagAsInline determines if a namespaced tag should be
-// treated as an inline element based on context, content, and namespace.
+// ShouldTreatNamespaceTagAsInline determines if a namespaced tag should be treated as an inline element based on context, content, and namespace.
 func ShouldTreatNamespaceTagAsInline(node *html.Node) bool {
 	if node == nil || node.Type != html.ElementNode {
 		return false
@@ -359,9 +321,8 @@ func ShouldTreatNamespaceTagAsInline(node *html.Node) bool {
 				textNodeCount++
 				textLength += len(text)
 			}
-			// Count newlines in original text (before trimming). Deliberately
-			// OUTSIDE the text != "" guard — see the matching loop in
-			// ShouldTreatAsBlockElement for the intentional asymmetry.
+			// Count newlines in original text (before trimming).
+			// Deliberately OUTSIDE the text != "" guard — see the matching loop in ShouldTreatAsBlockElement for the intentional asymmetry.
 			newlineCount += strings.Count(child.Data, "\n")
 		}
 	}
@@ -386,23 +347,21 @@ func ShouldTreatNamespaceTagAsInline(node *html.Node) bool {
 		return false
 	}
 
-	// Rule 2: Check if the parent is an inline element
-	// Tags inside inline containers (span, a, font, etc.) should be inline
+	// Rule 2: Check if the parent is an inline element Tags inside inline containers (span,
+	// a, font, etc.) should be inline
 	if node.Parent != nil && node.Parent.Type == html.ElementNode {
 		if IsInlineElement(node.Parent.Data) {
 			return true
 		}
 	}
 
-	// Rule 3: Known inline namespaces are inline by default
-	// Only apply this if content characteristics don't suggest otherwise
+	// Rule 3: Known inline namespaces are inline by default Only apply this if content characteristics don't suggest otherwise
 	tag := node.Data
 	prefix := GetNamespacePrefix(tag)
 	return knownInlineNamespacePrefixes[prefix]
 }
 
-// ShouldTreatAsBlockElement dynamically determines if an unknown/custom tag
-// should be treated as a block-level element based on its structure and content.
+// ShouldTreatAsBlockElement dynamically determines if an unknown/custom tag should be treated as a block-level element based on its structure and content.
 // This enables proper handling of custom tag formats like SEC documents.
 func ShouldTreatAsBlockElement(node *html.Node) bool {
 	if node == nil || node.Type != html.ElementNode {
@@ -416,9 +375,7 @@ func ShouldTreatAsBlockElement(node *html.Node) bool {
 		return !ShouldTreatNamespaceTagAsInline(node)
 	}
 
-	// Known inline elements should never be treated as block elements
-	// This prevents bugs where long text in inline elements (like <font>)
-	// triggers the text length heuristic
+	// Known inline elements should never be treated as block elements This prevents bugs where long text in inline elements (like <font>) triggers the text length heuristic
 	if IsInlineElement(node.Data) {
 		return false
 	}
@@ -441,12 +398,9 @@ func ShouldTreatAsBlockElement(node *html.Node) bool {
 			if text != "" {
 				hasTextContent = true
 				textLength += len(text)
-				// Count newlines in original text (before trimming). Deliberately
-				// INSIDE the text != "" guard, unlike
-				// ShouldTreatNamespaceTagAsInline's loop: a block decision should
-				// not hinge on line breaks that live only in whitespace-only text
-				// nodes, while an inline decision treats any newline as
-				// multi-line content.
+				// Count newlines in original text (before trimming). Deliberately INSIDE the text != "" guard,
+				// unlike ShouldTreatNamespaceTagAsInline's loop:
+				// a block decision should not hinge on line breaks that live only in whitespace-only text nodes, while an inline decision treats any newline as multi-line content.
 				newlineCount += strings.Count(child.Data, "\n")
 			}
 		}
@@ -459,8 +413,7 @@ func ShouldTreatAsBlockElement(node *html.Node) bool {
 		return true
 	}
 
-	// Rule 2: Tags with substantial text content are likely block-level
-	// This catches custom tags that wrap meaningful content
+	// Rule 2: Tags with substantial text content are likely block-level This catches custom tags that wrap meaningful content
 	if hasTextContent && textLength > 50 {
 		return true
 	}
@@ -477,8 +430,7 @@ func ShouldTreatAsBlockElement(node *html.Node) bool {
 		return true
 	}
 
-	// Rule 5: Check if parent is a block element - children of blocks tend to be blocks
-	// This handles nested structures
+	// Rule 5: Check if parent is a block element - children of blocks tend to be blocks This handles nested structures
 	if node.Parent != nil && node.Parent.Type == html.ElementNode {
 		parentTag := node.Parent.Data
 		if isStructuredDataTag(parentTag) {
@@ -501,8 +453,7 @@ func isStructuredDataTag(tag string) bool {
 		return false
 	}
 
-	// Tags with hyphens or underscores are common in structured data formats
-	// (HTML parser converts to lowercase, so we check for lowercase patterns)
+	// Tags with hyphens or underscores are common in structured data formats (HTML parser converts to lowercase, so we check for lowercase patterns)
 	if strings.Contains(tag, "-") || strings.Contains(tag, "_") {
 		return true
 	}

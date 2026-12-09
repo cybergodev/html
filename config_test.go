@@ -412,6 +412,8 @@ func TestConfigValidateBounds(t *testing.T) {
 		{name: "zero MaxCacheEntries is valid", mutate: func(c *html.Config) { c.MaxCacheEntries = 0 }},
 		{name: "zero CacheTTL is valid", mutate: func(c *html.Config) { c.CacheTTL = 0 }},
 		{name: "zero CacheCleanup is valid", mutate: func(c *html.Config) { c.CacheCleanup = 0 }},
+		{name: "zero MaxCacheMemoryBytes is valid", mutate: func(c *html.Config) { c.MaxCacheMemoryBytes = 0 }},
+		{name: "MaxCacheMemoryBytes at maximum", mutate: func(c *html.Config) { c.MaxCacheMemoryBytes = 1024 * 1024 * 1024 }},
 		{name: "zero ProcessingTimeout is valid", mutate: func(c *html.Config) { c.ProcessingTimeout = 0 }},
 		{
 			name: "empty format strings are valid",
@@ -439,6 +441,9 @@ func TestConfigValidateBounds(t *testing.T) {
 		{name: "MaxCacheEntries overflow", mutate: func(c *html.Config) { c.MaxCacheEntries = 1 << 40 }, wantErr: true},
 		{name: "negative CacheTTL", mutate: func(c *html.Config) { c.CacheTTL = -time.Second }, wantErr: true, errMsg: "cannot be negative"},
 		{name: "negative CacheCleanup", mutate: func(c *html.Config) { c.CacheCleanup = -time.Second }, wantErr: true},
+		{name: "negative MaxCacheMemoryBytes", mutate: func(c *html.Config) { c.MaxCacheMemoryBytes = -1 }, wantErr: true, errMsg: "cannot be negative"},
+		{name: "MaxCacheMemoryBytes exceeds maximum", mutate: func(c *html.Config) { c.MaxCacheMemoryBytes = 1024*1024*1024 + 1 }, wantErr: true, errMsg: "exceeds maximum"},
+		{name: "MaxCacheMemoryBytes overflow", mutate: func(c *html.Config) { c.MaxCacheMemoryBytes = 1 << 62 }, wantErr: true},
 		{name: "zero WorkerPoolSize", mutate: func(c *html.Config) { c.WorkerPoolSize = 0 }, wantErr: true, errMsg: "must be positive"},
 		{name: "negative WorkerPoolSize", mutate: func(c *html.Config) { c.WorkerPoolSize = -1 }, wantErr: true, errMsg: "must be positive"},
 		{name: "WorkerPoolSize overflow", mutate: func(c *html.Config) { c.WorkerPoolSize = 1 << 20 }, wantErr: true},
@@ -470,5 +475,19 @@ func TestConfigValidateBounds(t *testing.T) {
 				_ = p.Close()
 			}
 		})
+	}
+}
+
+// TestNewRejectsMultipleConfigs pins New's config-argument arity guard: two
+// configs is a caller bug and must fail with the standard config error, not
+// silently merge or take the first.
+func TestNewRejectsMultipleConfigs(t *testing.T) {
+	t.Parallel()
+	_, err := html.New(html.DefaultConfig(), html.DefaultConfig())
+	if err == nil {
+		t.Fatal("New(cfg, cfg) returned nil error, want an arity error")
+	}
+	if !strings.Contains(err.Error(), "at most one Config") {
+		t.Errorf("error = %v, want the config-arity wording", err)
 	}
 }

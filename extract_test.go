@@ -663,6 +663,68 @@ func TestProcessingDeadlineInterruptsMidPipeline(t *testing.T) {
 	})
 }
 
+// TestExtractContentCooperativeCancellationStages pins that every cancellation
+// checkpoint from processContentWithContext through extractFromDocument
+// (entry, pre-parse, pre-depth, post-sanitize, post-selection, post-collect,
+// post-media) returns the caller's context error. The countdown counts only
+// Done() probes — the explicit stage selects — and the walks between them
+// probe ctx.Err() without decrementing it, so each row cancels at exactly one
+// checkpoint.
+func TestExtractContentCooperativeCancellationStages(t *testing.T) {
+	t.Parallel()
+
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	const doc = `<html><body><article><h1>Title</h1><p>Body text with a <a href="/x">link</a>.</p></article></body></html>`
+	stages := []string{"entry", "pre-parse", "pre-depth", "post-sanitize", "post-selection", "post-collect", "post-media"}
+
+	for i, stage := range stages {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			res, err := p.processContentWithContext(newCancelAfter(int32(i+1)), doc)
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("processContentWithContext(cancel at %s) error = %v, want context.Canceled", stage, err)
+			}
+			if res != nil {
+				t.Errorf("processContentWithContext(cancel at %s) = %+v, want nil result", stage, res)
+			}
+		})
+	}
+}
+
+// TestExtractAllLinksCooperativeCancellationStages pins the links pipeline's
+// checkpoints (post-parse, post-depth, post-walk): the final one guarantees a
+// cancelled link walk reports the error instead of returning the partial map.
+func TestExtractAllLinksCooperativeCancellationStages(t *testing.T) {
+	t.Parallel()
+
+	p, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	const doc = `<html><body><a href="/a">one</a><a href="/b">two</a></body></html>`
+	stages := []string{"post-parse", "post-depth", "post-walk"}
+
+	for i, stage := range stages {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			links, err := p.extractAllLinksFromContent(newCancelAfter(int32(i+1)), doc)
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("extractAllLinksFromContent(cancel at %s) error = %v, want context.Canceled", stage, err)
+			}
+			if links != nil {
+				t.Errorf("extractAllLinksFromContent(cancel at %s) = %d links, want nil", stage, len(links))
+			}
+		})
+	}
+}
+
 // ============================================================================
 // Parser Micro-Boundaries (white-box, unreachable via public API)
 // ============================================================================
@@ -672,7 +734,139 @@ func TestProcessingDeadlineInterruptsMidPipeline(t *testing.T) {
 // parsed document) but a future caller could trip over.
 func TestExtractTitleNilDocument(t *testing.T) {
 	p := &Processor{}
-	if got := p.extractTitle(nil, nil, ""); got != "" {
+	if got := p.extractTitle(context.Background(), nil, nil, ""); got != "" {
 		t.Errorf("extractTitle(nil) = %q, want empty", got)
 	}
+}
+
+// ---- Direct guards: helper edges the extraction pipeline cannot produce ----
+
+// TestExtractionHelperGuards drives the extraction helpers' guard and
+// fallback branches directly: nil-document/nil-context article finding,
+// cache size estimation degenerate values, position lookups over hand-built
+// slices, unknown inline formats, the wantLinks=false walk, and the
+// confidence ladder's low tiers.
+func TestExtractionHelperGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("extractArticleNode nil guards", func(t *testing.T) {
+		t.Parallel()
+		p := &Processor{}
+		node, method := p.extractArticleNode(context.Background(), nil)
+		if node != nil || method != extractionMethodBody {
+			t.Errorf("nil doc = (%v, %q), want (nil, body)", node, method)
+		}
+		// A nil context is normalized to Background before the scoring walk,
+		// so a real processor tolerates it; the zero-value processor's nil
+		// scorer is the domain of the panic-protection suite, not this guard.
+		real, err := New(DefaultConfig())
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = real.Close() }()
+		doc, err := html.Parse(strings.NewReader(`<html><body><p>x</p></body></html>`))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		if _, m := real.extractArticleNode(nil, doc); m == "" { //nolint:staticcheck // deliberately nil
+			t.Error("nil ctx produced empty method")
+		}
+	})
+
+	t.Run("cache size estimation degenerate values", func(t *testing.T) {
+		t.Parallel()
+		if got := estimateResultSize(nil); got != 0 {
+			t.Errorf("estimateResultSize(nil) = %d, want 0", got)
+		}
+		if got := cacheResultSize("not a result"); got != 0 {
+			t.Errorf("cacheResultSize(non-Result) = %d, want 0", got)
+		}
+	})
+
+	t.Run("imageByPosition fast path and fallback", func(t *testing.T) {
+		t.Parallel()
+		ascending := []ImageInfo{{Position: 1}, {Position: 2}, {Position: 3, Alt: "third"}}
+		if img, ok := imageByPosition(ascending, 3); !ok || img.Alt != "third" {
+			t.Errorf("imageByPosition fast path = (%+v, %v), want the third image", img, ok)
+		}
+		if _, ok := imageByPosition(ascending, 9); ok {
+			t.Error("imageByPosition beyond the list returned a hit")
+		}
+		// Non-sequential positions defeat the direct index and take the scan.
+		sparse := []ImageInfo{{Position: 5, Alt: "five"}}
+		if img, ok := imageByPosition(sparse, 5); !ok || img.Alt != "five" {
+			t.Errorf("imageByPosition sparse = (%+v, %v), want the fifth-position image", img, ok)
+		}
+	})
+
+	t.Run("formatInline* unknown formats keep tokens readable", func(t *testing.T) {
+		t.Parallel()
+		p := &Processor{}
+		images := []ImageInfo{{Position: 1, URL: "https://x.example/a.png", Alt: "a"}}
+		if got := p.formatInlineImages("before [IMAGE:1]alt[/IMAGE] after", images, ""); !strings.Contains(got, "before") {
+			t.Errorf("unknown image format output = %q", got)
+		}
+		links := []LinkInfo{{Position: 1, URL: "https://x.example/", Text: "l"}}
+		if got := p.formatInlineLinks("[LINK:1]l[/LINK]", links, nil, ""); !strings.Contains(got, "l") || strings.Contains(got, "[LINK:1]") {
+			t.Errorf("unknown link format output = %q", got)
+		}
+	})
+
+	t.Run("formatInlineLinks linear fallback for non-ascending positions", func(t *testing.T) {
+		t.Parallel()
+		p := &Processor{}
+		// Hand-built non-ascending slice: the binary-search precondition is
+		// violated, so every lookup must route through the linear scan.
+		links := []LinkInfo{{Position: 3, URL: "https://x.example/three", Text: "three"}}
+		got := p.formatInlineLinks("[LINK:3]three[/LINK]", links, nil, "markdown")
+		if !strings.Contains(got, "https://x.example/three") {
+			t.Errorf("linear fallback lost the link: %q", got)
+		}
+	})
+
+	t.Run("extractImagesAndLinks honors wantLinks=false", func(t *testing.T) {
+		t.Parallel()
+		p := &Processor{}
+		doc, err := html.Parse(strings.NewReader(`<body><a href="https://x.example/">l</a><img src="https://x.example/i.png" alt="i"></body>`))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		var body *html.Node
+		var walk func(*html.Node)
+		walk = func(n *html.Node) {
+			if body == nil && n.Type == html.ElementNode && n.Data == "body" {
+				body = n
+			}
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walk(c)
+			}
+		}
+		walk(doc)
+		_, links := p.extractImagesAndLinks(context.Background(), body, true, false, false)
+		if len(links) != 0 {
+			t.Errorf("wantLinks=false collected %d links, want 0", len(links))
+		}
+	})
+
+	t.Run("title split and strip guards", func(t *testing.T) {
+		t.Parallel()
+		if _, _, ok := splitAtLastSeparator(" - ", " - "); ok {
+			t.Error("separator with empty sides reported a valid split")
+		}
+		p := &Processor{}
+		if got := p.stripSiteName(""); got != "" {
+			t.Errorf("stripSiteName(empty) = %q, want empty", got)
+		}
+	})
+
+	t.Run("confidence ladder low tiers", func(t *testing.T) {
+		t.Parallel()
+		short := "tiny"
+		if got := computeExtractionConfidence(extractionMethodListing, "List item one. List item two. List item three.", 500); got != 0.6 {
+			t.Errorf("listing confidence = %v, want 0.6", got)
+		}
+		if got := computeExtractionConfidence(extractionMethodArticle, short, 10); got >= 0.6 {
+			t.Errorf("short-article confidence = %v, want below the 0.6 tier", got)
+		}
+	})
 }

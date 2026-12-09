@@ -3,6 +3,7 @@
 package internal
 
 import (
+	"context"
 	"strings"
 	"sync"
 
@@ -33,14 +34,11 @@ type ScoringConfig struct {
 	NegativeWeakPatterns map[string]int
 	// RemovePatterns maps pattern strings to a boolean indicating removal.
 	RemovePatterns map[string]bool
-	// SubstringRemovePatterns maps patterns matched as plain substrings (no word
-	// boundary) for removal. Reserve this for unambiguous navigation markers
-	// whose real-world class/id forms defeat word-boundary matching — e.g.
-	// "sitemap" appears in ids like "divSiteMap" and "sitemap2", where the
-	// surrounding letters/digits prevent RemovePatterns from matching. Keep this
-	// set small and high-confidence: substring matching is broader than
-	// RemovePatterns, so a carelessly chosen token (e.g. "ad", "nav") would
-	// cause widespread false positives.
+	// SubstringRemovePatterns maps patterns matched as plain substrings (no word boundary) for removal. Reserve this for unambiguous navigation markers whose real-world class/id forms defeat word-boundary matching — e.g.
+	// "sitemap" appears in ids like "divSiteMap" and "sitemap2",
+	// where the surrounding letters/digits prevent RemovePatterns from matching.
+	// Keep this set small and high-confidence: substring matching is broader than RemovePatterns,
+	// so a carelessly chosen token (e.g. "ad", "nav") would cause widespread false positives.
 	SubstringRemovePatterns map[string]bool
 	// TagScores maps tag names to their base scores.
 	TagScores map[string]int
@@ -64,12 +62,12 @@ func DefaultScoringConfig() *ScoringConfig {
 			"menu": strongNegativeScore, "ad": strongNegativeScore, "advertisement": strongNegativeScore,
 		},
 		NegativeMediumPatterns: map[string]int{
-			// "widget" is deliberately absent: the token is ambiguous — it names
-			// real ad/recirculation widgets, but also CMS content containers such
-			// as Drupal/NIR "nir-widget" / "block--…__widget", which wrap the
-			// primary content. Removing those stripped the entire page body (see
-			// Enphase investor events page). "ad"/"advertisement"/"social" carry
-			// the same signal for genuine widgets without the false positives.
+			// "widget" is deliberately absent:
+			// the token is ambiguous — it names real ad/recirculation widgets,
+			// but also CMS content containers such as Drupal/NIR "nir-widget" / "block--…__widget",
+			// which wrap the primary content.
+			// Removing those stripped the entire page body (see Enphase investor events page).
+			// "ad"/"advertisement"/"social" carry the same signal for genuine widgets without the false positives.
 			"related": mediumNegativeScore, "share": mediumNegativeScore,
 			"social": mediumNegativeScore, "meta": mediumNegativeScore, "tag": mediumNegativeScore,
 			"category": mediumNegativeScore,
@@ -85,21 +83,21 @@ func DefaultScoringConfig() *ScoringConfig {
 			"ad": true, "ads": true, "advertisement": true,
 			"social": true, "share": true, "sharing": true,
 			"related": true, "recommend": true,
-			// "widget" is deliberately absent for the same reason as in
-			// NegativeMediumPatterns above: CMS content blocks (nir-widget,
+			// "widget" is deliberately absent for the same reason as in NegativeMediumPatterns above:
+			// CMS content blocks (nir-widget,
 			// block--…__widget) are primary content, not removable chrome.
 			"plugin": true,
 			"promo":  true, "promotion": true,
 			"banner": true, "sponsor": true,
 			// Sitemap/site-map/site_map match standard delimited class/id values.
-			// Prefixed/suffixed forms (divSiteMap, sitemap2) are caught by
-			// SubstringRemovePatterns below, since word boundaries fail there.
+			// Prefixed/suffixed forms (divSiteMap, sitemap2) are caught by SubstringRemovePatterns below,
+			// since word boundaries fail there.
 			"sitemap": true, "site-map": true, "site_map": true,
 
-			// Navigation trails and consent/subscription/promo chrome. Each
-			// token is word-bounded and names page furniture that never holds
-			// article prose; the riskier candidates ("premium", "skip") are
-			// deliberately absent until eval evidence justifies them.
+			// Navigation trails and consent/subscription/promo chrome.
+			// Each token is word-bounded and names page furniture that never holds article prose;
+			// the riskier candidates ("premium",
+			// "skip") are deliberately absent until eval evidence justifies them.
 			"breadcrumb": true, "breadcrumbs": true,
 			"cookie": true, "gdpr": true, "consent": true,
 			"newsletter": true, "subscribe": true, "signup": true,
@@ -107,10 +105,7 @@ func DefaultScoringConfig() *ScoringConfig {
 			"trending": true, "popular": true, "recirc": true,
 			"outbrain": true, "taboola": true, "disqus": true,
 		},
-		// Substring matches for navigation markers that reliably indicate
-		// non-primary content regardless of surrounding characters. "sitemap"
-		// blocks are large link directories (e.g. 9k+ chars, 100+ links) that
-		// are never main article content.
+		// Substring matches for navigation markers that reliably indicate non-primary content regardless of surrounding characters. "sitemap" blocks are large link directories (e.g. 9k+ chars, 100+ links) that are never main article content.
 		SubstringRemovePatterns: map[string]bool{
 			"sitemap": true,
 		},
@@ -120,9 +115,9 @@ func DefaultScoringConfig() *ScoringConfig {
 			"section": 300,
 			"body":    100,
 			"div":     50,
-			// "p" is intentionally absent: Score() short-circuits to 0 for <p>
-			// via the node.Data == "p" early return, so a base score here would
-			// be unreachable. getTagScore also defaults unknown tags to 0.
+			// "p" is intentionally absent:
+			// Score() short-circuits to 0 for <p> via the node.Data == "p" early return,
+			// so a base score here would be unreachable. getTagScore also defaults unknown tags to 0.
 		},
 	}
 }
@@ -130,21 +125,13 @@ func DefaultScoringConfig() *ScoringConfig {
 // DefaultScorer is the default implementation of the Scorer interface.
 type DefaultScorer struct {
 	config *ScoringConfig
-	// patternIndex buckets every scoring pattern by its (case-folded) first
-	// byte for fast pattern matching. An array rather than a map: the scorer
-	// consults it per present character of every class/id attribute, and the
-	// profiler showed the map lookups (hashing plus bucket search) as a major
-	// cost on class-heavy pages.
+	// patternIndex buckets every scoring pattern by its (case-folded) first byte for fast pattern matching. An array rather than a map: the scorer consults it per present character of every class/id attribute, and the profiler showed the map lookups (hashing plus bucket search) as a major cost on class-heavy pages.
 	patternIndex [256][]patternScore
-	// removeScanClass maps each byte to a dense bucket id (1+) for the
-	// RemovePatterns buckets (built by buildRemoveWordIndex at construction),
+	// removeScanClass maps each byte to a dense bucket id (1+) for the RemovePatterns buckets (built by buildRemoveWordIndex at construction),
 	// or 0 when no removal pattern begins with that byte.
-	// matchesRemovalPatterns consults this one-byte table per input byte
-	// so the whole pattern set is evaluated in a single pass over the value —
-	// the same idiom as mediaScanClass in media.go — instead of one
-	// strings.Index scan per pattern plus a 256-bucket loop per attribute.
-	// removeSubstrPatterns lists SubstringRemovePatterns flat. Both replace
-	// per-attribute map iteration in ShouldRemove with deterministic,
+	// matchesRemovalPatterns consults this one-byte table per input byte so the whole pattern set is evaluated in a single pass over the value — the same idiom as mediaScanClass in media.go — instead of one strings.Index scan per pattern plus a 256-bucket loop per attribute.
+	// removeSubstrPatterns lists SubstringRemovePatterns flat.
+	// Both replace per-attribute map iteration in ShouldRemove with deterministic,
 	// prefix-filtered scans.
 	removeScanClass      [256]uint8
 	removeScanBuckets    [][]string
@@ -165,20 +152,17 @@ func NewDefaultScorer() *DefaultScorer {
 }
 
 // SharedDefaultScorer returns a shared singleton DefaultScorer.
-// Use this instead of NewDefaultScorer() when the default configuration is acceptable
-// to avoid repeated allocation of scoring maps and pattern indexes.
+// Use this instead of NewDefaultScorer() when the default configuration is acceptable to avoid repeated allocation of scoring maps and pattern indexes.
 // The returned scorer is read-only and safe for concurrent use.
 func SharedDefaultScorer() *DefaultScorer {
 	return getDefaultScorer()
 }
 
 // buildPatternPrefixIndex creates a prefix-based index for fast pattern matching.
-// Patterns are grouped by their (case-folded) first character to enable early
-// filtering. The five scoring categories are merged into one index: a pattern
-// appearing in several categories of a custom config would have been matched
-// once per category by the old per-category passes, each adding its own score,
-// so the merged entry carries the categories' pre-summed score and a single
-// match adds the same total.
+// Patterns are grouped by their (case-folded) first character to enable early filtering.
+// The five scoring categories are merged into one index:
+// a pattern appearing in several categories of a custom config would have been matched once per category by the old per-category passes, each adding its own score,
+// so the merged entry carries the categories' pre-summed score and a single match adds the same total.
 func buildPatternPrefixIndex(config *ScoringConfig) [256][]patternScore {
 	// Sum scores across the categories first.
 	sums := make(map[string]int, 64)
@@ -198,11 +182,8 @@ func buildPatternPrefixIndex(config *ScoringConfig) [256][]patternScore {
 
 	var index [256][]patternScore
 	for pattern, score := range sums {
-		// Lookups run against lowercased attribute values, so patterns are
-		// stored lowercased too: an uppercase-spelled custom pattern used to
-		// bucket under its folded first byte yet never match (hasWordBoundary
-		// compares exactly). DefaultScoringConfig is all-lowercase, so this
-		// only affects calibration configs.
+		// Lookups run against lowercased attribute values, so patterns are stored lowercased too:
+		// an uppercase-spelled custom pattern used to bucket under its folded first byte yet never match (hasWordBoundary compares exactly). DefaultScoringConfig is all-lowercase, so this only affects calibration configs.
 		pattern = strings.ToLower(pattern)
 		index[pattern[0]] = append(index[pattern[0]], patternScore{
 			pattern: pattern,
@@ -212,26 +193,21 @@ func buildPatternPrefixIndex(config *ScoringConfig) [256][]patternScore {
 	return index
 }
 
-// buildRemoveWordIndex buckets RemovePatterns by their (case-folded) first
-// character so ShouldRemove checks only the patterns that could possibly occur
-// in the attribute value (a pattern whose first byte is absent from the value
-// can never be found by hasWordBoundary).
+// buildRemoveWordIndex buckets RemovePatterns by their (case-folded) first character so ShouldRemove checks only the patterns that could possibly occur in the attribute value (a pattern whose first byte is absent from the value can never be found by hasWordBoundary).
 func buildRemoveWordIndex(config *ScoringConfig) [256][]string {
 	var index [256][]string
 	for pattern := range config.RemovePatterns {
 		if len(pattern) == 0 {
 			continue
 		}
-		// Stored lowercased to match the lowercased attribute values lookups
-		// compare against (see buildPatternPrefixIndex).
+		// Stored lowercased to match the lowercased attribute values lookups compare against (see buildPatternPrefixIndex).
 		pattern = strings.ToLower(pattern)
 		index[pattern[0]] = append(index[pattern[0]], pattern)
 	}
 	return index
 }
 
-// buildRemoveSubstrPatterns flattens SubstringRemovePatterns into a slice for
-// deterministic iteration without map overhead (the set is tiny by contract).
+// buildRemoveSubstrPatterns flattens SubstringRemovePatterns into a slice for deterministic iteration without map overhead (the set is tiny by contract).
 func buildRemoveSubstrPatterns(config *ScoringConfig) []string {
 	patterns := make([]string, 0, len(config.SubstringRemovePatterns))
 	for pattern := range config.SubstringRemovePatterns {
@@ -245,9 +221,8 @@ func buildRemoveSubstrPatterns(config *ScoringConfig) []string {
 // NewDefaultScorerWithConfig creates a new DefaultScorer with custom configuration.
 // If config is nil, the default configuration is used.
 //
-// Test/calibration surface: production code always builds the default
-// configuration; this constructor is exercised by scoring_test.go to tune
-// ScoringConfig against the fixture corpus.
+// Test/calibration surface: production code always builds the default configuration;
+// this constructor is exercised by scoring_test.go to tune ScoringConfig against the fixture corpus.
 func NewDefaultScorerWithConfig(config *ScoringConfig) *DefaultScorer {
 	if config == nil {
 		config = DefaultScoringConfig()
@@ -256,8 +231,7 @@ func NewDefaultScorerWithConfig(config *ScoringConfig) *DefaultScorer {
 }
 
 // newDefaultScorerWithConfig assembles a DefaultScorer from a non-nil config,
-// including the derived scan tables, so every construction path produces the
-// same indexed state.
+// including the derived scan tables, so every construction path produces the same indexed state.
 func newDefaultScorerWithConfig(config *ScoringConfig) *DefaultScorer {
 	removeWordIndex := buildRemoveWordIndex(config)
 	removeScanClass, removeScanBuckets := densifyFirstByteIndex(removeWordIndex)
@@ -270,16 +244,12 @@ func newDefaultScorerWithConfig(config *ScoringConfig) *DefaultScorer {
 	}
 }
 
-// densifyFirstByteIndex converts a sparse [256][]string first-byte index into a
-// one-byte class table plus a dense bucket slice, mirroring mediaScanClass /
-// mediaScanBuckets in media.go: the scanning hot path pays one table load per
-// input byte instead of iterating all 256 (mostly empty) buckets per call.
+// densifyFirstByteIndex converts a sparse [256][]string first-byte index into a one-byte class table plus a dense bucket slice, mirroring mediaScanClass / mediaScanBuckets in media.go: the scanning hot path pays one table load per input byte instead of iterating all 256 (mostly empty) buckets per call.
 func densifyFirstByteIndex(index [256][]string) (cls [256]uint8, buckets [][]string) {
 	for b, bucket := range &index {
 		if len(bucket) > 0 {
 			// Overflow needs >254 distinct first bytes among the indexed words;
-			// the built-in tables are far below that and only the internal
-			// calibration surface could approach it.
+			// the built-in tables are far below that and only the internal calibration surface could approach it.
 			cls[b] = uint8(len(buckets) + 1) //nolint:gosec // G115: bound documented above
 			buckets = append(buckets, bucket)
 		}
@@ -296,27 +266,17 @@ func (s *DefaultScorer) Score(node *html.Node) int {
 	return s.scoreWithMetrics(node, collectContentMetrics(node))
 }
 
-// scoreWithMetrics applies the DefaultScorer scoring rules to node using
-// precomputed subtree metrics. It holds the full post-guard body that Score used
-// to inline; the guards are re-checked so it is safe to call directly.
-// ScoreArticleCandidates calls this with metrics folded by a single bottom-up
-// pass (foldAndScore), avoiding the O(N²) per-candidate subtree re-walk that
-// collectContentMetrics would otherwise repeat for every candidate.
+// scoreWithMetrics applies the DefaultScorer scoring rules to node using precomputed subtree metrics. It holds the full post-guard body that Score used to inline; the guards are re-checked so it is safe to call directly.
+// ScoreArticleCandidates calls this with metrics folded by a single bottom-up pass (foldAndScore),
+// avoiding the O(N²) per-candidate subtree re-walk that collectContentMetrics would otherwise repeat for every candidate.
 func (s *DefaultScorer) scoreWithMetrics(node *html.Node, metrics contentMetrics) int {
 	if node == nil || node.Type != html.ElementNode || IsNonContentElement(node.Data) || node.Data == "p" {
 		return 0
 	}
 
 	// Nodes that CleanContentNode would remove (class/id matching nav, menu,
-	// sidebar, ad, etc., or hidden via style/attribute) must never be selected
-	// as the article root. Without this guard, a text-rich mega-menu navigation
-	// container can outscore the real article body — but when CleanContentNode
-	// then strips the nav children (which also carry nav/menu classes), the
-	// extraction yields empty output. Returning 0 here excludes such nodes
-	// from the candidate set so a non-removable ancestor or sibling is chosen
-	// instead. ShouldRemove also honors the contentAreaSignal and
-	// IsPrimaryContentContainer overrides, so layout wrappers like
-	// content-sidebar and semantic <article>/<main> are still eligible.
+	// sidebar, ad, etc., or hidden via style/attribute) must never be selected as the article root.
+	// Without this guard, a text-rich mega-menu navigation container can outscore the real article body — but when CleanContentNode then strips the nav children (which also carry nav/menu classes), the extraction yields empty output. Returning 0 here excludes such nodes from the candidate set so a non-removable ancestor or sibling is chosen instead. ShouldRemove also honors the contentAreaSignal and IsPrimaryContentContainer overrides, so layout wrappers like content-sidebar and semantic <article>/<main> are still eligible.
 	if s.ShouldRemove(node) {
 		return 0
 	}
@@ -324,13 +284,8 @@ func (s *DefaultScorer) scoreWithMetrics(node *html.Node, metrics contentMetrics
 	return s.applyScoringRules(node, metrics)
 }
 
-// applyScoringRules is scoreWithMetrics without the ShouldRemove guard. Both
-// call sites have already excluded removed nodes by the time they get here —
-// scoreWithMetrics checks it directly, and foldAndScore folds it into isSkip —
-// so skipping the (pattern-matching, per-attribute) removal pass here avoids
-// evaluating ShouldRemove twice per element on the article-scoring walk. The
-// remaining guards are cheap string comparisons and are kept so a direct call
-// cannot score an ineligible node.
+// applyScoringRules is scoreWithMetrics without the ShouldRemove guard.
+// Both call sites have already excluded removed nodes by the time they get here — scoreWithMetrics checks it directly, and foldAndScore folds it into isSkip — so skipping the (pattern-matching, per-attribute) removal pass here avoids evaluating ShouldRemove twice per element on the article-scoring walk. The remaining guards are cheap string comparisons and are kept so a direct call cannot score an ineligible node.
 func (s *DefaultScorer) applyScoringRules(node *html.Node, metrics contentMetrics) int {
 	if node == nil || node.Type != html.ElementNode || IsNonContentElement(node.Data) || node.Data == "p" {
 		return 0
@@ -371,16 +326,12 @@ func (s *DefaultScorer) applyScoringRules(node *html.Node, metrics contentMetric
 		score = int(float64(score) * lowDensityMultiplier)
 	}
 
-	// Penalize high link density when the links are navigation-like: many
-	// short links. The old gate on absolute text length (textLength < 500)
-	// both crushed link-wrapped card grids whose card text stayed under 500
-	// chars and let through long tag clouds. Gating on average link-text length
-	// instead — nav bars and tag clouds are many short links ("Home", "About"),
-	// card grids wrap long prose — preserves the card-grid fix without the
-	// absolute-length blind spot. The penalty applies when the node has any
-	// links and is either nav-like or textually sparse: a long article body
-	// whose links are not nav-like escapes it, while a long page dominated by
-	// short nav links (a full-sitemap footer) does not.
+	// Penalize high link density when the links are navigation-like: many short links.
+	// The old gate on absolute text length (textLength < 500) both crushed link-wrapped card grids whose card text stayed under 500 chars and let through long tag clouds. Gating on average link-text length instead — nav bars and tag clouds are many short links ("Home", "About"),
+	// card grids wrap long prose — preserves the card-grid fix without the absolute-length blind spot.
+	// The penalty applies when the node has any links and is either nav-like or textually sparse:
+	// a long article body whose links are not nav-like escapes it,
+	// while a long page dominated by short nav links (a full-sitemap footer) does not.
 	linkDensity := calculateLinkDensityFromMetrics(metrics)
 	if metrics.linkCount > 0 && linkDensity > lowLinkDensityThreshold {
 		navLike := metrics.linkTextLength/metrics.linkCount < navLinkTextThreshold
@@ -390,28 +341,25 @@ func (s *DefaultScorer) applyScoringRules(node *html.Node, metrics contentMetric
 			} else if linkDensity > mediumLinkDensityThreshold {
 				score = int(float64(score) * mediumLinkDensityPenalty)
 			} else {
-				// The outer gate already established
-				// linkDensity > lowLinkDensityThreshold; a third comparison
-				// here was always true when reached.
+				// The outer gate already established linkDensity > lowLinkDensityThreshold;
+				// a third comparison here was always true when reached.
 				score = int(float64(score) * lowLinkDensityPenalty)
 			}
 		}
 	}
 
-	// Text-quality features (P2). Both are gated on substantial text so short
-	// fragments (a heading, a caption, a table cell row) are never penalized.
+	// Text-quality features (P2). Both are gated on substantial text so short fragments (a heading,
+	// a caption, a table cell row) are never penalized.
 	if textLength >= longTextThreshold {
-		// Data-grid penalty: text that is mostly digits is tabular or numeric
-		// chrome (price grids, stat cards, screener tables), not prose. Real
-		// prose rarely exceeds 20% digits; the threshold leaves headroom for
-		// finance or data journalism.
+		// Data-grid penalty: text that is mostly digits is tabular or numeric chrome (price grids,
+		// stat cards, screener tables), not prose. Real prose rarely exceeds 20% digits;
+		// the threshold leaves headroom for finance or data journalism.
 		if float64(metrics.digitCount)/float64(textLength) > highDigitRatioThreshold {
 			score = int(float64(score) * dataGridPenalty)
 		}
-		// Label-soup penalty: 200+ characters with (nearly) no sentence
-		// punctuation or commas is a run of labels and titles — tag clouds,
-		// keyword lists, link-card titles — rather than running prose. CJK
-		// prose is covered too: 。！？ feed sentenceCount.
+		// Label-soup penalty: 200+ characters with (nearly) no sentence punctuation or commas is a run of labels and titles — tag clouds,
+		// keyword lists, link-card titles — rather than running prose.
+		// CJK prose is covered too: 。！？ feed sentenceCount.
 		if punct := metrics.commaCount + metrics.sentenceCount; punct == 0 ||
 			float64(punct)/float64(textLength) < minProsePunctDensity {
 			score = int(float64(score) * labelSoupPenalty)
@@ -424,9 +372,8 @@ func (s *DefaultScorer) applyScoringRules(node *html.Node, metrics contentMetric
 	}
 
 	// Bonus for sentence-dense content (prose with real sentence structure).
-	// This strengthens the weak comma-count prose signal, especially for CJK
-	// text, which carries no ASCII commas but terminates sentences with fullwidth
-	// full stops (。！？).
+	// This strengthens the weak comma-count prose signal, especially for CJK text,
+	// which carries no ASCII commas but terminates sentences with fullwidth full stops (。！？).
 	if metrics.sentenceCount > sentenceBonusThreshold {
 		score += metrics.sentenceCount * sentenceBonusMultiplier
 	}
@@ -434,11 +381,11 @@ func (s *DefaultScorer) applyScoringRules(node *html.Node, metrics contentMetric
 	return score
 }
 
-// candidateCollector receives scored candidates from foldAndScore. When the map
-// field is non-nil, every scored node is recorded into it (the ScoreArticleCandidates
-// path). When it is nil, only the single highest-scoring node is tracked (the
-// FindBestArticleNode path), eliminating the map allocation entirely — a
-// make(map[*html.Node]int, 32) was the sole allocation on the scoring hot path,
+// candidateCollector receives scored candidates from foldAndScore. When the map field is non-nil,
+// every scored node is recorded into it (the ScoreArticleCandidates path). When it is nil,
+// only the single highest-scoring node is tracked (the FindBestArticleNode path),
+// eliminating the map allocation entirely — a make(map[*html.Node]int,
+// 32) was the sole allocation on the scoring hot path,
 // attributed ~2.2% of total bytes by the profiler.
 type candidateCollector struct {
 	candidates map[*html.Node]int
@@ -446,8 +393,8 @@ type candidateCollector struct {
 	bestScore  int
 }
 
-// record stores (or tracks) a scored candidate. Ties prefer the existing node
-// (first-wins), so this path picks a candidate deterministically.
+// record stores (or tracks) a scored candidate. Ties prefer the existing node (first-wins),
+// so this path picks a candidate deterministically.
 func (c *candidateCollector) record(node *html.Node, score int) {
 	if c.candidates != nil {
 		c.candidates[node] = score
@@ -459,53 +406,55 @@ func (c *candidateCollector) record(node *html.Node, score int) {
 	}
 }
 
-// ScoreArticleCandidates scores every plausible article-root element under root
-// and returns the candidate→score map (score > 0 only). It is the O(N)
-// replacement for the previous pattern — used by extractArticleNode — of walking
-// the tree and calling Score(n) per non-inline element, where each Score re-walked
-// n's entire subtree via collectContentMetrics.
-//
-// Instead the traversal folds each element's subtree metrics once (post-order) and
-// scores the element immediately from those metrics, so no subtree is walked more
-// than once and no per-node metrics need to be stored — only the returned candidate
-// map is allocated (the same map the previous code built).
+// ScoreArticleCandidates scores every plausible article-root element under root,
+// returning the candidate→score map (score > 0 only).
+// It is the O(N) replacement for the previous extractArticleNode pattern of calling Score(n) per non-inline element,
+// where each Score re-walked n's entire subtree via collectContentMetrics:
+// the traversal folds each element's subtree metrics once (post-order) and scores from those metrics,
+// so no subtree is walked more than once and only the returned candidate map is allocated.
 //
 // Selection behavior is identical to scoring each non-inline element with Score:
 // scoreWithMetrics applies the same guards (IsNonContentElement, "p") and rules,
-// and the folded metrics match collectContentMetrics(n). Equivalence is locked by
-// TestScoreArticleCandidatesMatchesNaiveLoop.
+// and the folded metrics match collectContentMetrics(n).
+// Equivalence is locked by TestScoreArticleCandidatesMatchesNaiveLoop.
 //
-// Test/calibration surface: production extraction goes through
-// FindBestArticleNode (the map-free single pass); this method survives as the
-// equivalence anchor for that test and for scorer tuning.
-func (s *DefaultScorer) ScoreArticleCandidates(root *html.Node) map[*html.Node]int {
+// Test/calibration surface: production extraction goes through FindBestArticleNode (the map-free single pass);
+// this method survives as the equivalence anchor for that test and for scorer tuning.
+func (s *DefaultScorer) ScoreArticleCandidates(ctx context.Context, root *html.Node) map[*html.Node]int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	candidates := make(map[*html.Node]int, 32)
-	s.foldAndScore(root, false, &candidateCollector{candidates: candidates})
+	s.foldAndScore(ctx, root, false, &candidateCollector{candidates: candidates})
 	return candidates
 }
 
-// FindBestArticleNode scores every plausible article-root element under root and
-// returns the one with the highest score (or nil if none scores above 0). It
-// folds best-candidate tracking directly into the bottom-up scoring pass, so the
-// map allocation that ScoreArticleCandidates requires is never made — the caller
-// (extractArticleNode) only needs the winning node, never the full candidate set.
+// FindBestArticleNode scores every plausible article-root element under root,
+// returning the one with the highest score (or nil if none scores above 0).
+// It folds best-candidate tracking directly into the bottom-up scoring pass,
+// so the map allocation that ScoreArticleCandidates requires is never made;
+// the caller (extractArticleNode) only needs the winning node, never the full candidate set.
 //
-// The raw winner is then widened by climbToContentWrapper: a winning block
-// whose parent scores at least as well, is not chrome, and whose text the
-// block dominates is almost always one fragment of an article split across
-// siblings under that wrapper — the wrapper is the article. This generalizes
-// the single-level expandToArticleCluster patch to any depth.
-func (s *DefaultScorer) FindBestArticleNode(root *html.Node) *html.Node {
+// The raw winner is then widened by climbToContentWrapper:
+// a winning block whose parent scores at least as well, is not chrome,
+// and whose text the block dominates is almost always one fragment of an article split across siblings;
+// the wrapper is the article. This generalizes the single-level expandToArticleCluster patch to any depth.
+func (s *DefaultScorer) FindBestArticleNode(ctx context.Context, root *html.Node) *html.Node {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cc := &candidateCollector{bestScore: -1}
-	s.foldAndScore(root, false, cc)
+	// On cancellation the fold aborts mid-tree and bestNode is nil or partial;
+	// the caller's next phase-boundary checkpoint reports the ctx error.
+	s.foldAndScore(ctx, root, false, cc)
 	if cc.bestNode == nil {
 		return nil
 	}
 	return s.climbToContentWrapper(cc.bestNode, cc.bestScore)
 }
 
-// climbToContentWrapper widens best upward while every step is safe. A step to
-// the parent requires ALL of:
+// climbToContentWrapper widens best upward while every step is safe.
+// A step to the parent requires ALL of:
 //
 //   - the parent is an element other than <body>/<html> (the body fallback is
 //     the caller's decision, never a scored selection) and is not itself
@@ -519,10 +468,7 @@ func (s *DefaultScorer) FindBestArticleNode(root *html.Node) *html.Node {
 //     the climb, and equal scores climb — ties prefer the wider ancestor,
 //     whose chrome CleanContentNode strips afterwards.
 //
-// Ancestor scores are computed lazily (collectContentMetrics + scoreWithMetrics
-// per step) rather than via a candidates map, keeping the scoring fold
-// allocation-free; nested ancestor subtrees shrink, so the whole climb costs
-// a small multiple of the final subtree.
+// Ancestor scores are computed lazily (collectContentMetrics + scoreWithMetrics per step) rather than via a candidates map, keeping the scoring fold allocation-free; nested ancestor subtrees shrink, so the whole climb costs a small multiple of the final subtree.
 func (s *DefaultScorer) climbToContentWrapper(best *html.Node, bestScore int) *html.Node {
 	for range maxScoreClimbSteps {
 		parent := best.Parent
@@ -536,9 +482,9 @@ func (s *DefaultScorer) climbToContentWrapper(best *html.Node, bestScore int) *h
 		if s.ShouldRemove(parent) {
 			break
 		}
-		// Length-only dominance test: TextContentLength is the allocation-free
-		// twin of len(GetTextContent(...)) (see helpers.go), and each climb step
-		// previously materialized two whole-subtree strings just to compare them.
+		// Length-only dominance test:
+		// TextContentLength is the allocation-free twin of len(GetTextContent(...)) (see helpers.go),
+		// and each climb step previously materialized two whole-subtree strings just to compare them.
 		if TextContentLength(best)*2 < TextContentLength(parent) {
 			break
 		}
@@ -551,19 +497,17 @@ func (s *DefaultScorer) climbToContentWrapper(best *html.Node, bestScore int) *h
 	return best
 }
 
-// foldAndScore computes node's subtree metrics bottom-up and records a score for
-// each non-inline element candidate using its just-folded metrics, then returns
-// node's subtree metrics so the parent can fold them in. insideLink indicates node
-// sits within an <a> ancestor, so its text counts toward linkTextLength.
+// foldAndScore computes node's subtree metrics bottom-up and records a score for each non-inline element candidate using its just-folded metrics, then returns node's subtree metrics so the parent can fold them in. insideLink indicates node sits within an <a> ancestor, so its text counts toward linkTextLength.
 //
-// The pass always descends into every subtree so each element is scored against the
-// metrics collectContentMetrics would produce for it (which starts fresh at that
-// node, regardless of whether an ancestor is a skip tag). Contributions are folded
-// into a parent only when the parent is not itself a skip tag, so a skip tag's own
-// metrics are zero — matching collectContentMetrics returning false before
-// incrementing — while its non-skip descendants are still scored correctly.
-func (s *DefaultScorer) foldAndScore(node *html.Node, insideLink bool, cc *candidateCollector) contentMetrics {
+// The pass always descends into every subtree so each element is scored against the metrics collectContentMetrics would produce for it (which starts fresh at that node, regardless of whether an ancestor is a skip tag). Contributions are folded into a parent only when the parent is not itself a skip tag, so a skip tag's own metrics are zero — matching collectContentMetrics returning false before incrementing — while its non-skip descendants are still scored correctly.
+//
+// ctx is checked at every node: once it is done the fold aborts with zero metrics,
+// which unwinds the recursion without touching the collector further — the caller discards the partial result.
+func (s *DefaultScorer) foldAndScore(ctx context.Context, node *html.Node, insideLink bool, cc *candidateCollector) contentMetrics {
 	if node == nil {
+		return contentMetrics{}
+	}
+	if err := ctx.Err(); err != nil {
 		return contentMetrics{}
 	}
 
@@ -588,7 +532,7 @@ func (s *DefaultScorer) foldAndScore(node *html.Node, insideLink bool, cc *candi
 	}
 
 	for child := node.FirstChild; child != nil; child = child.NextSibling {
-		cm := s.foldAndScore(child, insideLink, cc)
+		cm := s.foldAndScore(ctx, child, insideLink, cc)
 		if !isSkip {
 			m.blockCount += cm.blockCount
 			m.paragraphCount += cm.paragraphCount
@@ -603,13 +547,10 @@ func (s *DefaultScorer) foldAndScore(node *html.Node, insideLink bool, cc *candi
 	}
 
 	if node.Type == html.TextNode {
-		// Mirrors collectContentMetrics' text-node handling verbatim so the two
-		// paths cannot diverge (guarded by TestScoreArticleCandidatesMatchesNaiveLoop).
-		// The NBSP literal is spelled with the \u00a0 escape: a raw U+00A0 byte
-		// in source is visually indistinguishable from a plain space, and an
-		// earlier version of this block used the ASCII string "00a0" — which
-		// rewrote ordinary text such as "#00a0ff" and made the folded metrics
-		// disagree with collectContentMetrics on any document containing it.
+		// Mirrors collectContentMetrics' text-node handling verbatim so the two paths cannot diverge (guarded by TestScoreArticleCandidatesMatchesNaiveLoop).
+		// The NBSP literal is spelled with the \u00a0 escape:
+		// a raw U+00A0 byte in source is visually indistinguishable from a plain space,
+		// and an earlier version of this block used the ASCII string "00a0" — which rewrote ordinary text such as "#00a0ff" and made the folded metrics disagree with collectContentMetrics on any document containing it.
 		data := node.Data
 		if strings.Contains(data, "\u00a0") {
 			data = strings.ReplaceAll(data, "\u00a0", " ")
@@ -617,9 +558,10 @@ func (s *DefaultScorer) foldAndScore(node *html.Node, insideLink bool, cc *candi
 		if text := strings.TrimSpace(data); text != "" {
 			textLen := len(text)
 			m.textLength += textLen
-			m.commaCount += strings.Count(text, ",") + strings.Count(text, "，")
-			m.sentenceCount += countSentenceTerminators(text)
-			m.digitCount += countDigitBytes(text)
+			comma, sentence, digit := countTextSignals(text)
+			m.commaCount += comma
+			m.sentenceCount += sentence
+			m.digitCount += digit
 			if insideLink {
 				m.linkTextLength += textLen
 			}
@@ -627,9 +569,8 @@ func (s *DefaultScorer) foldAndScore(node *html.Node, insideLink bool, cc *candi
 	}
 
 	// m now holds node's complete subtree metrics; score it if it is a candidate.
-	// The "p" guard mirrors scoreWithMetrics' (a <p> always scores 0); calling
-	// applyScoringRules instead skips the redundant ShouldRemove pass that
-	// isSkip has already evaluated for this node.
+	// The "p" guard mirrors scoreWithMetrics' (a <p> always scores 0);
+	// calling applyScoringRules instead skips the redundant ShouldRemove pass that isSkip has already evaluated for this node.
 	if node.Type == html.ElementNode && !isSkip && !IsInlineElement(node.Data) && node.Data != "p" {
 		if score := s.applyScoringRules(node, m); score > 0 {
 			cc.record(node, score)
@@ -639,25 +580,22 @@ func (s *DefaultScorer) foldAndScore(node *html.Node, insideLink bool, cc *candi
 	return m
 }
 
-// contentAreaSignalList lists class/id tokens that, when present alongside a
-// removal pattern in the same attribute value, indicate a CSS layout wrapper
-// (e.g. foolcom-grid-content-sidebar, article-with-sidebar) rather than the
-// non-content region itself. Only patterns that unambiguously denote a
-// primary-content area are included; patterns such as "main", "post", and
-// "text" are excluded because they also appear in non-content class names
-// (main-nav, post-nav, nav-text) where an override would be harmful.
-// A fixed slice rather than a map: ShouldRemove consults it per class/id
-// attribute, and map iteration carries hashing and random-order overhead the
-// deterministic scan does not.
+// contentAreaSignalList lists class/id tokens that,
+// when present alongside a removal pattern in the same attribute value,
+// indicate a CSS layout wrapper (e.g. foolcom-grid-content-sidebar,
+// article-with-sidebar) rather than the non-content region itself.
+// Only patterns that unambiguously denote a primary-content area are included;
+// patterns such as "main", "post",
+// and "text" are excluded because they also appear in non-content class names (main-nav, post-nav,
+// nav-text) where an override would be harmful.
+// A fixed slice rather than a map: ShouldRemove consults it per class/id attribute,
+// and map iteration carries hashing and random-order overhead the deterministic scan does not.
 var contentAreaSignalList = [...]string{
 	"content",
 	"article",
 }
 
-// hasContentAreaSignal reports whether value (a lowercased class or id
-// attribute) contains any contentAreaSignalList pattern as a word-bounded
-// match. ShouldRemove uses this to exempt layout wrappers from the class/id-based
-// removal heuristic so the main content nested inside them is not discarded.
+// hasContentAreaSignal reports whether value (a lowercased class or id attribute) contains any contentAreaSignalList pattern as a word-bounded match. ShouldRemove uses this to exempt layout wrappers from the class/id-based removal heuristic so the main content nested inside them is not discarded.
 func hasContentAreaSignal(value string) bool {
 	for _, pattern := range &contentAreaSignalList {
 		if hasWordBoundary(value, pattern) {
@@ -667,20 +605,12 @@ func hasContentAreaSignal(value string) bool {
 	return false
 }
 
-// matchesRemovalPatterns reports whether lowerVal (a lowercased class or id
-// attribute value) matches any configured removal pattern: word-bounded
-// RemovePatterns via the first-byte scan tables, and SubstringRemovePatterns
-// via plain substring scans.
+// matchesRemovalPatterns reports whether lowerVal (a lowercased class or id attribute value) matches any configured removal pattern: word-bounded RemovePatterns via the first-byte scan tables, and SubstringRemovePatterns via plain substring scans.
 //
 // The word-bounded check is a single forward pass over lowerVal: at each byte,
 // the class table dispatches to the (few) patterns whose first byte matches,
-// and hasWordBoundaryAt checks whether one occurs at exactly that position with
-// valid boundary characters. An occurrence can only start where the pattern's
-// first byte equals the value's byte, so this visits the same (position,
-// pattern) occurrence pairs the previous implementation — one strings.Index
-// scan per pattern across the whole value, plus a 256-bucket presence loop per
-// attribute — tested, and returns the same boolean. The profiler attributed
-// ~10% of class-heavy-document CPU to those per-pattern scans.
+// and hasWordBoundaryAt checks whether one occurs at exactly that position with valid boundary characters. An occurrence can only start where the pattern's first byte equals the value's byte, so this visits the same (position,
+// pattern) occurrence pairs the previous implementation — one strings.Index scan per pattern across the whole value, plus a 256-bucket presence loop per attribute — tested, and returns the same boolean. The profiler attributed ~10% of class-heavy-document CPU to those per-pattern scans.
 func (s *DefaultScorer) matchesRemovalPatterns(lowerVal string) bool {
 	for i := 0; i < len(lowerVal); i++ {
 		class := s.removeScanClass[lowerVal[i]]
@@ -703,17 +633,8 @@ func (s *DefaultScorer) matchesRemovalPatterns(lowerVal string) bool {
 
 // ShouldRemove determines if a node should be removed from the content tree.
 //
-// The attribute scan runs in a single pass: hidden-element detection
-// (matchesHiddenClassToken, style, hidden, aria-hidden — formerly a separate
-// IsHiddenElement call) and the class/id removal patterns both fold and scan
-// the same attribute values, and on class-heavy pages ShouldRemove runs once
-// per element per scoring/cleaning walk, so the duplicated folding showed in
-// the profiler. The content-area signal check is deferred until a removal
-// pattern actually matches (its only role is to veto that match), so
-// removal-free class/id values skip the two signal scans. The result is the
-// same disjunction the signal-first form produced: any hidden signal on any
-// attribute, or a removal pattern on a class/id that is neither
-// primary-content nor content-area-signaled, removes the node.
+// The attribute scan runs in a single pass: hidden-element detection (matchesHiddenClassToken,
+// style, hidden, aria-hidden — formerly a separate IsHiddenElement call) and the class/id removal patterns both fold and scan the same attribute values, and on class-heavy pages ShouldRemove runs once per element per scoring/cleaning walk, so the duplicated folding showed in the profiler. The content-area signal check is deferred until a removal pattern actually matches (its only role is to veto that match), so removal-free class/id values skip the two signal scans. The result is the same disjunction the signal-first form produced: any hidden signal on any attribute, or a removal pattern on a class/id that is neither primary-content nor content-area-signaled, removes the node.
 func (s *DefaultScorer) ShouldRemove(node *html.Node) bool {
 	if node == nil || node.Type != html.ElementNode {
 		return false
@@ -726,22 +647,16 @@ func (s *DefaultScorer) ShouldRemove(node *html.Node) bool {
 	if hardNonContent(node.Data) {
 		return true
 	}
-	// A soft landmark (header/footer/aside) outside a primary-content container
-	// is page chrome and must be stripped; inside <article>/<main> it is article
-	// furniture (byline, author footer, pull-quote) and is kept. This mirrors
-	// isSkipElement, which the extraction and scoring walks use for the same
-	// distinction, so ShouldRemove cannot strip a node that extraction keeps.
+	// A soft landmark (header/footer/aside) outside a primary-content container is page chrome and must be stripped; inside <article>/<main> it is article furniture (byline, author footer, pull-quote) and is kept. This mirrors isSkipElement, which the extraction and scoring walks use for the same distinction, so ShouldRemove cannot strip a node that extraction keeps.
 	if isSoftLandmark(node.Data) && !insidePrimaryContent(node) {
 		return true
 	}
 
-	// Semantic main-content containers (<article>, <main>, or an explicit
-	// ARIA role of main/article) unambiguously denote primary content. They
-	// must NOT be stripped by the class/id substring heuristic: a class such
-	// as "post-with-sidebar" denotes an article rendered in a sidebar layout,
-	// not a sidebar itself, yet the "-" delimiter made it match the "sidebar"
-	// removal pattern and discard the entire article body. Hidden/style
-	// signals below are still honored because they are unambiguous.
+	// Semantic main-content containers (<article>, <main>,
+	// or an explicit ARIA role of main/article) unambiguously denote primary content.
+	// They must NOT be stripped by the class/id substring heuristic:
+	// a class such as "post-with-sidebar" denotes an article rendered in a sidebar layout,
+	// not a sidebar itself, yet the "-" delimiter made it match the "sidebar" removal pattern and discard the entire article body. Hidden/style signals below are still honored because they are unambiguous.
 	primaryContent := IsPrimaryContentContainer(node)
 
 	for _, attr := range node.Attr {
@@ -750,13 +665,8 @@ func (s *DefaultScorer) ShouldRemove(node *html.Node) bool {
 			if primaryContent {
 				continue
 			}
-			// One fold feeds the scans. The removal check runs before the
-			// content-area signal check: the signal's only role is to exempt
-			// an attribute that removal would otherwise strike (see the
-			// comment below), so on the many class/id values with no removal
-			// match the two signal scans never run. Boolean-algebra equivalent
-			// to the previous signal-first order: the outcome is
-			// hidden || (removal && !signal) either way.
+			// One fold feeds the scans. The removal check runs before the content-area signal check:
+			// the signal's only role is to exempt an attribute that removal would otherwise strike (see the comment below), so on the many class/id values with no removal match the two signal scans never run. Boolean-algebra equivalent to the previous signal-first order: the outcome is hidden || (removal && !signal) either way.
 			lowerVal := strings.ToLower(attr.Val)
 			if matchesHiddenClassToken(lowerVal) {
 				return true
@@ -764,26 +674,18 @@ func (s *DefaultScorer) ShouldRemove(node *html.Node) bool {
 			if !s.matchesRemovalPatterns(lowerVal) {
 				continue
 			}
-			// A non-semantic element (div, section, ...) whose class/id
-			// contains both a content-area signal ("content", "article")
-			// and a removal pattern ("sidebar", "nav", ...) describes a CSS
-			// layout wrapper that encloses the main content AND a non-content
-			// region — e.g. foolcom-grid-content-sidebar on The Motley Fool
-			// wraps #article-body and a sidebar column. Removing it would
-			// discard the article body along with the sidebar, yielding empty
-			// output. Skip removal-pattern matching for this attribute so the
-			// content subtree survives. The heuristic for truly non-content
-			// elements still applies via their own class/id (e.g. a child
-			// <div class="sidebar"> is still stripped).
+			// A non-semantic element (div, section,
+			// ...) whose class/id contains both a content-area signal ("content",
+			// "article") and a removal pattern ("sidebar", "nav",
+			// ...) describes a CSS layout wrapper that encloses the main content AND a non-content region — e.g. foolcom-grid-content-sidebar on The Motley Fool wraps #article-body and a sidebar column. Removing it would discard the article body along with the sidebar, yielding empty output. Skip removal-pattern matching for this attribute so the content subtree survives. The heuristic for truly non-content elements still applies via their own class/id (e.g. a child <div class="sidebar"> is still stripped).
 			if hasContentAreaSignal(lowerVal) {
 				continue
 			}
 			return true
 		default:
-			// style/hidden/aria-hidden hide the node in every context; the
-			// class/id branch of attrHidesElement is unreachable here (those
-			// keys took the case above), so the shared spelling covers exactly
-			// the non-class attributes.
+			// style/hidden/aria-hidden hide the node in every context;
+			// the class/id branch of attrHidesElement is unreachable here (those keys took the case above),
+			// so the shared spelling covers exactly the non-class attributes.
 			if attrHidesElement(attr, primaryContent, matchesHiddenClassToken) {
 				return true
 			}
@@ -792,12 +694,10 @@ func (s *DefaultScorer) ShouldRemove(node *html.Node) bool {
 	return false
 }
 
-// isPrimaryContentRole reports whether an ARIA role attribute value denotes
-// main/article content: ASCII-case-insensitive, with surrounding whitespace
-// tolerated. ARIA reads role as a whitespace-split token list, so " main "
-// names the same role as "main" — trimming here is the one normalization for
-// every consumer (this container check, semanticSectionKind, and the article
-// cluster expansion), which previously disagreed on stray whitespace.
+// isPrimaryContentRole reports whether an ARIA role attribute value denotes main/article content:
+// ASCII-case-insensitive, with surrounding whitespace tolerated.
+// ARIA reads role as a whitespace-split token list,
+// so " main " names the same role as "main" — trimming here is the one normalization for every consumer (this container check, semanticSectionKind, and the article cluster expansion), which previously disagreed on stray whitespace.
 func isPrimaryContentRole(val string) bool {
 	switch strings.ToLower(strings.TrimSpace(val)) {
 	case "main", "article":
@@ -806,14 +706,11 @@ func isPrimaryContentRole(val string) bool {
 	return false
 }
 
-// IsPrimaryContentContainer reports whether node names primary/main content
-// via its semantic tag or ARIA role. Such nodes are excluded from the class/
-// id-based removal heuristic to prevent false positives such as
-// <article class="post-with-sidebar"> matching the "sidebar" pattern.
-// Exported because extract_article.go's cluster expansion shares the exact
-// predicate instead of an inline copy that could drift. Note: this only
-// governs the heuristic; a genuinely hidden node (hidden attribute or
-// display:none) is still removed.
+// IsPrimaryContentContainer reports whether node names primary/main content via its semantic tag or ARIA role.
+// Such nodes are excluded from the class/id-based removal heuristic;
+// this prevents false positives such as <article class="post-with-sidebar"> matching the "sidebar" pattern.
+// Exported because extract_article.go's cluster expansion shares the exact predicate instead of an inline copy that could drift.
+// Note: this only governs the heuristic; a genuinely hidden node (hidden attribute or display:none) is still removed.
 func IsPrimaryContentContainer(node *html.Node) bool {
 	if node == nil || node.Type != html.ElementNode {
 		return false
@@ -854,10 +751,10 @@ func (s *DefaultScorer) scoreAttributes(n *html.Node) int {
 			lowerVal := strings.ToLower(attr.Val)
 			attributeScore := s.calculatePatternScore(lowerVal)
 			if attr.Key == "id" {
-				// An id is page-unique and names the element's role; a class
-				// is one of many styling hooks on the element. Weight id
-				// matches double (the Readability convention): id="content"
-				// says more about the node than class="content-utility-text".
+				// An id is page-unique and names the element's role;
+				// a class is one of many styling hooks on the element.
+				// Weight id matches double (the Readability convention):
+				// id="content" says more about the node than class="content-utility-text".
 				attributeScore *= 2
 			}
 			score += attributeScore
@@ -874,21 +771,17 @@ func (s *DefaultScorer) scoreAttributes(n *html.Node) int {
 	return score
 }
 
-// calculatePatternScore calculates score based on pattern matching against the
-// merged, prefix-bucketed pattern index. One pass over the value's distinct
-// (alphanumeric, case-folded) characters replaces the five per-category passes
-// this function used to make: every pattern's score is pre-summed across the
-// categories at scorer construction, so a single match adds the same total the
-// per-category matches would have added together. Uses fixed-size arrays to
-// avoid heap allocation.
+// calculatePatternScore calculates score based on pattern matching against the merged,
+// prefix-bucketed pattern index. One pass over the value's distinct (alphanumeric,
+// case-folded) characters replaces the five per-category passes this function used to make:
+// every pattern's score is pre-summed across the categories at scorer construction,
+// so a single match adds the same total the per-category matches would have added together.
+// Uses fixed-size arrays to avoid heap allocation.
 //
-// CONSTRAINT: only patterns whose first byte is an ASCII letter or digit are
-// reachable — buckets are consulted solely for the alphanumeric characters
-// present in value. Scoring patterns in a custom ScoringConfig must therefore
-// start with an ASCII alphanumeric byte (the default configuration's all do);
-// a pattern starting with any other byte — "-", "…", or a CJK lead byte such
-// as the "导" of "导航" — is silently never matched. The removal-pattern path
-// (matchesRemovalPatterns) dispatches on every byte and has no such limit.
+// CONSTRAINT: only patterns whose first byte is an ASCII letter or digit are reachable — buckets are consulted solely for the alphanumeric characters present in value. Scoring patterns in a custom ScoringConfig must therefore start with an ASCII alphanumeric byte (the default configuration's all do);
+// a pattern starting with any other byte — "-", "…",
+// or a CJK lead byte such as the "导" of "导航" — is silently never matched.
+// The removal-pattern path (matchesRemovalPatterns) dispatches on every byte and has no such limit.
 func (s *DefaultScorer) calculatePatternScore(value string) int {
 	if len(value) == 0 {
 		return 0
@@ -921,8 +814,7 @@ func (s *DefaultScorer) calculatePatternScore(value string) int {
 		}
 	}
 
-	// Only check patterns whose first character appears in value
-	// Iterate only through present characters, not all 128
+	// Only check patterns whose first character appears in value Iterate only through present characters, not all 128
 	for i := 0; i < charCount; i++ {
 		for _, ps := range s.patternIndex[presentChars[i]] {
 			if hasWordBoundary(value, ps.pattern) {
@@ -934,10 +826,10 @@ func (s *DefaultScorer) calculatePatternScore(value string) int {
 	return score
 }
 
-// getDefaultScorer returns a shared DefaultScorer instance, lazily initialized
-// on first call via sync.OnceValue. This is an optimization for cases where
-// multiple processors use the default scorer, reducing memory allocation by
-// sharing a single read-only instance.
+// getDefaultScorer returns a shared DefaultScorer instance,
+// lazily initialized on first call via sync.OnceValue.
+// This is an optimization for cases where multiple processors use the default scorer,
+// reducing memory allocation by sharing a single read-only instance.
 var getDefaultScorer = sync.OnceValue(func() *DefaultScorer {
 	return NewDefaultScorer()
 })

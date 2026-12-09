@@ -118,11 +118,8 @@ func ExtractAllLinksFromFileWithContext(ctx context.Context, filePath string, cf
 }
 
 // extractAllLinksCore is the shared body of the ExtractAllLinks entry points:
-// the runPipeline skeleton (validation, encoding detection, deadline-bounded
-// processing, statistics and audit accounting) with the link-extraction stage
-// body and an empty-input short-circuit. Validation runs before the
-// empty-input check so a closed processor consistently reports
-// ErrProcessorClosed, the same contract the Extract path enforces.
+// the runPipeline skeleton (validation, encoding detection, deadline-bounded processing,
+// statistics and audit accounting) with the link-extraction stage body and an empty-input short-circuit. Validation runs before the empty-input check so a closed processor consistently reports ErrProcessorClosed, the same contract the Extract path enforces.
 func (p *Processor) extractAllLinksCore(ctx context.Context, htmlBytes []byte) ([]LinkResource, error) {
 	emptyShortCircuit := func() ([]LinkResource, bool, error) {
 		// An empty document is not an extraction: it adds no statistics,
@@ -139,6 +136,14 @@ func (p *Processor) extractAllLinksCore(ctx context.Context, htmlBytes []byte) (
 }
 
 func (p *Processor) extractAllLinksFromContent(ctx context.Context, htmlContent string) ([]LinkResource, error) {
+	// Entry check so a cancellation landing before the blank short-circuit below is
+	// reported instead of returning an empty success (mirrors processContentWithContext).
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
 	// Reuse the allocation-free blank check used by the Extract path for consistency.
 	if p.isBlankContent(htmlContent) {
 		return []LinkResource{}, nil
@@ -157,7 +162,7 @@ func (p *Processor) extractAllLinksFromContent(ctx context.Context, htmlContent 
 	}
 
 	// Validate depth during extraction to avoid duplicate traversal
-	if err := p.validateDepthTraversal(doc, 0); err != nil {
+	if err := p.validateDepthTraversal(ctx, doc, 0); err != nil {
 		return nil, err
 	}
 
@@ -170,11 +175,20 @@ func (p *Processor) extractAllLinksFromContent(ctx context.Context, htmlContent 
 
 	baseURL := p.config.BaseURL
 	if p.config.ResolveRelativeURLs && baseURL == "" {
-		baseURL = p.detectBaseURL(doc)
+		baseURL = p.detectBaseURL(ctx, doc)
 	}
 
 	linkMap := make(map[string]LinkResource, linkMapCap)
-	p.extractLinksFromDocument(doc, baseURL, linkMap)
+	p.extractLinksFromDocument(ctx, doc, baseURL, linkMap)
+
+	// The link walk aborts on cancellation (WalkNodesCtx), leaving a partial map —
+	// report the cancellation instead of returning the partial link list as a
+	// successful extraction on the synchronous (no-timeout) path.
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
 
 	// Collect into a deterministic order.
 	// Map iteration order is randomized in Go,
@@ -192,7 +206,8 @@ func (p *Processor) extractAllLinksFromContent(ctx context.Context, htmlContent 
 }
 
 // detectBaseURL attempts to detect base URL from HTML document.
-func (p *Processor) detectBaseURL(doc *stdxhtml.Node) string {
+// ctx is checked per node; a done context abandons the ladder walk (empty result).
+func (p *Processor) detectBaseURL(ctx context.Context, doc *stdxhtml.Node) string {
 	if baseNode := internal.FindElementByTag(doc, "base"); baseNode != nil {
 		for _, attr := range baseNode.Attr {
 			if attr.Key == "href" && attr.Val != "" {
@@ -207,7 +222,7 @@ func (p *Processor) detectBaseURL(doc *stdxhtml.Node) string {
 
 	var canonicalLink, ogURL, metaCanonical, firstAbsoluteURL string
 	// The walk short-circuits once all four candidates are found.
-	internal.WalkNodes(doc, func(n *stdxhtml.Node) bool {
+	_ = internal.WalkNodesCtx(ctx, doc, func(n *stdxhtml.Node) bool {
 		if n.Type != stdxhtml.ElementNode {
 			return true
 		}
@@ -275,8 +290,10 @@ func (p *Processor) detectBaseURL(doc *stdxhtml.Node) string {
 	return firstAbsoluteURL
 }
 
-func (p *Processor) extractLinksFromDocument(doc *stdxhtml.Node, baseURL string, linkMap map[string]LinkResource) {
-	internal.WalkNodes(doc, func(n *stdxhtml.Node) bool {
+// extractLinksFromDocument walks the whole document collecting link resources into linkMap.
+// A done ctx abandons the walk; the caller's next checkpoint reports the error.
+func (p *Processor) extractLinksFromDocument(ctx context.Context, doc *stdxhtml.Node, baseURL string, linkMap map[string]LinkResource) {
+	_ = internal.WalkNodesCtx(ctx, doc, func(n *stdxhtml.Node) bool {
 		if n.Type != stdxhtml.ElementNode {
 			return true
 		}

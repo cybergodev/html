@@ -1312,3 +1312,66 @@ func TestDataURLGatesDocumentedDivergence(t *testing.T) {
 		t.Error("both gates must reject a data part with markup bytes")
 	}
 }
+
+// ---- Direct guards: URI-attr and data-URL boundaries ----
+
+// TestSanitizeDirectGuards drives the URI-policy helpers' boundary branches
+// that document-shaped sanitization cannot produce: orphan unwrap, oversize
+// URIs on both the fast and the full policy path, the fold-search length
+// guard, and the data-URL media-type edges.
+func TestSanitizeDirectGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unwrapNode orphan is a no-op", func(t *testing.T) {
+		t.Parallel()
+		orphan := &html.Node{Type: html.ElementNode, Data: "span"}
+		unwrapNode(orphan) // must not panic or detach anything
+	})
+
+	t.Run("oversize URI blocked on the fast path", func(t *testing.T) {
+		t.Parallel()
+		audit := &recordingAudit{}
+		if isSafeURIWithAudit(strings.Repeat("a", maxURLLength+1), audit) {
+			t.Error("oversize plain URI accepted")
+		}
+	})
+
+	t.Run("oversize non-ASCII URI blocked on the full path", func(t *testing.T) {
+		t.Parallel()
+		audit := &recordingAudit{}
+		// Fullwidth bytes defeat the printable-ASCII fast path, forcing the
+		// normalize-then-check route; the ceiling must still reject it.
+		oversize := strings.Repeat("ａ", maxURLLength/3+10)
+		if isSafeURIWithAudit(oversize, audit) {
+			t.Error("oversize fullwidth URI accepted")
+		}
+	})
+
+	t.Run("asciiFoldContains length guard", func(t *testing.T) {
+		t.Parallel()
+		if asciiFoldContains("ab", "abc") {
+			t.Error("needle longer than haystack reported as contained")
+		}
+		if !asciiFoldContains("xJAVASCRIPTx", "javascript") {
+			t.Error("case-folded containment missed")
+		}
+	})
+
+	t.Run("containsDangerousScheme empty URI", func(t *testing.T) {
+		t.Parallel()
+		if containsDangerousScheme("") {
+			t.Error("empty URI reported dangerous")
+		}
+	})
+
+	t.Run("data-URL media-type edges", func(t *testing.T) {
+		t.Parallel()
+		audit := &recordingAudit{}
+		if isValidDataURLWithAudit("data:text/bogus;base64,SGVsbG8=", audit) {
+			t.Error("non-whitelisted data media type accepted")
+		}
+		if _, ok := dataURLMediaType(""); ok {
+			t.Error("empty media part accepted")
+		}
+	})
+}

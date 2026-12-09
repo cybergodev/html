@@ -1,12 +1,12 @@
 package html_test
 
-// panic_test.go — black-box panic-safety suite (SEC-003), consolidating
-// panic_protection_test.go (the recoverable ErrInternalPanic contract across
-// processor methods, package functions, batch operations, and concurrent
-// extraction) and panic_audit_test.go (the panic-audit gap-fill: the
-// ExtractAllLinks family’s nil/closed/hostile-input coverage and the ReadPage
-// custom-Scorer panic recovery). The white-box counterpart lives in
-// panic_api_regression_test.go (package html).
+// panic_test.go — black-box panic-safety suite (SEC-003), consolidating the
+// former panic_protection_test.go (the recoverable ErrInternalPanic contract
+// across processor methods, package functions, batch operations, and
+// concurrent extraction) and panic_audit_test.go (the panic-audit gap-fill:
+// the ExtractAllLinks family's nil/closed/hostile-input coverage and the
+// ReadPage custom-Scorer panic recovery). The white-box API-surface
+// counterpart lives in regressions_internal_test.go (package html).
 
 import (
 	"context"
@@ -509,7 +509,7 @@ func TestPanicRecovery_BatchNilContext(t *testing.T) {
 
 // mustNotPanic runs fn, converting a panic into a test failure that names
 // the call. It is the html_test counterpart of mustNotPanic in the internal
-// panic_api_regression_test.go.
+// regressions_internal_test.go.
 func mustNotPanic(t *testing.T, what string, fn func()) {
 	t.Helper()
 	defer func() {

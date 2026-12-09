@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -468,7 +469,7 @@ func TestTableStructureRowDetection(t *testing.T) {
 
 			// Use the public API to extract table content
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(tableNode, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), tableNode, tb, nil, nil, "markdown")
 
 			// Count rows by counting lines with | characters
 			result := tb.String()
@@ -614,7 +615,7 @@ func TestTableColspanExpansion(t *testing.T) {
 
 			// Use the public API to extract table content
 			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(tableNode, tb, nil, nil, "markdown")
+			ExtractTextWithStructureAndImages(context.Background(), tableNode, tb, nil, nil, "markdown")
 
 			// Verify the expected content is in the output
 			result := tb.String()
@@ -645,5 +646,30 @@ func TestHTMLCellAccessorNilGuards(t *testing.T) {
 	}
 	if got := a.GetTextContent(nil); got != "" {
 		t.Errorf("GetTextContent(nil) = %q, want empty", got)
+	}
+}
+
+// TestCSSDeclarationValueMalformedDecl pins the name-boundary matcher's
+// malformed-declaration handling: a property name followed by whitespace or
+// end-of-string instead of ':' must not yield a value, and the lookup must
+// not treat a longer property's suffix as a match.
+func TestCSSDeclarationValueMalformedDecl(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		style string
+		prop  string
+		want  bool
+	}{
+		{"space instead of colon", "width 100px", "width", false},
+		{"property at end without colon", "width", "width", false},
+		{"prefix of longer name rejected", "border-width: 2px", "width", false},
+		{"suffix match with own colon", "border-width: 2px; width: 5px", "width", true},
+	}
+	for _, tt := range tests {
+		_, ok := cssDeclarationValue(tt.style, tt.prop)
+		if ok != tt.want {
+			t.Errorf("%s: cssDeclarationValue(%q, %q) ok = %v, want %v", tt.name, tt.style, tt.prop, ok, tt.want)
+		}
 	}
 }

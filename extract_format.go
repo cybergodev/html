@@ -4,6 +4,7 @@
 package html
 
 import (
+	"context"
 	htmlstd "html"
 	"strconv"
 	"strings"
@@ -23,19 +24,11 @@ var markdownEscapeReplacer = strings.NewReplacer(
 )
 
 // escapeMarkdownText escapes characters that could break Markdown link/image syntax.
-
 // Escapes ], [, \, and | to prevent injection of arbitrary Markdown content;
-
-// a raw '|' inside a label ends the cell when the construct is substituted
-
-// into a rendered Markdown table (the table escaper sees only the
-
-// pre-substitution [LINK:n] text, so it cannot cover this).
+// a raw '|' inside a label ends the cell when the construct is substituted into a rendered Markdown table (the table escaper sees only the pre-substitution [LINK:n] text, so it cannot cover this).
 
 func escapeMarkdownText(s string) string {
-	// Fast path: strings.
-	// (*Replacer).
-	// Replace allocates a new string even when nothing matches,
+	// Fast path: strings.(*Replacer).Replace allocates a new string even when nothing matches,
 	// so scan first and skip the replacer entirely when the text contains none of the four escapable characters.
 	// Link and image text almost never contains them, so this avoids an allocation per call.
 	for i := 0; i < len(s); i++ {
@@ -48,31 +41,15 @@ func escapeMarkdownText(s string) string {
 }
 
 // collapseInlineSpace trims s and collapses internal whitespace runs (space,
-
 // tab, newline, CR) to single spaces.
-// A link label captured between block
-
-// elements inside one anchor (an icon <div> followed by a text <span>, the
-
-// common "icon-list-item" shape) otherwise carries newlines into the rendered
-
-// [label](URL), splitting the construct across lines and breaking most
-
-// renderers' inline parsing.
-// Also makes whitespace-only labels empty, so the
-
-// "Link N" fallback fires for them.
-
+// A link label captured between block elements inside one anchor (an icon <div> followed by a text <span>, the common "icon-list-item" shape) otherwise carries newlines into the rendered [label](URL), splitting the construct across lines and breaking most renderers' inline parsing.
+// Also makes whitespace-only labels empty, so the "Link N" fallback fires for them.
 //
-// Fast path: a label whose only whitespace is single internal spaces — no
-
-// tab/newline/CR, no whitespace run, no leading/trailing whitespace — is
-
-// already in collapsed form, so it is returned without the builder copy.
-
-// formatInlineLinks calls this once per link label, and the common label
-
-// shape ("link 42", "Read more") needs no rewriting.
+// Fast path: a label whose only whitespace is single internal spaces — no tab/newline/CR,
+// no whitespace run, no leading/trailing whitespace — is already in collapsed form,
+// so it is returned without the builder copy.
+// formatInlineLinks calls this once per link label, and the common label shape ("link 42",
+// "Read more") needs no rewriting.
 
 func collapseInlineSpace(s string) string {
 	if !strings.ContainsAny(s, " \t\n\r") {
@@ -116,9 +93,7 @@ func collapseInlineSpace(s string) string {
 	return b.String()
 }
 
-// markdownURLDestReplacer percent-encodes the bytes that would break a
-
-// Markdown link/image destination.
+// markdownURLDestReplacer percent-encodes the bytes that would break a Markdown link/image destination.
 
 var markdownURLDestReplacer = strings.NewReplacer(
 	"(", "%28",
@@ -127,30 +102,13 @@ var markdownURLDestReplacer = strings.NewReplacer(
 	"|", "%7C",
 )
 
-// escapeMarkdownURLDest percent-encodes the parentheses, spaces, and pipes
-
-// in a Markdown link/image destination.
-// An unescaped ')' terminates the
-
-// destination early and spills the rest of the URL into rendered text, and
-
-// per CommonMark unescaped whitespace also terminates it — so a destination
-
-// like "my file.png" rendered as broken text rather than a link.
-// A raw '|'
-
-// does not terminate the destination inline, but when the construct lands in
-
-// a rendered Markdown table it terminates the CELL (the table escaper sees
-
-// only the pre-substitution [LINK:n] text), shifting every following column.
-
-// Percent-encoding — rather than backslash-escaping — keeps the destination
-
-// a valid URL that survives copy-paste.
-// Fast path: most destinations contain
-
-// none of these bytes.
+// escapeMarkdownURLDest percent-encodes the parentheses, spaces,
+// and pipes in a Markdown link/image destination.
+// An unescaped ')' terminates the destination early and spills the rest of the URL into rendered text, and per CommonMark unescaped whitespace also terminates it — so a destination like "my file.png" rendered as broken text rather than a link.
+// A raw '|' does not terminate the destination inline,
+// but when the construct lands in a rendered Markdown table it terminates the CELL (the table escaper sees only the pre-substitution [LINK:n] text), shifting every following column.
+// Percent-encoding — rather than backslash-escaping — keeps the destination a valid URL that survives copy-paste.
+// Fast path: most destinations contain none of these bytes.
 
 func escapeMarkdownURLDest(url string) string {
 	if !strings.ContainsAny(url, "() |") {
@@ -159,11 +117,12 @@ func escapeMarkdownURLDest(url string) string {
 	return markdownURLDestReplacer.Replace(url)
 }
 
-func (p *Processor) extractTextContent(node *stdxhtml.Node, tableFormat string) string {
+func (p *Processor) extractTextContent(ctx context.Context, node *stdxhtml.Node, tableFormat string) string {
 	// A pooled TrackedBuilder retains its capacity across calls (unlike a pooled *strings.Builder, whose Reset nils the buffer),
 	// so the document-length text is appended into a buffer that is already large enough after warmup — no per-call growth allocations or the GC churn they cause.
+	// On cancellation tb holds a partial result; the caller's next checkpoint reports the error and the text is discarded.
 	tb := internal.GetTrackedBuilder()
-	internal.ExtractTextWithStructureAndImages(node, tb, nil, nil, tableFormat)
+	internal.ExtractTextWithStructureAndImages(ctx, node, tb, nil, nil, tableFormat)
 	// CleanTextBytes reads the builder's buffer directly,
 	// skipping the tb.String() intermediate copy the string entry point would make (the returned string is a fresh allocation and never aliases the pooled buffer).
 	result := internal.CleanTextBytes(tb.Bytes())
@@ -172,17 +131,11 @@ func (p *Processor) extractTextContent(node *stdxhtml.Node, tableFormat string) 
 }
 
 // writeMarkdownInline writes a Markdown inline link — or, when image is true,
-
-// the image form of the same construct (a leading '!') — escaping the label
-
-// and destination exactly as both inline formatters require.
-// It is the single
-
-// place those rules live: images and links previously assembled the identical
-
-// construct in two different ways, so an escaping fix could land in one and
-
-// miss the other.
+// the image form of the same construct (a leading '!')
+// — escaping the label and destination exactly as both inline formatters require.
+// It is the single place those rules live:
+// images and links previously assembled the identical construct in two different ways,
+// so an escaping fix could land in one and miss the other.
 
 func writeMarkdownInline(tb *table.TrackedBuilder, image bool, label, url string) {
 	if image {
@@ -202,13 +155,7 @@ func writeMarkdownInline(tb *table.TrackedBuilder, image bool, label, url string
 	_ = tb.WriteByte(')')
 }
 
-// escapeMarkdownLinkLabel escapes a link label exactly like escapeMarkdownText
-
-// except that [IMAGE:n] placeholders pass through verbatim (see
-
-// writeMarkdownInline): escaping them would turn the later nested image
-
-// markdown into literal bracket text.
+// escapeMarkdownLinkLabel escapes a link label exactly like escapeMarkdownText except that [IMAGE:n] placeholders pass through verbatim (see writeMarkdownInline): escaping them would turn the later nested image markdown into literal bracket text.
 
 func escapeMarkdownLinkLabel(s string) string {
 	if !strings.ContainsAny(s, `\[]|`) {
@@ -234,9 +181,8 @@ func escapeMarkdownLinkLabel(s string) string {
 	return b.String()
 }
 
-// imageTokenEnd returns the index just past a well-formed [IMAGE:<digits>]
-
-// token starting at i, or 0 when the span starting there is not one.
+// imageTokenEnd returns the index just past a well-formed [IMAGE:<digits>] token starting at i,
+// or 0 when the span starting there is not one.
 
 func imageTokenEnd(s string, i int) int {
 	j := i + len("[IMAGE:")
@@ -250,34 +196,20 @@ func imageTokenEnd(s string, i int) int {
 	return 0
 }
 
-// normalizeLinkLabelText reshapes a link label that contains image
-
-// placeholders (links are substituted before images):
-
+// normalizeLinkLabelText reshapes a link label that contains image placeholders (links are substituted before images):
 //   - decorative images (empty alt) are dropped — a menu icon carries nothing
-
 //     a text consumer needs;
-
 //   - a label left with images only (a logo link) becomes the non-decorative
-
 //     images' alt texts joined by spaces — the accessible-name convention;
-
 //   - a mixed label keeps its text plus the non-decorative image placeholders,
-
 //     so the image pass can nest real image markdown inside the construct —
-
 //     whichever order the text and images appear in;
-
 //   - a well-formed marker that matches no image is page text that looks like
-
 //     a token; it stays literally (the same policy as an unpaired [LINK:n]
-
 //     marker) instead of being deleted only on image-bearing pages.
-
 //
-// The result is whitespace-collapsed; a label reduced to nothing keeps the
-
-// caller's "Link N" fallback intact (empty return).
+// The result is whitespace-collapsed;
+// a label reduced to nothing keeps the caller's "Link N" fallback intact (empty return).
 
 func normalizeLinkLabelText(label string, images []ImageInfo) string {
 	if !strings.Contains(label, "[IMAGE:") || len(images) == 0 {
@@ -320,21 +252,17 @@ func normalizeLinkLabelText(label string, images []ImageInfo) string {
 		i++
 	}
 	if !hasText && len(alts) > 0 {
-		// Collapse like every other label path: raw alt values may carry
-		// newlines/tabs (legal inside attribute values), and the markdown
-		// link label must not contain them.
+		// Collapse like every other label path:
+		// raw alt values may carry newlines/tabs (legal inside attribute values),
+		// and the markdown link label must not contain them.
 		return collapseInlineSpace(strings.Join(alts, " "))
 	}
 	return collapseInlineSpace(b.String())
 }
 
 // imageByPosition looks an image up by its [IMAGE:n] position.
-// Positions are
-
-// assigned sequentially (1, 2, …) during collection, so the common case is a
-
-// direct index; the linear fallback keeps the lookup correct for any input,
-
+// Positions are assigned sequentially (1, 2, …) during collection,
+// so the common case is a direct index; the linear fallback keeps the lookup correct for any input,
 // including hand-built slices the tests use.
 
 func imageByPosition(images []ImageInfo, pos int) (ImageInfo, bool) {
@@ -349,17 +277,9 @@ func imageByPosition(images []ImageInfo, pos int) (ImageInfo, bool) {
 	return ImageInfo{}, false
 }
 
-// linksAscending reports whether positions strictly ascend — the shape
-
-// collector-produced slices always have (invalid-href anchors consume a
-
-// number without being appended, so positions may skip but never repeat).
-
-// formatInlineLinks verifies it once per call: re-verifying per token made a
-
-// link-heavy page pay O(tokens × links) integer comparisons before every
-
-// binary search (≈25M at 5k links).
+// linksAscending reports whether positions strictly ascend — the shape collector-produced slices always have (invalid-href anchors consume a number without being appended, so positions may skip but never repeat).
+// formatInlineLinks verifies it once per call:
+// re-verifying per token made a link-heavy page pay O(tokens × links) integer comparisons before every binary search (≈25M at 5k links).
 
 func linksAscending(links []LinkInfo) bool {
 
@@ -377,14 +297,8 @@ func linksAscending(links []LinkInfo) bool {
 
 }
 
-// linkByPosition looks a link up by its [LINK:n] position in a slice known to
-
-// carry strictly ascending positions (see linksAscending): a binary search
-
-// with no per-call map allocation.
-// Position 0 was never inserted into the map
-
-// this replaces and stays not-found.
+// linkByPosition looks a link up by its [LINK:n] position in a slice known to carry strictly ascending positions (see linksAscending): a binary search with no per-call map allocation.
+// Position 0 was never inserted into the map this replaces and stays not-found.
 
 func linkByPosition(links []LinkInfo, pos int) (LinkInfo, bool) {
 	if pos <= 0 {
@@ -405,15 +319,10 @@ func linkByPosition(links []LinkInfo, pos int) (LinkInfo, bool) {
 	return LinkInfo{}, false
 }
 
-// linkByPositionLinear is the last-wins linear fallback for a non-ascending
-
-// (hand-built) slice, matching the map this replaces (a later duplicate
-
-// overwrote the earlier entry).
+// linkByPositionLinear is the last-wins linear fallback for a non-ascending (hand-built) slice,
+// matching the map this replaces (a later duplicate overwrote the earlier entry).
 // Well-formed lists have no duplicates.
-// Position
-
-// 0 was never inserted into the map this replaces and stays not-found.
+// Position 0 was never inserted into the map this replaces and stays not-found.
 
 func linkByPositionLinear(links []LinkInfo, pos int) (LinkInfo, bool) {
 	if pos <= 0 {
@@ -430,12 +339,9 @@ func linkByPositionLinear(links []LinkInfo, pos int) (LinkInfo, bool) {
 	return found, ok
 }
 
-// writeHTMLAttr writes a quoted HTML attribute, escaping the value so it
-
-// cannot break out of the attribute.
-// Both inline HTML formatters emit
-
-// attributes this way.
+// writeHTMLAttr writes a quoted HTML attribute,
+// escaping the value so it cannot break out of the attribute.
+// Both inline HTML formatters emit attributes this way.
 
 func writeHTMLAttr(tb *table.TrackedBuilder, name, value string) {
 	_ = tb.WriteByte(' ')
@@ -458,14 +364,9 @@ func writeHTMLAnchor(tb *table.TrackedBuilder, href, title, text string) {
 	_, _ = tb.WriteString("</a>")
 }
 
-// writeHTMLImg writes the inline HTML <img> element for img: the src/alt pair
-
-// plus the advisory title and the dimensional attributes when present.
-// It is
-
-// the single spelling of the HTML image form (previously inlined in
-
-// formatInlineImages' replacement builder).
+// writeHTMLImg writes the inline HTML <img> element for img:
+// the src/alt pair plus the advisory title and the dimensional attributes when present.
+// It is the single spelling of the HTML image form (previously inlined in formatInlineImages' replacement builder).
 
 func writeHTMLImg(tb *table.TrackedBuilder, img ImageInfo) {
 	_, _ = tb.WriteString("<img")
@@ -509,9 +410,17 @@ func (p *Processor) formatInlineImages(textWithPlaceholders string, images []Ima
 	i := 0
 	n := len(textWithPlaceholders)
 	for i < n {
-		// The token grammar is imageTokenEnd's alone (normalizeLinkLabelText uses the same encapsulation): extending the grammar changes one scanner,
-		// not two.
-		if textWithPlaceholders[i] == '[' && i+7 <= n && textWithPlaceholders[i:i+7] == "[IMAGE:" {
+		// Bulk-copy the run up to the next '[': token-free spans dominate formatted text,
+		// and one WriteString per run replaces the byte-at-a-time copy this pass used to make.
+		if nb := strings.IndexByte(textWithPlaceholders[i:], '['); nb < 0 {
+			_, _ = tb.WriteString(textWithPlaceholders[i:])
+			break
+		} else if nb > 0 {
+			_, _ = tb.WriteString(textWithPlaceholders[i : i+nb])
+			i += nb
+		}
+		// i now points at a '['. The token grammar is imageTokenEnd's alone (normalizeLinkLabelText uses the same encapsulation): extending the grammar changes one scanner, not two.
+		if i+7 <= n && textWithPlaceholders[i:i+7] == "[IMAGE:" {
 			end := imageTokenEnd(textWithPlaceholders, i)
 			if end > 0 {
 				span := textWithPlaceholders[i:end]
@@ -537,12 +446,9 @@ func (p *Processor) formatInlineImages(textWithPlaceholders string, images []Ima
 					}
 				}
 			}
-			// Not a well-formed,
-			// resolvable token: write the '[' and resume scanning after it so the rest of the text is preserved.
-			_ = tb.WriteByte(textWithPlaceholders[i])
-			i++
-			continue
 		}
+		// Not a well-formed, resolvable token:
+		// write the '[' and resume scanning after it so the rest of the text is preserved.
 		_ = tb.WriteByte(textWithPlaceholders[i])
 		i++
 	}
@@ -550,17 +456,7 @@ func (p *Processor) formatInlineImages(textWithPlaceholders string, images []Ima
 }
 
 // formatInlineLinks substitutes [LINK:n]…[/LINK] placeholders.
-// It runs BEFORE
-
-// formatInlineImages (its output may still carry [IMAGE:n] tokens — inside
-
-// link labels they become nested image markdown on the image pass), and
-
-// images is the section's image list: labels holding only images take their
-
-// alt texts (a logo link), and decorative (empty-alt) images are dropped
-
-// from labels (a menu icon).
+// It runs BEFORE formatInlineImages (its output may still carry [IMAGE:n] tokens — inside link labels they become nested image markdown on the image pass), and images is the section's image list: labels holding only images take their alt texts (a logo link), and decorative (empty-alt) images are dropped from labels (a menu icon).
 // See normalizeLinkLabelText.
 
 func (p *Processor) formatInlineLinks(textWithPlaceholders string, links []LinkInfo, images []ImageInfo, format string) string {
@@ -601,8 +497,17 @@ func (p *Processor) formatInlineLinks(textWithPlaceholders string, links []LinkI
 	// making replacement quadratic (measured 128ms at 8k tokens on a 64KB document, ~31s of CPU at 1MB) while pinning the withTimeout goroutine slot for the duration.
 	noEndTagFrom := n + 1
 	for i < n {
-		// Look for [LINK:
-		if textWithPlaceholders[i] == '[' && i+6 <= n && textWithPlaceholders[i:i+6] == "[LINK:" {
+		// Bulk-copy the run up to the next '[': token-free spans dominate formatted text,
+		// and one WriteString per run replaces the byte-at-a-time copy this pass used to make.
+		if nb := strings.IndexByte(textWithPlaceholders[i:], '['); nb < 0 {
+			_, _ = tb.WriteString(textWithPlaceholders[i:])
+			break
+		} else if nb > 0 {
+			_, _ = tb.WriteString(textWithPlaceholders[i : i+nb])
+			i += nb
+		}
+		// i now points at a '['. Look for [LINK:
+		if i+6 <= n && textWithPlaceholders[i:i+6] == "[LINK:" {
 			// Parse position number
 			j := i + 6
 			numStart := j
@@ -663,13 +568,10 @@ func (p *Processor) formatInlineLinks(textWithPlaceholders string, links []LinkI
 					continue
 				}
 			}
-			// Failed to parse, write as-is
-			_ = tb.WriteByte(textWithPlaceholders[i])
-			i++
-		} else {
-			_ = tb.WriteByte(textWithPlaceholders[i])
-			i++
 		}
+		// Failed to parse a token here: write the '[' and resume after it.
+		_ = tb.WriteByte(textWithPlaceholders[i])
+		i++
 	}
 
 	return tb.String()

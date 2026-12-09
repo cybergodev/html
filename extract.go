@@ -165,21 +165,17 @@ func (p *Processor) ExtractWithContext(ctx context.Context, htmlBytes []byte) (*
 }
 
 // runPipeline executes the skeleton shared by the Extract, ExtractAllLinks,
-// and ReadPage pipelines: early cancellation, processor-state and input
-// validation, encoding detection with cooperative cancellation checks between
-// stages, the timeout-wrapped processing stage, and the error and success
-// statistics plus the timeout audit record around them. The skeleton
-// previously existed once per pipeline and had to evolve in lockstep; only
-// the stage bodies — and the pre hook below — are pipeline-specific now.
+// and ReadPage pipelines: early cancellation, processor-state and input validation,
+// encoding detection with cooperative cancellation checks between stages,
+// the timeout-wrapped processing stage,
+// and the error and success statistics plus the timeout audit record around them.
+// The skeleton previously existed once per pipeline and had to evolve in lockstep;
+// only the stage bodies — and the pre hook below — are pipeline-specific now.
 //
-// pre, when non-nil, runs after validation and before timing starts, and may
-// short-circuit the whole pipeline (Extract's cache lookup, ExtractAllLinks'
-// empty-input return); a short-circuited result carries no pipeline stats —
-// the hook does its own accounting when it counts one. stage runs inside the
-// timeout wrapper with the deadline-aware context and the decoded UTF-8
-// content. The returned elapsed duration covers the pipeline work after the
-// pre hook; callers whose result carries a ProcessingTime field assign it
-// from this value.
+// pre, when non-nil, runs after validation and before timing starts,
+// and may short-circuit the whole pipeline (Extract's cache lookup,
+// ExtractAllLinks' empty-input return);
+// a short-circuited result carries no pipeline stats — the hook does its own accounting when it counts one. stage runs inside the timeout wrapper with the deadline-aware context and the decoded UTF-8 content. The returned elapsed duration covers the pipeline work after the pre hook; callers whose result carries a ProcessingTime field assign it from this value.
 func runPipeline[T any](
 	p *Processor,
 	ctx context.Context,
@@ -231,8 +227,8 @@ func runPipeline[T any](
 
 	// Process with timeout if configured,
 	// deriving the deadline from ctx so cooperative checks honor both the user's context and ProcessingTimeout.
-	// The deadline threads through withTimeout into the stage, whose cooperative cancellation checks
-	// honor it at the next stage boundary rather than merely racing the return value while work runs to completion.
+	// The deadline threads through withTimeout into the stage,
+	// whose cooperative cancellation checks honor it at the next stage boundary rather than merely racing the return value while work runs to completion.
 	result, err := runWithTimeout(p, ctx, func(deadlineCtx context.Context) (T, error) {
 		return stage(deadlineCtx, utf8String)
 	})
@@ -267,6 +263,14 @@ func (p *Processor) extractCoreWithContext(ctx context.Context, htmlBytes []byte
 	// that input is simply a permanent cache miss — reprocessed on every call.
 	// This is an accepted tradeoff.
 	lookupCache := func() (*Result, bool, error) {
+		// A cache hit takes the early return below, bypassing every later stage check —
+		// probe ctx here so a cancellation landing between runPipeline's entry guard and
+		// this hook is reported rather than answered with a successful hit.
+		select {
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		default:
+		}
 		if p.config.MaxCacheEntries > 0 {
 			cacheKey = p.generateCacheKey(htmlBytes)
 			hasCacheKey = true
@@ -275,10 +279,9 @@ func (p *Processor) extractCoreWithContext(ctx context.Context, htmlBytes []byte
 				if cachedResult, ok := cached.(*Result); ok {
 					p.stats.cacheHits.Add(1)
 					p.stats.totalProcessed.Add(1)
-					// A cache hit is an extraction too: record its (near-zero) elapsed time so AverageProcessTime is a true mean over all extractions rather than a hybrid whose numerator excluded hits while its divisor counted them,
-					// trending toward zero as the hit ratio rose.
-					hitStart := time.Now()
-					p.stats.totalProcessTime.Add(int64(time.Since(hitStart)))
+					// A cache hit is an extraction too,
+					// and contributes (effectively) zero elapsed time to the process-time total,
+					// so AverageProcessTime remains a true mean over all extractions rather than a hybrid whose numerator excluded hits while its divisor counted them. No time.Now pair is spent measuring that zero — the clock reads themselves were a measurable fraction of the hit path.
 					cacheHit = true
 					return cloneResult(cachedResult), true, nil
 				}
@@ -295,10 +298,9 @@ func (p *Processor) extractCoreWithContext(ctx context.Context, htmlBytes []byte
 		return nil, err
 	}
 
-	// A hit's clone carries the cached entry's original ProcessingTime and is
-	// already caller-owned: returning early skips the store below, which would
-	// otherwise re-Set the entry (refreshing its TTL into a sliding one) and
-	// pay a second clone.
+	// A hit's clone carries the cached entry's original ProcessingTime and is already caller-owned:
+	// returning early skips the store below,
+	// which would otherwise re-Set the entry (refreshing its TTL into a sliding one) and pay a second clone.
 	if cacheHit {
 		return result, nil
 	}
@@ -306,12 +308,9 @@ func (p *Processor) extractCoreWithContext(ctx context.Context, htmlBytes []byte
 	result.ProcessingTime = elapsed
 
 	// Only cache if caching is enabled and we generated a key for this input,
-	// and the result is cacheable: the cache bounds entries, not bytes, so an
-	// unbounded Text (up to MaxInputSize) would let a few thousand large
-	// documents pin gigabytes — the pools cap retained buffers at 64 KiB for
-	// the same reason. Oversized results are returned uncached; they are
-	// re-extracted on every call, the same tradeoff an entry-bound cache
-	// already makes under pressure.
+	// and the result is cacheable: maxCacheableTextBytes caps the dominant Text payload per entry,
+	// and the cache's MaxCacheMemoryBytes byte budget bounds the total across entries,
+	// so neither a few huge Texts nor thousands of link-heavy results can pin unbounded memory. Oversized results are returned uncached; they are re-extracted on every call, the same tradeoff an entry-bound cache already makes under pressure.
 	if hasCacheKey && len(result.Text) <= maxCacheableTextBytes {
 		p.cache.Set(cacheKey, result)
 		// Return a clone so the caller owns an independent copy.
@@ -365,7 +364,7 @@ func (p *Processor) processContentWithContext(ctx context.Context, htmlContent s
 	// Running the O(nodes) iterative depth check first bounds every later recursive pass to MaxDepth.
 	// Depth is measured on the raw parsed tree; sanitization only removes nodes,
 	// so this is at most marginally stricter than the previous sanitize-then-validate order.
-	if err := p.validateDepthTraversal(doc, 0); err != nil {
+	if err := p.validateDepthTraversal(ctx, doc, 0); err != nil {
 		return nil, err
 	}
 
@@ -395,7 +394,7 @@ func (p *Processor) processContentWithContext(ctx context.Context, htmlContent s
 	default:
 	}
 
-	return p.extractFromDocument(doc, originalHTML, meta)
+	return p.extractFromDocument(ctx, doc, originalHTML, meta)
 }
 
 // ExtractFromFile extracts content from an HTML file with automatic encoding detection.
@@ -403,7 +402,7 @@ func (p *Processor) processContentWithContext(ctx context.Context, htmlContent s
 // Use this when you have a file path instead of raw bytes.
 //
 // Returns the same errors as [Processor.Extract],
-// plus a *FileError wrapping ErrFileNotFound or ErrInvalidFilePath,
+// plus a *FileError wrapping ErrFileNotFound, ErrInvalidFilePath, or ErrNotRegularFile (FIFOs, devices, sockets are rejected before open),
 // or a path-traversal rejection (which wraps ErrInvalidFilePath) for file-access failures.
 func (p *Processor) ExtractFromFile(filePath string) (*Result, error) {
 	return recoverPanic(func() (*Result, error) {
@@ -583,7 +582,10 @@ func withTimeout[T any](parent context.Context, timeout time.Duration, fn func(c
 		var zero T
 		// Return the context error so callers can distinguish a deadline from a user cancellation. runWithTimeout normalizes it to ErrProcessingTimeout only when the parent context is still live (the processing timeout fired);
 		// a user deadline or cancellation passes through unchanged.
-		// The goroutine above receives the same ctx and winds down at its next cooperative check;
+		// The goroutine above receives the same ctx and winds down at its next cooperative check —
+		// the stage selects inside processContentWithContext/readContentWithContext plus a per-node
+		// check in every traversal walk (WalkNodesCtx, the depth fold, the scorer fold) — so a
+		// timeout no longer lets the straggler run the remaining phases to completion;
 		// the buffered resultChan keeps it from blocking.
 		return zero, ctx.Err()
 	}
@@ -640,16 +642,16 @@ var depthStackPool = sync.Pool{
 
 // validateDepthTraversal validates DOM tree depth using an iterative approach to avoid potential stack overflow on deeply nested documents.
 // It folds depth validation into a single traversal rather than scanning the tree twice (once for depth, once for extraction).
-func (p *Processor) validateDepthTraversal(root *stdxhtml.Node, initialDepth int) error {
+// ctx is checked per node: a done context abandons the walk and returns its error.
+func (p *Processor) validateDepthTraversal(ctx context.Context, root *stdxhtml.Node, initialDepth int) error {
 	// Use iterative approach with explicit stack to avoid stack overflow on deeply nested documents (MaxDepth can be up to 500).
 	// The stack is borrowed from a pool and returned when traversal completes,
 	// so a typical Extract allocates nothing here.
 	stackPtr := depthStackPool.Get().(*[]depthStackEntry)
 	stack := (*stackPtr)[:0]
 	defer func() {
-		// Clear the whole capacity: entries hold *stdxhtml.Node pointers, and
-		// stale ones in the capacity-retained region pin entire parsed DOM
-		// documents for as long as the stack sits in the pool.
+		// Clear the whole capacity: entries hold *stdxhtml.Node pointers,
+		// and stale ones in the capacity-retained region pin entire parsed DOM documents for as long as the stack sits in the pool.
 		clear(stack[:cap(stack)])
 		*stackPtr = stack[:0]
 		depthStackPool.Put(stackPtr)
@@ -658,6 +660,9 @@ func (p *Processor) validateDepthTraversal(root *stdxhtml.Node, initialDepth int
 	stack = append(stack, depthStackEntry{root, initialDepth})
 
 	for len(stack) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		entry := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 
@@ -688,7 +693,7 @@ const (
 	extractionMethodListing = "listing"
 )
 
-func (p *Processor) extractFromDocument(doc *stdxhtml.Node, htmlContent string, meta internal.Metadata) (*Result, error) {
+func (p *Processor) extractFromDocument(ctx context.Context, doc *stdxhtml.Node, htmlContent string, meta internal.Metadata) (*Result, error) {
 	result := &Result{}
 
 	// Identify the content node first: the title resolution below prefers an h1 inside it over a page-level h1.
@@ -701,19 +706,20 @@ func (p *Processor) extractFromDocument(doc *stdxhtml.Node, htmlContent string, 
 	contentNode := doc
 	method := extractionMethodBody
 	if p.config.ExtractArticle {
-		if listing := internal.FindListingContainer(doc); listing != nil {
+		if listing := internal.FindListingContainer(ctx, doc); listing != nil {
 			bodyTextLen = p.bodyTextLength(doc)
 			if internal.TextContentLength(listing)*2 >= bodyTextLen {
 				contentNode = listing
 				method = extractionMethodListing
-			} else if article, m := p.extractArticleNode(doc); article != nil {
+			} else if article, m := p.extractArticleNode(ctx, doc); article != nil {
 				contentNode = article
 				method = m
 			}
-		} else if article, m := p.extractArticleNode(doc); article != nil {
+		} else if article, m := p.extractArticleNode(ctx, doc); article != nil {
 			contentNode = article
 			method = m
-			bodyTextLen = p.bodyTextLength(doc)
+			// bodyTextLen (a full body-subtree walk) is deferred to just before confidence computation:
+			// computeExtractionConfidence consults the body ratio only for article extractions with at least confidentTextChars of text, so shorter extractions skip the walk entirely without changing any confidence tier.
 		}
 	} else if body := internal.FindElementByTag(doc, "body"); body != nil {
 		// Body mode's documented contract (examples/01_quick_start): extract the entire <body>,
@@ -723,7 +729,15 @@ func (p *Processor) extractFromDocument(doc *stdxhtml.Node, htmlContent string, 
 	}
 	result.ExtractionMethod = method
 
-	result.Title = p.resolveTitle(doc, contentNode, method, meta)
+	// Cooperative cancellation checkpoint: content selection (listing walk / article scoring)
+	// is the heaviest pre-text phase on large documents.
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
+	result.Title = p.resolveTitle(ctx, doc, contentNode, method, meta)
 	if p.config.ExtractMetadata {
 		result.Author = meta.Author
 		result.PublishedTime = parsePublishedTime(meta.PublishedTime)
@@ -732,7 +746,7 @@ func (p *Processor) extractFromDocument(doc *stdxhtml.Node, htmlContent string, 
 		result.CanonicalURL = meta.CanonicalURL
 	}
 
-	contentNode = internal.CleanContentNode(contentNode)
+	contentNode = internal.CleanContentNode(ctx, contentNode)
 
 	imageFormat := p.imageFormat
 	linkFormat := p.linkFormat
@@ -745,7 +759,7 @@ func (p *Processor) extractFromDocument(doc *stdxhtml.Node, htmlContent string, 
 	// Collect images and links once, in a single traversal.
 	// A list is needed when the caller asked for it (PreserveImages/PreserveLinks) or when a formatter must substitute placeholders with it;
 	// requesting a list solely because a formatter consumes it would otherwise drop the entries the caller asked for when that format is "none".
-	images, links := p.extractImagesAndLinks(contentNode,
+	images, links := p.extractImagesAndLinks(ctx, contentNode,
 		p.config.PreserveImages || needsImageTokens,
 		p.config.PreserveLinks || needsLinkTokens,
 		false)
@@ -754,6 +768,12 @@ func (p *Processor) extractFromDocument(doc *stdxhtml.Node, htmlContent string, 
 	}
 	if p.config.PreserveLinks {
 		result.Links = links
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
 	}
 
 	if needsImageTokens || needsLinkTokens {
@@ -769,7 +789,7 @@ func (p *Processor) extractFromDocument(doc *stdxhtml.Node, htmlContent string, 
 		if needsLinkTokens {
 			linkCounterPtr = &linkCounter
 		}
-		internal.ExtractTextWithStructureAndImages(contentNode, tb, imgCounter, linkCounterPtr, p.config.TableFormat)
+		internal.ExtractTextWithStructureAndImages(ctx, contentNode, tb, imgCounter, linkCounterPtr, p.config.TableFormat)
 		// CleanTextBytes reads the builder's buffer directly,
 		// skipping the tb.String() intermediate copy the string entry point would make.
 		text := internal.CleanTextBytes(tb.Bytes())
@@ -784,12 +804,15 @@ func (p *Processor) extractFromDocument(doc *stdxhtml.Node, htmlContent string, 
 		result.Text = internal.CleanTextBytes([]byte(
 			p.formatInlineImages(p.formatInlineLinks(text, links, images, linkFormat), images, imageFormat)))
 	} else {
-		result.Text = p.extractTextContent(contentNode, p.config.TableFormat)
+		result.Text = p.extractTextContent(ctx, contentNode, p.config.TableFormat)
 	}
 
 	var cjkChars int
 	result.WordCount, cjkChars = p.countWords(result.Text)
 	result.ReadingTime = p.calculateReadingTime(result.WordCount, cjkChars)
+	if method == extractionMethodArticle && len(result.Text) >= confidentTextChars {
+		bodyTextLen = p.bodyTextLength(doc)
+	}
 	result.Confidence = computeExtractionConfidence(method, result.Text, bodyTextLen)
 
 	// HasMediaReference is a necessary condition for the raw-HTML media scans,
@@ -801,11 +824,22 @@ func (p *Processor) extractFromDocument(doc *stdxhtml.Node, htmlContent string, 
 			internal.HasMediaReference(htmlContent)
 		// One call handles all three preserve combinations;
 		// the want flags keep a disabled kind from costing a walk branch or a raw-HTML scan.
-		videos, audios := p.extractMedia(doc, htmlContent, canContainMedia,
+		videos, audios := p.extractMedia(ctx, doc, htmlContent, canContainMedia,
 			p.config.PreserveVideos, p.config.PreserveAudios)
 		result.Videos = videos
 		result.Audios = audios
 	}
+
+	// Final checkpoint: the text-extraction and media walks above abort on cancellation
+	// (WalkNodesCtx swallows the error to keep their signatures simple), leaving partial
+	// Text/Videos/Audios — report the cancellation instead of returning them as a
+	// successful extraction on the synchronous (no-timeout) path.
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
 	return result, nil
 }
 
@@ -840,4 +874,43 @@ func cloneResult(r *Result) *Result {
 		copy(clone.Audios, r.Audios)
 	}
 	return &clone
+}
+
+// perEntryOverhead approximates the per-slice-element cost of string headers, struct padding, and
+// slice backing arrays that estimateResultSize does not count byte-for-byte.
+const perEntryOverhead = 64
+
+// estimateResultSize approximates a Result's heap footprint for the cache byte budget:
+// the byte length of every string it holds plus perEntryOverhead per media/link slice element.
+// It is an eviction-accounting estimate, not an exact size.
+func estimateResultSize(r *Result) int {
+	if r == nil {
+		return 0
+	}
+	size := len(r.Text) + len(r.Title) + len(r.Author) +
+		len(r.Description) + len(r.SiteName) + len(r.CanonicalURL) + len(r.ExtractionMethod)
+	for i := range r.Images {
+		size += len(r.Images[i].URL) + len(r.Images[i].Alt) + len(r.Images[i].Title) +
+			len(r.Images[i].Width) + len(r.Images[i].Height) + perEntryOverhead
+	}
+	for i := range r.Links {
+		size += len(r.Links[i].URL) + len(r.Links[i].Text) + len(r.Links[i].Title) + perEntryOverhead
+	}
+	for i := range r.Videos {
+		size += len(r.Videos[i].URL) + len(r.Videos[i].Type) + len(r.Videos[i].Poster) +
+			len(r.Videos[i].Width) + len(r.Videos[i].Height) + len(r.Videos[i].Duration) + perEntryOverhead
+	}
+	for i := range r.Audios {
+		size += len(r.Audios[i].URL) + len(r.Audios[i].Type) + len(r.Audios[i].Duration) + perEntryOverhead
+	}
+	return size
+}
+
+// cacheResultSize adapts estimateResultSize to the cache's sizeFunc signature;
+// non-Result values (which cannot occur on the Processor's cache) count as zero.
+func cacheResultSize(value any) int {
+	if r, ok := value.(*Result); ok {
+		return estimateResultSize(r)
+	}
+	return 0
 }

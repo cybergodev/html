@@ -2,6 +2,7 @@
 package table_test
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -510,7 +511,7 @@ func TestProcessor(t *testing.T) {
 
 		tb := table.NewTrackedBuilder()
 
-		p.Extract(nil, tb, "markdown")
+		p.Extract(context.Background(), nil, tb, "markdown")
 
 		if tb.String() != "" {
 			t.Error("Extract with nil table should produce no output")
@@ -525,7 +526,7 @@ func TestProcessor(t *testing.T) {
 		tb := table.NewTrackedBuilder()
 
 		tableNode := &html.Node{Type: html.ElementNode, Data: "table"}
-		p.Extract(tableNode, tb, "markdown")
+		p.Extract(context.Background(), tableNode, tb, "markdown")
 
 		// An empty table node must render no cell content and no table markup.
 		output := tb.String()
@@ -571,7 +572,7 @@ func TestProcessorWithRealHTML(t *testing.T) {
 
 		tb := table.NewTrackedBuilder()
 
-		processor.Extract(tableNode, tb, "markdown")
+		processor.Extract(context.Background(), tableNode, tb, "markdown")
 
 		output := tb.String()
 		t.Logf("Output: %s", output)
@@ -608,7 +609,7 @@ func TestProcessorWithRealHTML(t *testing.T) {
 
 		tb := table.NewTrackedBuilder()
 
-		processor.Extract(tableNode, tb, "markdown")
+		processor.Extract(context.Background(), tableNode, tb, "markdown")
 
 		output := tb.String()
 		t.Logf("Output: %s", output)
@@ -645,7 +646,7 @@ func TestProcessorWithRealHTML(t *testing.T) {
 
 		tb := table.NewTrackedBuilder()
 
-		processor.Extract(tableNode, tb, "html")
+		processor.Extract(context.Background(), tableNode, tb, "html")
 
 		output := tb.String()
 		t.Logf("Output: %s", output)
@@ -682,7 +683,7 @@ func TestProcessorWithRealHTML(t *testing.T) {
 
 		tb := table.NewTrackedBuilder()
 
-		processor.Extract(tableNode, tb, "markdown")
+		processor.Extract(context.Background(), tableNode, tb, "markdown")
 
 		output := tb.String()
 		t.Logf("Output: %s", output)

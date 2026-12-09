@@ -1,3 +1,4 @@
+// Package main demonstrates context cancellation and processing timeouts.
 package main
 
 import (
@@ -12,12 +13,10 @@ import (
 
 // This example demonstrates cooperative cancellation and timeouts.
 //
-// Every extraction method has a ...WithContext variant that honors a
-// context.Context, and Config.ProcessingTimeout bounds each document
-// independently of the caller's context.
+// Every extraction method has a ...WithContext variant that honors a context.Context,
+// and Config.ProcessingTimeout bounds each document independently of the caller's context.
 //
-// The demonstrations use deterministic patterns (a pre-cancelled or
-// already-expired context) rather than racing to cancel a live extraction,
+// The demonstrations use deterministic patterns (a pre-cancelled or already-expired context) rather than racing to cancel a live extraction,
 // since real extractions finish in microseconds.
 func main() {
 	fmt.Println("=== Context Cancellation & Timeouts ===")
@@ -37,8 +36,8 @@ func main() {
 	fmt.Println("1. Cancellation (context.WithCancel)")
 	fmt.Println("------------------------------------")
 
-	// A context cancelled before the call returns context.Canceled: the
-	// extractor checks ctx.Done() at the start of processing.
+	// A context cancelled before the call returns context.Canceled:
+	// the extractor checks ctx.Done() at the start of processing.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancel immediately
 	_, err = processor.ExtractWithContext(ctx, doc)
@@ -61,8 +60,8 @@ func main() {
 	fmt.Println("2. Deadline (context.WithTimeout)")
 	fmt.Println("----------------------------------")
 
-	// An already-expired deadline surfaces as context.DeadlineExceeded. The
-	// caller's context deadline is returned as-is (not remapped).
+	// An already-expired deadline surfaces as context.DeadlineExceeded.
+	// The caller's context deadline is returned as-is (not remapped).
 	expiredCtx, cancel2 := context.WithTimeout(context.Background(), 1*time.Nanosecond)
 	defer cancel2()
 	time.Sleep(time.Millisecond) // ensure the deadline has passed
@@ -90,11 +89,11 @@ func main() {
 	fmt.Println("3. Per-document ProcessingTimeout")
 	fmt.Println("---------------------------------")
 
-	// ProcessingTimeout bounds each extraction independently of the caller's
-	// context. Unlike a user-supplied deadline (section 2), a fired
-	// ProcessingTimeout is normalized to html.ErrProcessingTimeout, so callers
-	// can distinguish a per-document budget exhaustion from their own
-	// cancellation. It is configured, not passed per call:
+	// ProcessingTimeout bounds each extraction independently of the caller's context.
+	// Unlike a user-supplied deadline (section 2),
+	// a fired ProcessingTimeout is normalized to html.ErrProcessingTimeout,
+	// so callers can distinguish a per-document budget exhaustion from their own cancellation.
+	// It is configured, not passed per call:
 	timeoutCfg := html.DefaultConfig()
 	timeoutCfg.ProcessingTimeout = 2 * time.Second
 	timeoutProc, err := html.New(timeoutCfg)
@@ -113,8 +112,8 @@ func main() {
 	fmt.Println("4. Context-aware Variants")
 	fmt.Println("-------------------------")
 
-	// Two of the variants, exercised live: identical results to their plain
-	// forms when the context stays active.
+	// Two of the variants, exercised live:
+	// identical results to their plain forms when the context stays active.
 	text, err := processor.ExtractTextWithContext(context.Background(), doc)
 	if err != nil {
 		log.Fatal(err)
@@ -134,9 +133,7 @@ func main() {
 	fmt.Println("  ExtractBatchWithContext — see 04_performance / 05_http_integration")
 	fmt.Println()
 
-	// ============================================================
-	// Summary
-	// ============================================================
+	// ============================================================ Summary ============================================================
 	fmt.Println("=== Summary ===")
 	fmt.Println("• Pass a context to enable cooperative cancellation")
 	fmt.Println("• User context errors surface as context.Canceled / context.DeadlineExceeded")

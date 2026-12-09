@@ -9,14 +9,9 @@ import (
 	"unicode/utf8"
 )
 
-// asciiWordSpace marks the ASCII bytes that end a word for countWords: the
-
-// four whitespace bytes that separate words.
-// A table lookup replaces the
-
-// four-way comparison chain in the per-byte loop (countWords was a profiled
-
-// ~2% of Extract CPU on a realistic document).
+// asciiWordSpace marks the ASCII bytes that end a word for countWords:
+// the four whitespace bytes that separate words.
+// A table lookup replaces the four-way comparison chain in the per-byte loop (countWords was a profiled ~2% of Extract CPU on a realistic document).
 
 var asciiWordSpace = [256]bool{
 	' ':  true,
@@ -25,19 +20,11 @@ var asciiWordSpace = [256]bool{
 	'\r': true,
 }
 
-// countWords counts whitespace-separated words, additionally counting each
-
-// CJK ideograph, kana, or Hangul syllable as one word.
-// CJK text is
-
-// conventionally written without inter-word spaces, so a whitespace-only
-
-// scan reported a whole paragraph as a single word and skewed WordCount and
-
-// ReadingTime for CJK documents.
-// The cjk return value counts those CJK
-
-// characters so calculateReadingTime can apply a per-script reading rate.
+// countWords counts whitespace-separated words, additionally counting each CJK ideograph, kana,
+// or Hangul syllable as one word.
+// CJK text is conventionally written without inter-word spaces,
+// so a whitespace-only scan reported a whole paragraph as a single word and skewed WordCount and ReadingTime for CJK documents.
+// The cjk return value counts those CJK characters so calculateReadingTime can apply a per-script reading rate.
 
 func (p *Processor) countWords(text string) (words, cjk int) {
 	if text == "" {
@@ -87,9 +74,8 @@ func (p *Processor) countWords(text string) (words, cjk int) {
 	return count, cjk
 }
 
-// isCJKRune reports whether r is a CJK ideograph, kana, or Hangul syllable —
-
-// the scripts whose text is conventionally written without inter-word spaces.
+// isCJKRune reports whether r is a CJK ideograph, kana,
+// or Hangul syllable — the scripts whose text is conventionally written without inter-word spaces.
 
 func isCJKRune(r rune) bool {
 	switch {
@@ -103,18 +89,12 @@ func isCJKRune(r rune) bool {
 	return false
 }
 
-// calculateReadingTime estimates reading time using separate rates per
-
-// script: wordsPerMinute for space-separated words, cjkCharsPerMinute for
-
-// CJK characters (countWords already folded each CJK character into words,
-
+// calculateReadingTime estimates reading time using separate rates per script:
+// wordsPerMinute for space-separated words,
+// cjkCharsPerMinute for CJK characters (countWords already folded each CJK character into words,
 // so the CJK share is split out here).
-// CJK reading speed is conventionally
-
-// quoted in characters per minute, and it is roughly 1.75× the English
-
-// word-per-minute rate.
+// CJK reading speed is conventionally quoted in characters per minute,
+// and it is roughly 1.75× the English word-per-minute rate.
 
 func (p *Processor) calculateReadingTime(wordCount, cjkChars int) time.Duration {
 	if wordCount == 0 {
@@ -126,15 +106,7 @@ func (p *Processor) calculateReadingTime(wordCount, cjkChars int) time.Duration 
 }
 
 // lowConfidencePhrases are consent-wall and paywall boilerplate markers.
-// A
-
-// short extraction whose opening text matches one of them almost certainly
-
-// captured the wall instead of the article (the real content is absent from
-
-// the DOM, hidden, or behind an interaction), which computeExtractionConfidence
-
-// reports as a low tier instead of a failure.
+// A short extraction whose opening text matches one of them almost certainly captured the wall instead of the article (the real content is absent from the DOM, hidden, or behind an interaction), which computeExtractionConfidence reports as a low tier instead of a failure.
 
 var lowConfidencePhrases = [...]string{
 	"subscribe to continue", "subscribe to read", "subscription to continue",
@@ -143,10 +115,8 @@ var lowConfidencePhrases = [...]string{
 	"enable cookies", "accept all cookies", "we use cookies", "accept to continue",
 }
 
-// computeExtractionConfidence derives Result.Confidence, a coarse
-
-// extraction-quality signal in [0, 1]:
-
+// computeExtractionConfidence derives Result.Confidence,
+// a coarse extraction-quality signal in [0, 1]:
 //
 //	0.0  no text extracted
 //	0.4  short (<600 chars) extraction opening with consent/paywall boilerplate,
@@ -159,10 +129,8 @@ var lowConfidencePhrases = [...]string{
 //	1.0          article node, ≥ confidentTextChars of text, covering at least
 //	             confidentBodyRatio of the body text
 //
-// The tiers are deliberately few and documented: callers should treat the
-
-// value as a triage signal (route <1.0 for review or a fallback strategy),
-
+// The tiers are deliberately few and documented:
+// callers should treat the value as a triage signal (route <1.0 for review or a fallback strategy),
 // not as a probability.
 
 func computeExtractionConfidence(method, text string, bodyTextLen int) float64 {
@@ -211,11 +179,8 @@ func computeExtractionConfidence(method, text string, bodyTextLen int) float64 {
 	}
 }
 
-// containsLowConfidencePhrase reports whether text's opening (up to
-
-// paywallScanChars, rune-boundary safe) contains a consent/paywall boilerplate
-
-// phrase.
+// containsLowConfidencePhrase reports whether text's opening (up to paywallScanChars,
+// rune-boundary safe) contains a consent/paywall boilerplate phrase.
 
 func containsLowConfidencePhrase(text string) bool {
 	scan := text
@@ -235,15 +200,8 @@ func containsLowConfidencePhrase(text string) bool {
 	return false
 }
 
-// publishedTimeLayouts are the timestamp layouts metadata producers actually
-
-// emit, most specific first: RFC 3339 (time.Parse accepts an optional
-
-// fractional-seconds field even when the layout does not signify one, so a
-
-// separate RFC3339Nano layout is unnecessary), timezone-less ISO-ish forms
-
-// (with seconds and minute precision), and a bare date.
+// publishedTimeLayouts are the timestamp layouts metadata producers actually emit,
+// most specific first: RFC 3339 (time.Parse accepts an optional fractional-seconds field even when the layout does not signify one, so a separate RFC3339Nano layout is unnecessary), timezone-less ISO-ish forms (with seconds and minute precision), and a bare date.
 
 var publishedTimeLayouts = [...]string{
 	time.RFC3339,
@@ -253,9 +211,8 @@ var publishedTimeLayouts = [...]string{
 	"2006-01-02",
 }
 
-// parsePublishedTime parses a raw metadata timestamp, returning the zero time
-
-// when it is empty or matches none of the known layouts.
+// parsePublishedTime parses a raw metadata timestamp,
+// returning the zero time when it is empty or matches none of the known layouts.
 
 func parsePublishedTime(raw string) time.Time {
 	raw = strings.TrimSpace(raw)

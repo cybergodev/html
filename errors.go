@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// Sentinel errors for the `cybergodev/html` package.
+// Sentinel errors for the html package.
 // These errors can be used with errors.Is() for type checking.
 var (
 	// ErrInputTooLarge is returned when input exceeds MaxInputSize.
@@ -34,6 +34,10 @@ var (
 	// ErrInvalidFilePath is returned when file path validation fails.
 	ErrInvalidFilePath = errors.New("html: invalid file path")
 
+	// ErrNotRegularFile is returned when a file-read API targets an existing path that is neither a regular file nor a directory (FIFOs, devices, sockets).
+	// Such files are rejected before open, which would otherwise block indefinitely on a FIFO waiting for a writer.
+	ErrNotRegularFile = errors.New("html: not a regular file")
+
 	// ErrInternalPanic is returned when an unexpected panic occurs during processing.
 	// This error indicates an internal bug and should be reported to the library maintainers.
 	ErrInternalPanic = errors.New("html: internal panic recovered")
@@ -48,16 +52,19 @@ var (
 
 	// ErrTooManyConcurrentOps is returned when a timed extraction is rejected because the cap on concurrently active timeout watchdogs is already reached — a "too busy" condition distinct from ErrProcessingTimeout,
 	// where nothing has timed out.
-	// Retry once in-flight operations drain.
+	// Retry once the in-flight operations drain.
 	ErrTooManyConcurrentOps = errors.New("html: too many concurrent operations")
 )
 
 // InputError provides context for input-related errors.
 // It supports errors.Is() checking against ErrInputTooLarge.
 type InputError struct {
-	Op      string // Operation that failed (e.g., "Extract", "ExtractFromFile")
-	Size    int    // Actual input size
-	MaxSize int    // Maximum allowed size
+	// Op is the operation that failed (e.g., "Extract", "ExtractFromFile").
+	Op string
+	// Size is the actual input size.
+	Size int
+	// MaxSize is the maximum allowed size.
+	MaxSize int
 	// InputErr carries an underlying failure for hand-built instances;
 	// library-produced values always pass nil,
 	// so every *InputError the package creates is a pure oversize report.
@@ -107,9 +114,12 @@ func newInputError(op string, size, maxSize int, err error) *InputError {
 // ConfigError provides context for configuration errors.
 // It supports errors.Is() checking against ErrInvalidConfig.
 type ConfigError struct {
-	Field   string // Configuration field that is invalid
-	Value   any    // The invalid value
-	Message string // Additional context about the error
+	// Field is the configuration field that is invalid.
+	Field string
+	// Value is the invalid value.
+	Value any
+	// Message is additional context about the error.
+	Message string
 }
 
 // Error returns a formatted error message.
@@ -137,11 +147,15 @@ func newConfigError(field string, value any, message string) *ConfigError {
 }
 
 // FileError provides context for file-related errors.
-// Not-found and traversal-guarded paths wrap ErrFileNotFound or ErrInvalidFilePath, so errors.Is() matches those sentinels for them; any other file-system error unwraps to the underlying os error (e.g. fs.ErrPermission).
+// Not-found and traversal-guarded paths wrap ErrFileNotFound or ErrInvalidFilePath, and non-regular files (FIFOs, devices, sockets) wrap ErrNotRegularFile,
+// so errors.Is() matches those sentinels; any other file-system error unwraps to the underlying os error (e.g. fs.ErrPermission).
 type FileError struct {
-	Op      string // Operation that failed (e.g., "ExtractFromFile", "ReadFile")
-	Path    string // File path that caused the error
-	FileErr error  // Underlying error from file system
+	// Op is the operation that failed (e.g., "ExtractFromFile", "ReadFile").
+	Op string
+	// Path is the file path that caused the error.
+	Path string
+	// FileErr is the underlying error from the file system.
+	FileErr error
 }
 
 // Error returns a formatted error message.
@@ -153,8 +167,8 @@ func (e *FileError) Error() string {
 	if e == nil {
 		return "html: file error"
 	}
-	// SECURITY: Truncate path in error message to prevent information disclosure Only show the base filename,
-	// not the full path
+	// SECURITY: Truncate the path in error messages to prevent information disclosure;
+	// only show the base filename, not the full path.
 	safePath := e.SafePath()
 	if safePath == "" {
 		safePath = "[file]"
@@ -237,6 +251,9 @@ func (e *FileError) Unwrap() error {
 	}
 	if errors.Is(e.FileErr, ErrFileNotFound) {
 		return ErrFileNotFound
+	}
+	if errors.Is(e.FileErr, ErrNotRegularFile) {
+		return ErrNotRegularFile
 	}
 	if e.FileErr != nil {
 		return e.FileErr

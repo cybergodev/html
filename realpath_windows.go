@@ -19,8 +19,7 @@ var procGetFinalPathNameByHandle = kernel32.NewProc("GetFinalPathNameByHandleW")
 
 // realPath returns the true on-disk path of the already-open file f.
 //
-// On Windows, filepath.
-// EvalSymlinks does NOT resolve directory junctions (mount-point reparse points),
+// On Windows, filepath.EvalSymlinks does NOT resolve directory junctions (mount-point reparse points),
 // which require no privilege to create and are therefore the primary AllowedBaseDir bypass on this platform.
 // The OS handle API GetFinalPathNameByHandle resolves symlinks, junctions,
 // and all other name surrogates to the actual location,
@@ -49,8 +48,7 @@ func realPath(f *os.File) (string, error) {
 }
 
 // normalizeWindowsPath strips the \\?\ (and \\?\UNC\) extended-length prefix returned by GetFinalPathNameByHandle and cleans the result,
-// yielding a path in the same form as filepath.
-// Abs.
+// yielding a path in the same form as filepath.Abs.
 func normalizeWindowsPath(p string) string {
 	const (
 		uncPrefix = `\\?\UNC\`

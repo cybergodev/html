@@ -1,3 +1,4 @@
+// Package main demonstrates advanced usage: custom scorers, article finders, and audit logging.
 package main
 
 import (
@@ -10,8 +11,8 @@ import (
 	"github.com/cybergodev/html"
 )
 
-// This example demonstrates advanced features: custom scorers, single-pass
-// article finding, audit logging, and security configuration.
+// This example demonstrates advanced features: custom scorers, single-pass article finding,
+// audit logging, and security configuration.
 func main() {
 	fmt.Println("=== Advanced Features ===")
 	fmt.Println()
@@ -47,11 +48,7 @@ func main() {
 	fmt.Println("2. Single-Pass Article Finding (ArticleFinder)")
 	fmt.Println("----------------------------------------------")
 
-	// A Scorer may additionally implement html.ArticleFinder to take over
-	// article-node selection with its own search, bypassing the per-node
-	// Score enumeration entirely — the fix for the O(elements × Score-cost)
-	// blowup a subtree-walking Score would cause on large pages. Returning
-	// nil falls back to extracting the whole <body>.
+	// A Scorer may additionally implement html.ArticleFinder to take over article-node selection with its own search, bypassing the per-node Score enumeration entirely — the fix for the O(elements × Score-cost) blowup a subtree-walking Score would cause on large pages. Returning nil falls back to extracting the whole <body>.
 	finderCfg := html.DefaultConfig()
 	finderCfg.Scorer = roleMainScorer{}
 	finderProcessor, err := html.New(finderCfg)
@@ -78,8 +75,7 @@ func main() {
 	fmt.Println("-----------------------------------")
 
 	// Configure processor with audit (entries stored internally).
-	// Sink is set to io.Discard so audit stays enabled (GetAuditLog() works)
-	// without the default LoggerAuditSink dumping JSON to stderr.
+	// Sink is set to io.Discard so audit stays enabled (GetAuditLog() works) without the default LoggerAuditSink dumping JSON to stderr.
 	auditCfg := html.DefaultConfig()
 	// HighSecurityAuditConfig enables audit (and every Log* category) already.
 	auditCfg.Audit = html.HighSecurityAuditConfig()
@@ -132,15 +128,14 @@ func main() {
 	}
 
 	_, _ = sinkProcessor.Extract([]byte(dangerousHTML))
-	// Sink writes are synchronous: once Extract returns, auditBuf already
-	// holds the entries. Close only releases the processor and its sink.
+	// Sink writes are synchronous: once Extract returns, auditBuf already holds the entries.
+	// Close only releases the processor and its sink.
 	_ = sinkProcessor.Close()
 	fmt.Printf("WriterAuditSink captured %d bytes of JSON audit logs\n", auditBuf.Len())
 
-	// ChannelAuditSink routes entries to a Go channel for async consumption
-	// (e.g. forwarding to an external logging service). Audit writes are
-	// synchronous, so once Extract returns the entries are already queued —
-	// drain the channel to inspect them, then close the sink.
+	// ChannelAuditSink routes entries to a Go channel for async consumption,
+	// for example forwarding to an external logging service. Audit writes are synchronous,
+	// so once Extract returns the entries are already queued — drain the channel to inspect them, then close the sink.
 	channelSink := html.NewChannelAuditSink(64)
 	chCfg := html.DefaultConfig()
 	chCfg.Audit = html.DefaultAuditConfig()
@@ -176,10 +171,10 @@ drain:
 	_ = channelSink.Close()
 	fmt.Printf("ChannelAuditSink drained: %d critical, %d warning, %d info\n", critical, warning, info)
 
-	// MultiSink fans each entry out to several sinks, and LevelFilteredSink
-	// forwards only entries at or above a severity level. Combined here: one
-	// sink receives the full stream, the other only criticals — the "verbose
-	// audit file + quiet alert channel" production pattern.
+	// MultiSink fans each entry out to several sinks,
+	// and LevelFilteredSink forwards only entries at or above a severity level. Combined here:
+	// one sink receives the full stream,
+	// the other only criticals — the "verbose audit file + quiet alert channel" production pattern.
 	var allBuf, criticalBuf bytes.Buffer
 	multiSink := html.NewMultiSink(
 		html.NewWriterAuditSink(&allBuf),
@@ -199,9 +194,7 @@ drain:
 	fmt.Printf("MultiSink: %d bytes to the full sink, %d bytes critical-only to the filtered one\n",
 		allBuf.Len(), criticalBuf.Len())
 
-	// FilteredSink applies a caller-defined predicate — here keeping only
-	// blocked-tag events regardless of severity (a severity cut is
-	// LevelFilteredSink's job, shown above).
+	// FilteredSink applies a caller-defined predicate — here keeping only blocked-tag events regardless of severity (a severity cut is LevelFilteredSink's job, shown above).
 	var tagBuf bytes.Buffer
 	filterCfg := html.DefaultConfig()
 	filterCfg.Audit = html.HighSecurityAuditConfig() // enabled + every Log* category
@@ -227,9 +220,8 @@ drain:
 
 	// High security config
 	secureConfig := html.HighSecurityConfig()
-	// HighSecurityConfig enables audit by default; point its sink at a buffer
-	// (instead of the default stderr logger) so this section stays quiet —
-	// audit output is already demonstrated in sections 3 and 4 above.
+	// HighSecurityConfig enables audit by default;
+	// point its sink at a buffer (instead of the default stderr logger) so this section stays quiet — audit output is already demonstrated in sections 3 and 4 above.
 	var secureAuditBuf bytes.Buffer
 	secureConfig.Audit.Sink = html.NewWriterAuditSink(&secureAuditBuf)
 	fmt.Println("High Security Config:")
@@ -273,18 +265,17 @@ drain:
 	fmt.Println("\n7. Extractor Interface")
 	fmt.Println("---------------------")
 
-	// html.Extractor bundles every extraction method; *Processor implements
-	// it. Having your helpers accept the interface (rather than *Processor)
-	// decouples them from the implementation and lets unit tests pass a stub.
+	// html.Extractor bundles every extraction method; *Processor implements it.
+	// Having your helpers accept the interface (rather than *Processor) decouples them from the implementation and lets unit tests pass a stub.
 	titles := collectTitles(scorerProcessor, []string{
 		"<html><head><title>First</title></head><body><p>one</p></body></html>",
 		"<html><head><title>Second</title></head><body><p>two</p></body></html>",
 	})
 	fmt.Printf("Real processor: %v\n", titles)
 
-	// A stub stands in during tests — no HTML parsing involved. Embedding the
-	// interface satisfies every method; calling one the stub does not
-	// override panics, keeping the double honest about what is exercised.
+	// A stub stands in during tests — no HTML parsing involved.
+	// Embedding the interface satisfies every method; calling one the stub does not override panics,
+	// keeping the double honest about what is exercised.
 	stub := &stubExtractor{title: "Stubbed"}
 	titles = collectTitles(stub, []string{"<ignored>", "<ignored>"})
 	fmt.Printf("Stub extractor: %v\n", titles)
@@ -301,9 +292,7 @@ drain:
 	fmt.Println()
 	fmt.Println("No need to import golang.org/x/net/html directly.")
 
-	// ============================================================
-	// Summary
-	// ============================================================
+	// ============================================================ Summary ============================================================
 	fmt.Println("\n=== Advanced Features Summary ===")
 	fmt.Println("1. Custom Scorers: Implement html.Scorer interface for domain-specific extraction")
 	fmt.Println("2. ArticleFinder: Optional single-pass article-node selection on a Scorer")
@@ -316,9 +305,9 @@ drain:
 }
 
 // roleMainScorer implements html.Scorer and, additionally, html.ArticleFinder:
-// article selection becomes a single pass looking for role="main", and the
-// Score/ShouldRemove methods below are never consulted. Returning nil from
-// FindArticleNode would fall back to extracting the whole <body>.
+// article selection becomes a single pass looking for role="main",
+// and the Score/ShouldRemove methods below are never consulted.
+// Returning nil from FindArticleNode would fall back to extracting the whole <body>.
 type roleMainScorer struct{}
 
 // Score satisfies html.Scorer; unused when FindArticleNode is implemented.
@@ -397,10 +386,8 @@ func (s *ArticleScorer) Score(node html.ContentNode) int {
 
 // ShouldRemove determines if a node should be removed.
 //
-// Note: ShouldRemove is part of the html.Scorer interface and must be
-// implemented, but the extraction pipeline does NOT invoke it on custom
-// scorers — node removal always follows the built-in scorer's rules. It is
-// shown here only to satisfy the interface; its return value has no effect.
+// Note: ShouldRemove is part of the html.Scorer interface and must be implemented,
+// but the extraction pipeline does NOT invoke it on custom scorers — node removal always follows the built-in scorer's rules. It is shown here only to satisfy the interface; its return value has no effect.
 func (s *ArticleScorer) ShouldRemove(node html.ContentNode) bool {
 	if node.Type() != "element" {
 		return false
@@ -436,9 +423,8 @@ func getTextContent(n html.ContentNode) string {
 	return sb.String()
 }
 
-// collectTitles returns the title of each document, extracted via any
-// html.Extractor. Depending on the interface keeps the helper testable with
-// a stub instead of a real *Processor.
+// collectTitles returns the title of each document, extracted via any html.Extractor.
+// Depending on the interface keeps the helper testable with a stub instead of a real *Processor.
 func collectTitles(x html.Extractor, docs []string) []string {
 	titles := make([]string, 0, len(docs))
 	for _, doc := range docs {
@@ -452,9 +438,10 @@ func collectTitles(x html.Extractor, docs []string) []string {
 	return titles
 }
 
-// stubExtractor is a minimal html.Extractor test double. Embedding the
-// interface satisfies all its methods; the ones this stub does not override
-// panic if called, so the double cannot silently pretend to work.
+// stubExtractor is a minimal html.Extractor test double.
+// Embedding the interface satisfies all its methods;
+// the ones this stub does not override panic if called,
+// so the double cannot silently pretend to work.
 type stubExtractor struct {
 	html.Extractor
 	title string

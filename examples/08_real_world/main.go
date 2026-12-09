@@ -1,3 +1,4 @@
+// Package main demonstrates a real-world extraction scenario with grouped link reporting.
 package main
 
 import (
@@ -22,9 +23,8 @@ func main() {
 	}
 	defer func() { _ = processor.Close() }()
 
-	// ============================================================
-	// Use Case 1: Blog Article Extraction
-	// ============================================================
+	// ============================================================ Use Case 1:
+	// Blog Article Extraction ============================================================
 	fmt.Println("Use Case 1: Blog Article Extraction")
 	fmt.Println("------------------------------------")
 
@@ -51,9 +51,8 @@ func main() {
 	fmt.Printf("Words: %d\n", result.WordCount)
 	fmt.Printf("Reading time: %v\n\n", result.ReadingTime)
 
-	// ============================================================
-	// Use Case 2: Newsletter Processing
-	// ============================================================
+	// ============================================================ Use Case 2:
+	// Newsletter Processing ============================================================
 	fmt.Println("Use Case 2: Newsletter Content")
 	fmt.Println("------------------------------")
 
@@ -77,9 +76,8 @@ func main() {
 	fmt.Println("  ✓ Extracted main content from tables")
 	fmt.Println()
 
-	// ============================================================
-	// Use Case 3: RSS Feed Item Processing
-	// ============================================================
+	// ============================================================ Use Case 3:
+	// RSS Feed Item Processing ============================================================
 	fmt.Println("Use Case 3: RSS Feed Items")
 	fmt.Println("--------------------------")
 
@@ -103,9 +101,8 @@ func main() {
 	}
 	fmt.Println()
 
-	// ============================================================
-	// Use Case 4: Documentation Content
-	// ============================================================
+	// ============================================================ Use Case 4:
+	// Documentation Content ============================================================
 	fmt.Println("Use Case 4: Documentation Extraction")
 	fmt.Println("------------------------------------")
 
@@ -131,9 +128,8 @@ func main() {
 	fmt.Println("  ✓ Preserved code blocks")
 	fmt.Println()
 
-	// ============================================================
-	// Use Case 5: Batch Content Extraction
-	// ============================================================
+	// ============================================================ Use Case 5:
+	// Batch Content Extraction ============================================================
 	fmt.Println("Use Case 5: Batch Content Extraction")
 	fmt.Println("-------------------------------------")
 
@@ -154,9 +150,8 @@ func main() {
 	}
 	fmt.Println()
 
-	// ============================================================
-	// Use Case 6: Link Crawler Pattern
-	// ============================================================
+	// ============================================================ Use Case 6:
+	// Link Crawler Pattern ============================================================
 	fmt.Println("Use Case 6: Link Crawler Pattern")
 	fmt.Println("---------------------------------")
 
@@ -182,9 +177,8 @@ func main() {
 	}
 	fmt.Println()
 
-	// ============================================================
-	// Use Case 7: Markdown Conversion
-	// ============================================================
+	// ============================================================ Use Case 7:
+	// Markdown Conversion ============================================================
 	fmt.Println("Use Case 7: Markdown Conversion")
 	fmt.Println("--------------------------------")
 
@@ -202,9 +196,8 @@ func main() {
 	markdown, _ := processor.ExtractToMarkdown([]byte(htmlToConvert))
 	fmt.Printf("Markdown output:\n%s\n\n", truncateText(markdown, 150))
 
-	// ============================================================
-	// Use Case 8: JSON API Response
-	// ============================================================
+	// ============================================================ Use Case 8:
+	// JSON API Response ============================================================
 	fmt.Println("Use Case 8: JSON API Response")
 	fmt.Println("------------------------------")
 
@@ -214,9 +207,7 @@ func main() {
 	fmt.Println("  Includes all metadata (title, word count, etc.)")
 	fmt.Println()
 
-	// ============================================================
-	// Summary
-	// ============================================================
+	// ============================================================ Summary ============================================================
 	fmt.Println("=== Use Case Summary ===")
 	fmt.Println("1. Blog extraction: Clean content, noise removal")
 	fmt.Println("2. Newsletter: Table content, hidden elements")

@@ -80,6 +80,7 @@ func TestErrorUnwrap(t *testing.T) {
 		{"FileError unwraps to underlying error", newFileError("ExtractFromFile", "../traversal", underlying), underlying, true},
 		{"FileError with nil underlying unwraps to ErrInvalidFilePath", newFileError("ExtractFromFile", "../traversal", nil), ErrInvalidFilePath, true},
 		{"FileError unwraps to ErrFileNotFound", newFileError("ExtractFromFile", "missing.html", ErrFileNotFound), ErrFileNotFound, true},
+		{"FileError unwraps to ErrNotRegularFile", newFileError("ExtractFromFile", "pipe.html", ErrNotRegularFile), ErrNotRegularFile, true},
 		// Negative cases: an error type must not match an unrelated sentinel.
 		{"ConfigError does not match ErrInputTooLarge", newConfigError("Field", "value", "message"), ErrInputTooLarge, false},
 		{"InputError does not match ErrInvalidConfig", newInputError("Extract", 10000, 5000, nil), ErrInvalidConfig, false},
@@ -442,4 +443,31 @@ func TestErrorJSONSerialization(t *testing.T) {
 			t.Errorf("serialized ConfigError missing Value key: %s", data)
 		}
 	})
+}
+
+// TestFileErrorSanitizesOSWordings drives the OS-error wording mapper's
+// branches directly: each recognizable OS phrasing collapses to its stable
+// generic wording, and an unrecognizable message that embeds a path is
+// sanitized rather than leaked.
+func TestFileErrorSanitizesOSWordings(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		raw     string
+		wantSub string
+	}{
+		{"not found wordings", "open secret.txt: The system cannot find the file specified.", "file not found"},
+		{"permission wording", "access is denied", "permission denied"},
+		{"directory wording", "is a directory", "is a directory"},
+	}
+	for _, tt := range tests {
+		e := newFileError("ReadFile", "C:/Users/me/secret.txt", errors.New(tt.raw))
+		got := e.sanitizeErrorMessage().Error()
+		if !strings.Contains(got, tt.wantSub) {
+			t.Errorf("%s: sanitized message = %q, want it to contain %q", tt.name, got, tt.wantSub)
+		}
+		if strings.Contains(got, "secret.txt") && tt.raw != "is a directory" {
+			t.Errorf("%s: sanitized message leaked the path: %q", tt.name, got)
+		}
+	}
 }

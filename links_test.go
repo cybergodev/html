@@ -13,6 +13,8 @@ package html_test
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1657,11 +1659,10 @@ func TestNoFollowTokenMatching(t *testing.T) {
 	}
 }
 
-// TestCacheSkipsOversizedResults pins the cache byte gate: results whose Text
-// exceeds maxCacheableTextBytes (64 KiB) are never stored, so they reprocess
-// on every call, while small results hit on the second extraction. The cache
-// bounds entries, not bytes — without the gate a few thousand large documents
-// could pin gigabytes regardless of the entry limit.
+// TestCacheSkipsOversizedResults pins the per-entry cache byte gate: results
+// whose Text exceeds maxCacheableTextBytes (64 KiB) are never stored, so they
+// reprocess on every call, while small results hit on the second extraction.
+// Without the gate a single entry's Text could reach MaxInputSize.
 func TestCacheSkipsOversizedResults(t *testing.T) {
 	t.Parallel()
 
@@ -1692,6 +1693,92 @@ func TestCacheSkipsOversizedResults(t *testing.T) {
 	stats = p.GetStatistics()
 	if stats.CacheHits != 1 {
 		t.Errorf("small doc: hits=%d, want 1 (second extraction served from cache)", stats.CacheHits)
+	}
+}
+
+// TestCacheByteBudgetEviction pins the MaxCacheMemoryBytes total budget: once
+// the approximate byte total of cached results would exceed it, least-recently-
+// used entries are evicted until the new result fits — so the oldest document
+// misses again while the newest still hits. Without the budget, entry-count
+// limits alone let thousands of large results pin gigabytes.
+func TestCacheByteBudgetEviction(t *testing.T) {
+	t.Parallel()
+
+	makeDoc := func(id int) []byte {
+		return []byte(`<html><body><p>` + strings.Repeat("word ", 300) + ` document ` + strconv.Itoa(id) + `</p></body></html>`)
+	}
+
+	cfg := html.DefaultConfig()
+	cfg.MaxCacheEntries = 100
+	cfg.MaxCacheMemoryBytes = 4096 // tiny budget so four ~1.5KB results force eviction deterministically
+
+	p, err := html.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	const docs = 4
+	for id := 1; id <= docs; id++ {
+		if _, err := p.Extract(makeDoc(id)); err != nil {
+			t.Fatalf("Extract(doc %d): %v", id, err)
+		}
+	}
+	stats := p.GetStatistics()
+	if stats.CacheMisses != docs {
+		t.Errorf("after %d inserts: misses=%d, want %d", docs, stats.CacheMisses, docs)
+	}
+
+	// doc 1 was evicted (oldest) — re-extracting it must miss again;
+	// doc 4 survived — re-extracting it must hit.
+	if _, err := p.Extract(makeDoc(1)); err != nil {
+		t.Fatalf("Extract(doc 1 again): %v", err)
+	}
+	if _, err := p.Extract(makeDoc(docs)); err != nil {
+		t.Fatalf("Extract(doc %d again): %v", docs, err)
+	}
+	stats = p.GetStatistics()
+	if stats.CacheHits != 1 {
+		t.Errorf("hits=%d, want 1 (newest entry retained, oldest evicted)", stats.CacheHits)
+	}
+	if stats.CacheMisses != docs+1 {
+		t.Errorf("misses=%d, want %d (re-extraction of evicted entry)", stats.CacheMisses, docs+1)
+	}
+}
+
+// TestCacheByteBudgetSkipsLinkHeavyResults pins the budget against the
+// link-heavy shape the per-entry Text gate cannot see: hundreds of links keep
+// Text under the 64 KiB entry gate while the result's total footprint (link
+// strings plus slice overhead) blows past MaxCacheMemoryBytes, so it is never
+// cached and reprocesses on every call.
+func TestCacheByteBudgetSkipsLinkHeavyResults(t *testing.T) {
+	t.Parallel()
+
+	var sb strings.Builder
+	sb.WriteString(`<html><body>`)
+	for i := range 500 {
+		fmt.Fprintf(&sb, `<p>intro text</p><a href="/item-%d">anchor text %d</a>`, i, i)
+	}
+	sb.WriteString(`</body></html>`)
+	linkDoc := []byte(sb.String())
+
+	cfg := html.DefaultConfig()
+	cfg.MaxCacheMemoryBytes = 4096 // far below the link payload this document produces
+
+	p, err := html.New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	for range 2 {
+		if _, err := p.Extract(linkDoc); err != nil {
+			t.Fatalf("Extract(linkDoc): %v", err)
+		}
+	}
+	stats := p.GetStatistics()
+	if stats.CacheMisses != 2 || stats.CacheHits != 0 {
+		t.Errorf("link-heavy doc: misses=%d hits=%d, want 2 misses and 0 hits (never cached)", stats.CacheMisses, stats.CacheHits)
 	}
 }
 

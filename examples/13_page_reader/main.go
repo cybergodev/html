@@ -1,3 +1,4 @@
+// Package main demonstrates reader mode: full-page labeled sections rendered as Markdown.
 package main
 
 import (
@@ -11,16 +12,13 @@ import (
 	"github.com/cybergodev/html"
 )
 
-// This example demonstrates reader mode (ReadPage / ReadPageToMarkdown): a
-// full-page, structure-labeled reading view whose primary use is feeding a
-// "clean page" to LLMs and other text-only consumers.
+// This example demonstrates reader mode (ReadPage / ReadPageToMarkdown): a full-page,
+// structure-labeled reading view whose primary use is feeding a "clean page" to LLMs and other text-only consumers.
 //
-// Unlike Extract — which selects the article and discards navigation and
-// footers — reader mode keeps every page region (header, navigation, main,
+// Unlike Extract — which selects the article and discards navigation and footers — reader mode keeps every page region (header, navigation, main,
 // aside, footer) as a labeled section. HTML, CSS, and JS markup is removed;
-// hyperlinks stay inline in the text, rendered as Markdown [text](URL) by
-// default or HTML <a> anchors via Config.InlineLinkFormat (links are always
-// preserved — "none" is treated as "markdown" in reader mode).
+// hyperlinks stay inline in the text,
+// rendered as Markdown [text](URL) by default or HTML <a> anchors via Config.InlineLinkFormat (links are always preserved — "none" is treated as "markdown" in reader mode).
 func main() {
 	fmt.Println("=== Reader Mode: Clean Pages for LLMs ===")
 	fmt.Println()
@@ -31,10 +29,10 @@ func main() {
 	}
 	defer func() { _ = processor.Close() }()
 
-	// A page exercising every reader behavior: a header with a nested nav
-	// (the canonical masthead shape), a hidden mobile-duplicate nav, an ad
-	// slot inside the article, a related-posts residual, and a <base> for
-	// relative-URL resolution.
+	// A page exercising every reader behavior:
+	// a header with a nested nav (the canonical masthead shape), a hidden mobile-duplicate nav,
+	// an ad slot inside the article, a related-posts residual,
+	// and a <base> for relative-URL resolution.
 	pageHTML := `<html>
 <head>
 	<title>Quarterly Results - Example News</title>
@@ -49,6 +47,7 @@ func main() {
 		<article>
 			<h1>Quarterly Results Announced</h1>
 			<p>The company posted strong quarterly results on Tuesday, beating every analyst estimate by a wide margin as revenue grew across all segments. <a href="analysis.html">Full analysis</a> is available separately.</p>
+			<img src="chart.png" alt="Quarterly revenue chart" width="600">
 			<p>Executives attributed the growth to sustained demand in the enterprise division and said guidance would be raised next week.</p>
 			<div class="ad-slot"><a href="/buy1">Buy now</a><a href="/buy2">Deal</a><a href="/buy3">Offer</a></div>
 		</article>
@@ -105,12 +104,13 @@ func main() {
 	fmt.Printf("Title: %s\n", page.Title)
 	for i := range page.Sections {
 		sec := &page.Sections[i]
-		fmt.Printf("  %-10s %3d words %2d links\n", sec.Kind, sec.WordCount, len(sec.Links))
+		fmt.Printf("  %-10s %3d words %2d links %2d images\n", sec.Kind, sec.WordCount, len(sec.Links), len(sec.Images))
 	}
+	fmt.Println("(Images are listed per section. The one-call Markdown forms above force markdown rendering;")
+	fmt.Println("the structured Text here follows Config.InlineImageFormat — the default \"none\" keeps images out of the text.)")
 
-	// ReadResult is JSON-serializable (each section carries
-	// kind/text/plain_text/links/word_count), for pipelines that route
-	// regions downstream instead of rendering them:
+	// ReadResult is JSON-serializable (each section carries kind/text/plain_text/links/word_count),
+	// for pipelines that route regions downstream instead of rendering them:
 	if b, jerr := json.Marshal(page); jerr == nil {
 		snippet := string(b)
 		if len(snippet) > 100 {
@@ -128,9 +128,9 @@ func main() {
 		}
 	}
 
-	// Or compose a subset ReadResult and flatten it with Render() (links
-	// inline) / RenderText() (link-free) — the same rendering the one-call
-	// ReadPageToMarkdown forms use, applied to sections you chose:
+	// Or compose a subset ReadResult and flatten it with Render() (links inline) / RenderText()
+	// (link-free) — the same rendering the one-call ReadPageToMarkdown forms use,
+	// applied to sections you chose:
 	contentOnly := html.ReadResult{Title: page.Title}
 	for i := range page.Sections {
 		if k := page.Sections[i].Kind; k == html.SectionMain || k == html.SectionAside {

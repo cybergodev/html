@@ -658,6 +658,7 @@ type Config struct {
     MaxCacheEntries   int           // 最大缓存条目数（默认：2000，0=禁用）
     CacheTTL          time.Duration // 缓存生存时间（默认：1 小时）
     CacheCleanup      time.Duration // 后台清理间隔（默认：5 分钟）
+    MaxCacheMemoryBytes int64       // 缓存结果总大小的字节预算（默认：128MB，0=不限制）
     WorkerPoolSize    int           // 批处理并发数（默认：4）
     ProcessingTimeout time.Duration // 最大处理时间（默认：30s，0=无超时）
 
@@ -708,6 +709,7 @@ type Config struct {
 | `MaxInputSize` | 1 – 50 MB |
 | `MaxCacheEntries` | 0 – 100,000（0 = 禁用） |
 | `CacheTTL`、`CacheCleanup` | ≥ 0 |
+| `MaxCacheMemoryBytes` | 0 – 1 GiB（0 = 无字节预算） |
 | `WorkerPoolSize` | 1 – 256 |
 | `MaxDepth` | 1 – 500 |
 | `ProcessingTimeout` | ≥ 0（0 = 无超时） |
@@ -722,6 +724,7 @@ type Config struct {
 | MaxCacheEntries | 2000 | 500 |
 | CacheTTL | 1 小时 | 30 分钟 |
 | CacheCleanup | 5 分钟 | 1 分钟 |
+| MaxCacheMemoryBytes | 128 MB | 16 MB |
 | WorkerPoolSize | 4 | 2 |
 | ProcessingTimeout | 30s | 10s |
 | MaxDepth | 500 | 100 |
@@ -982,6 +985,8 @@ if err != nil {
         // 文件不存在
     case errors.Is(err, html.ErrInvalidFilePath):
         // 无效文件路径
+    case errors.Is(err, html.ErrNotRegularFile):
+        // 非普通文件（FIFO/设备/套接字，open 前拒绝）
     case errors.Is(err, html.ErrProcessorClosed):
         // Processor 已关闭
     case errors.Is(err, html.ErrInvalidConfig):
@@ -1004,7 +1009,7 @@ if err != nil {
 - `*InputError` —— 输入被拒绝；字段 `Op`、`Size`、`MaxSize`
 - `*ConfigError` —— 配置无效；字段 `Field`、`Value`、`Message`
 
-三者均解包到对应的哨兵错误，因此上面的 `errors.Is` 检查始终有效。
+`*InputError` 与 `*ConfigError` 总是解包到对应哨兵（`ErrInputTooLarge` / `ErrInvalidConfig`）；`*FileError` 在文件不存在与路径遍历拒绝时解包到 `ErrFileNotFound` / `ErrInvalidFilePath`，非普通文件（FIFO/设备/套接字）解包到 `ErrNotRegularFile`，其余文件系统错误解包到底层 `os` 错误 —— 上面的 `errors.Is` 检查在其所述场景下始终有效。
 
 ---
 

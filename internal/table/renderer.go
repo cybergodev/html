@@ -1,11 +1,7 @@
-// renderer.go defines the table Renderer interface and the format dispatch
-// used by processor.go.
+// renderer.go defines the table Renderer interface and the format dispatch used by processor.go.
 //
-// Only Markdown and HTML renderers exist, and this package is internal — no
-// external caller could register another format — so dispatch is a plain
-// switch. (The historical RendererRegistry was removed: its only methods were
-// unexported, so the "extension point" its comment described was never
-// actually reachable from outside the package.)
+// Only Markdown and HTML renderers exist,
+// and this package is internal — no external caller could register another format — so dispatch is a plain switch. (The historical RendererRegistry was removed: its only methods were unexported, so the "extension point" its comment described was never actually reachable from outside the package.)
 
 package table
 
@@ -16,10 +12,7 @@ type Renderer interface {
 	Render(tableData [][]CellData, tb *TrackedBuilder, maxCols int)
 }
 
-// getRenderer returns the renderer for a table format (already normalized —
-// lowercased and defaulted when empty — by Processor.Extract). Unknown
-// formats fall back to Markdown, matching the registry-miss fallback this
-// replaces.
+// getRenderer returns the renderer for a table format (already normalized — lowercased and defaulted when empty — by Processor.Extract). Unknown formats fall back to Markdown, matching the registry-miss fallback this replaces.
 func getRenderer(format string) Renderer {
 	switch format {
 	case "html":

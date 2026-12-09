@@ -56,7 +56,7 @@ cfg.MaxDepth = 50 // Limit nesting to 50 levels
 
 **Cache Exhaustion**
 - **Threat**: Unique inputs fill cache memory
-- **Mitigation**: `MaxCacheEntries` limit (default: 2000) with eviction
+- **Mitigation**: `MaxCacheEntries` (default: 2000) *and* the `MaxCacheMemoryBytes` byte budget (default: 128 MB) with LRU eviction; a single result larger than the budget is never cached
 - **Validation**: Cache size enforced with automatic eviction
 - **Cleanup**: Background cleanup of expired entries (configurable interval, default: 5 minutes)
 
@@ -122,11 +122,11 @@ cfg.EnableSanitization = true // Default: true
 - **Threat**: Large documents or cache consume all available memory
 - **Mitigation**:
   - Input size limits (50MB default)
-  - Cache size limits with automatic eviction
+  - Cache bounded by entry count (`MaxCacheEntries`, default 2,000) *and* a byte budget (`MaxCacheMemoryBytes`, default 128 MB) with LRU eviction; results larger than the budget are never cached
   - Efficient string builders with pre-allocated capacity
-  - File reads hard-capped at `MaxInputSize+1` bytes (`readBounded`), bounding non-regular files (FIFOs, devices) and Stat→read growth the size pre-check cannot see
+  - Non-regular, non-directory files (FIFOs, devices, sockets) are rejected with `ErrNotRegularFile` before `open` — a FIFO cannot block the caller waiting for a writer; regular files stay hard-capped at `MaxInputSize+1` bytes (`readBounded`) against Stat→read growth the size pre-check cannot see
   - Audit log entries capped (`AuditConfig.MaxEntries`, default 10,000) with drop-oldest-half eviction; `AuditEntry.URL` truncated to 256 chars on every record
-  - No unbounded allocations
+  - No unbounded allocations: every growth path (input, cache, tables, audit log) is capped by one of the limits above
 
 **Regex DoS (ReDoS)**
 - **Threat**: Malicious input causes catastrophic backtracking in regex
@@ -518,7 +518,7 @@ Security fixes are released as:
 
 ### Automated Testing
 
-The library includes comprehensive security-focused tests with **~95–98% code coverage** (main package 97.6%; `internal` 94.8%, `internal/table` 95.8%, via `go test -cover ./...`):
+The library includes comprehensive security-focused tests with **~95–98% code coverage** (main package 98.0%; `internal` 95.6%, `internal/table` 95.8%, via `go test -cover ./...`):
 
 ```bash
 # Run all tests including security tests

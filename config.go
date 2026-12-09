@@ -18,10 +18,11 @@ const (
 	// DefaultCacheTTL is the default time-to-live for cached extraction results.
 	DefaultCacheTTL = time.Hour
 	// DefaultCacheCleanup is the default interval between background sweeps of expired cache entries.
-	// Must stay aligned with internal.DefaultCacheCleanupInterval — that internal
-	// constant is the fallback when a cache is built without a config interval,
+	// Must stay aligned with internal.DefaultCacheCleanupInterval — that internal constant is the fallback when a cache is built without a config interval,
 	// so changing one without the other splits the default sweep cadence.
 	DefaultCacheCleanup = 5 * time.Minute
+	// DefaultMaxCacheBytes is the default byte budget for the total approximate size of cached results.
+	DefaultMaxCacheBytes = 128 * 1024 * 1024
 	// DefaultMaxAuditEntries is the default cap on audit entries retained in memory by GetAuditLog (see AuditConfig.MaxEntries).
 	DefaultMaxAuditEntries = 10000
 	// DefaultMaxRawValueLength is the default cap on audit RawValue strings (see AuditConfig.MaxRawValueLength).
@@ -66,14 +67,18 @@ const (
 	maxConfigDepth = DefaultMaxDepth
 
 	// maxConfigCacheEntries limits the maximum number of cache entries.
-	// The cache bounds entries, not bytes; maxCacheableTextBytes caps each
-	// entry's dominant Text payload, so the two together bound retention.
+	// Retention is bounded jointly with maxCacheableTextBytes (per-entry Text cap)
+	// and MaxCacheMemoryBytes (total byte budget), so the three together bound retention.
 	maxConfigCacheEntries = 100000
 
+	// maxConfigCacheBytes limits the maximum allowed MaxCacheMemoryBytes configuration.
+	// 1 GiB bounds worst-case single-process cache retention while leaving headroom
+	// over the 128 MB default for workloads that deliberately trade memory for hit rate.
+	maxConfigCacheBytes = 1024 * 1024 * 1024
+
 	// maxCacheableTextBytes caps the Text size of a cacheable result,
-	// mirroring the pools' retained-buffer cap: Result.Text can reach
-	// MaxInputSize, and caching entries unbounded by size would let a few
-	// thousand large documents pin gigabytes regardless of the entry limit.
+	// mirroring the pools' retained-buffer cap: Result.Text can reach MaxInputSize,
+	// and caching entries unbounded by size would let a few thousand large documents pin gigabytes regardless of the entry limit.
 	maxCacheableTextBytes = 64 * 1024
 
 	// maxConfigAuditEntries limits the number of audit entries retained in memory by GetAuditLog.
@@ -81,11 +86,11 @@ const (
 	// so 100,000 bounds retention to tens of MB while leaving ample forensic headroom over the 10,000 default.
 	maxConfigAuditEntries = 100000
 
-	// maxConfigAuditRawValueLength caps AuditConfig.MaxRawValueLength. Unlike
-	// MaxEntries (capped at 100000), the raw-value length had no upper bound:
-	// with IncludeRawValues enabled, each retained entry could carry an
-	// attacker-sized raw string times the entry cap. 8 KiB leaves ample room
-	// over the 200 default and 500 high-security values for forensic use.
+	// maxConfigAuditRawValueLength caps AuditConfig.MaxRawValueLength.
+	// Unlike MaxEntries (capped at 100000), the raw-value length had no upper bound:
+	// with IncludeRawValues enabled,
+	// each retained entry could carry an attacker-sized raw string times the entry cap.
+	// 8 KiB leaves ample room over the 200 default and 500 high-security values for forensic use.
 	maxConfigAuditRawValueLength = 8192
 
 	// Processing limits maxHTMLForRegex limits HTML size for regex-based media URL detection.
@@ -130,41 +135,75 @@ const (
 //	processor, err := html.New(cfg)
 type Config struct {
 	// === Resource Management ===
-	MaxInputSize      int           // Maximum HTML input size in bytes. Default: 50MB. Must be positive and <= 50MB.
-	MaxCacheEntries   int           // Maximum number of cache entries. Set to 0 to disable caching. Default: 2000. Ignored by the package-level convenience functions, which run with caching disabled — construct a Processor via New to use the cache.
-	CacheTTL          time.Duration // Time-to-live for cache entries. 0 means entries never expire (retention is still bounded by MaxCacheEntries, which also disables the cache entirely). Default: 1 hour. Ignored by the package-level convenience functions (see MaxCacheEntries).
-	CacheCleanup      time.Duration // Interval for background cleanup of expired cache entries. Set to 0 to disable. Default: 5 minutes. Ignored by the package-level convenience functions (see MaxCacheEntries).
-	WorkerPoolSize    int           // Number of concurrent workers for batch processing. Default: 4. Must be positive and <= 256.
-	ProcessingTimeout time.Duration // Maximum wall-clock time allowed for processing a single document. Default: 30 seconds. Set to 0 for no timeout. The deadline is wall-clock, not CPU time: batch pipelines or CPU-throttled containers intentionally processing very large documents should raise it (or set 0, with input size still bounded by MaxInputSize).
+
+	// MaxInputSize is the maximum accepted HTML input size in bytes.
+	// Must be positive and <= 50MB. Default: 50MB.
+	MaxInputSize int
+	// MaxCacheEntries is the maximum number of cache entries.
+	// Set to 0 to disable caching. Default: 2000.
+	// Ignored by the package-level convenience functions, which run with caching disabled — construct a Processor via New to use the cache.
+	MaxCacheEntries int
+	// CacheTTL is the time-to-live for cache entries.
+	// 0 means entries never expire (retention is still bounded by MaxCacheEntries, which also disables the cache entirely). Default: 1 hour.
+	// Ignored by the package-level convenience functions (see MaxCacheEntries).
+	CacheTTL time.Duration
+	// CacheCleanup is the interval for background cleanup of expired cache entries.
+	// Set to 0 to disable. Default: 5 minutes.
+	// Ignored by the package-level convenience functions (see MaxCacheEntries).
+	CacheCleanup time.Duration
+	// MaxCacheMemoryBytes is the byte budget for the total approximate size of cached results
+	// (estimated from each Result's strings and media/link slices).
+	// When an insertion would push the total over the budget, least-recently-used entries are evicted until it fits;
+	// a single result larger than the whole budget is never cached.
+	// Set to 0 for no byte budget (retention is still bounded by MaxCacheEntries). Default: 128 MB.
+	// Ignored by the package-level convenience functions (see MaxCacheEntries).
+	MaxCacheMemoryBytes int64
+	// WorkerPoolSize is the number of concurrent workers for batch processing.
+	// Must be positive and <= 256. Default: 4.
+	WorkerPoolSize int
+	// ProcessingTimeout is the maximum wall-clock time allowed for processing a single document.
+	// Set to 0 for no timeout. Default: 30 seconds.
+	// The deadline is wall-clock, not CPU time: batch pipelines or CPU-throttled containers intentionally processing very large documents should raise it (or set 0, with input size still bounded by MaxInputSize).
+	ProcessingTimeout time.Duration
 
 	// === Security ===
-	EnableSanitization bool        // Controls whether HTML sanitization is applied. Default: true. Should only be disabled for trusted input.
-	MaxDepth           int         // Maximum allowed nesting depth of HTML elements. Prevents stack overflow. Default: 500.
-	AllowedBaseDir     string      // Restricts file operations to this directory. Empty (default) means no restriction. Use when accepting file paths from untrusted input.
-	Audit              AuditConfig // Security audit logging configuration.
+
+	// EnableSanitization controls whether HTML sanitization is applied.
+	// Should only be disabled for trusted input. Default: true.
+	EnableSanitization bool
+	// MaxDepth is the maximum allowed nesting depth of HTML elements.
+	// Prevents stack overflow. Default: 500.
+	MaxDepth int
+	// AllowedBaseDir restricts file operations to this directory.
+	// Empty (default) means no restriction.
+	// Use when accepting file paths from untrusted input.
+	AllowedBaseDir string
+	// Audit configures security audit logging.
+	Audit AuditConfig
 	// SecurePoolClear zeroes pooled internal scratch buffers (document text,
-	// entity-decode scratch, traversal node slices) before they are handed back
-	// for reuse, so one document's content is not readable in pooled memory
-	// while the next is processed. Pools are package-global, and the wiring is
-	// upgrade-only: once any Processor is constructed with SecurePoolClear=true
-	// the flag stays on process-wide — package-level calls (which build pooled
-	// processors from SecurePoolClear=false) can no longer downgrade it. Node
-	// slices are pointer-cleared unconditionally regardless of this flag
-	// (stale DOM pointers would pin parsed documents in memory). Extracted
-	// results are ordinary Go strings and are not affected; buffers larger than
-	// 64 KiB are dropped instead of cleared. Adds a small overhead to pool
-	// operations. Default: false.
+	// entity-decode scratch, traversal node slices) before they are handed back for reuse,
+	// so one document's content is not readable in pooled memory while the next is processed.
+	// Pools are package-global, and the wiring is upgrade-only:
+	// once any Processor is constructed with SecurePoolClear=true the flag stays on process-wide — package-level calls (which build pooled processors from SecurePoolClear=false) can no longer downgrade it.
+	// Node slices are pointer-cleared unconditionally regardless of this flag (stale DOM pointers would pin parsed documents in memory).
+	// Extracted results are ordinary Go strings and are not affected; buffers larger than 64 KiB are dropped instead of cleared.
+	// Adds a small overhead to pool operations. Default: false.
 	SecurePoolClear bool
 
 	// === Content Extraction ===
-	ExtractArticle bool // Enables article extraction mode. When true, identifies and extracts main content. Default: true.
+
+	// ExtractArticle enables article extraction mode.
+	// When true, identifies and extracts main content. Default: true.
+	ExtractArticle bool
 	// ExtractMetadata controls whether structured metadata (JSON-LD, OpenGraph <meta> tags, rel=canonical) is collected to populate Result.Author,
 	// Result.PublishedTime, Result.Description, Result.SiteName, Result.CanonicalURL,
 	// and the metadata-based title priority (JSON-LD headline / og:title ahead of the <title> tag).
 	// Default: true.
 	ExtractMetadata bool
-	PreserveImages  bool // Controls whether images are preserved in output. Default: true.
-	PreserveLinks   bool // Controls whether links are preserved in output. Default: true.
+	// PreserveImages controls whether images are preserved in output. Default: true.
+	PreserveImages bool
+	// PreserveLinks controls whether links are preserved in output. Default: true.
+	PreserveLinks bool
 	// PreserveVideos controls whether video elements are extracted.
 	// Default: true.
 	// Note: URLs that appear only in raw HTML outside media elements (inside script JSON, comments, etc.) are additionally scanned only for documents up to 1MB;
@@ -176,42 +215,68 @@ type Config struct {
 	PreserveAudios bool
 
 	// === Output Formats ===
-	InlineImageFormat string // How images are formatted in text output. Options: "none", "markdown", "html", "placeholder". Default: "none".
-	InlineLinkFormat  string // How links are formatted in text output. Options: "none", "markdown", "html". Default: "none". Reader mode (ReadPage*) always preserves links and treats "none" as "markdown"; "none" applies to the Extract family only.
-	TableFormat       string // How tables are formatted in output. Options: "markdown", "html". Default: "markdown".
-	Encoding          string // Character encoding of input HTML. Leave empty for auto-detection. Common: "utf-8", "windows-1252", "gbk".
+
+	// InlineImageFormat is how images are formatted in text output.
+	// Options: "none", "markdown", "html", "placeholder". Default: "none".
+	InlineImageFormat string
+	// InlineLinkFormat is how links are formatted in text output.
+	// Options: "none", "markdown", "html". Default: "none".
+	// Reader mode (ReadPage*) always preserves links and treats "none" as "markdown"; "none" applies to the Extract family only.
+	InlineLinkFormat string
+	// TableFormat is how tables are formatted in output.
+	// Options: "markdown", "html". Default: "markdown".
+	TableFormat string
+	// Encoding is the character encoding of input HTML.
+	// Leave empty for auto-detection. Common: "utf-8", "windows-1252", "gbk".
+	Encoding string
 
 	// === Link Extraction ===
+
 	// ResolveRelativeURLs controls whether relative URLs are resolved to absolute URLs.
 	// Default: true.
 	// Resolution is against BaseURL when set; when BaseURL is empty,
-	// ExtractAllLinks infers a base from the document (<base>, og:url, rel=canonical, or the first absolute href/src as a last resort).
+	// ExtractAllLinks infers a base from the document (<base>, og:url, rel=canonical,
+	// or the first absolute href/src as a last resort).
 	// Protocol-relative references ("//host/path") are passed through unchanged rather than inheriting the base's scheme.
-	ResolveRelativeURLs  bool
-	BaseURL              string // Base URL for resolving relative URLs. Example: "https://example.com"
-	IncludeImages        bool   // Controls whether image URLs are included in link extraction. Default: true.
-	IncludeVideos        bool   // Controls whether video URLs are included in link extraction. Default: true.
-	IncludeAudios        bool   // Controls whether audio URLs are included in link extraction. Default: true.
-	IncludeCSS           bool   // Controls whether CSS stylesheet URLs are included in link extraction. Default: true.
-	IncludeJS            bool   // Controls whether JavaScript URLs are included in link extraction. Default: true.
-	IncludeContentLinks  bool   // Controls whether content links (a[href]) are included. Default: true.
-	IncludeExternalLinks bool   // Controls whether external links are included. Default: true.
-	IncludeIcons         bool   // Controls whether favicon/icon URLs are included in link extraction. Default: true.
+	ResolveRelativeURLs bool
+	// BaseURL is the base URL for resolving relative URLs.
+	// Example: "https://example.com".
+	BaseURL string
+	// IncludeImages controls whether image URLs are included in link extraction. Default: true.
+	IncludeImages bool
+	// IncludeVideos controls whether video URLs are included in link extraction. Default: true.
+	IncludeVideos bool
+	// IncludeAudios controls whether audio URLs are included in link extraction. Default: true.
+	IncludeAudios bool
+	// IncludeCSS controls whether CSS stylesheet URLs are included in link extraction. Default: true.
+	IncludeCSS bool
+	// IncludeJS controls whether JavaScript URLs are included in link extraction. Default: true.
+	IncludeJS bool
+	// IncludeContentLinks controls whether content links (a[href]) are included. Default: true.
+	IncludeContentLinks bool
+	// IncludeExternalLinks controls whether external links are included. Default: true.
+	IncludeExternalLinks bool
+	// IncludeIcons controls whether favicon/icon URLs are included in link extraction. Default: true.
+	IncludeIcons bool
 
 	// === Extension ===
-	Scorer Scorer `json:"-"` // Optional custom scorer for content extraction. If nil, the default scorer is used.
+
+	// Scorer is an optional custom scorer for content extraction.
+	// If nil, the default scorer is used.
+	Scorer Scorer `json:"-"`
 }
 
 // DefaultConfig returns a Config with all default values.
 func DefaultConfig() Config {
 	return Config{
 		// Resource Management
-		MaxInputSize:      DefaultMaxInputSize,
-		MaxCacheEntries:   DefaultMaxCacheEntries,
-		CacheTTL:          DefaultCacheTTL,
-		CacheCleanup:      DefaultCacheCleanup,
-		WorkerPoolSize:    DefaultWorkerPoolSize,
-		ProcessingTimeout: DefaultProcessingTimeout,
+		MaxInputSize:        DefaultMaxInputSize,
+		MaxCacheEntries:     DefaultMaxCacheEntries,
+		CacheTTL:            DefaultCacheTTL,
+		CacheCleanup:        DefaultCacheCleanup,
+		MaxCacheMemoryBytes: DefaultMaxCacheBytes,
+		WorkerPoolSize:      DefaultWorkerPoolSize,
+		ProcessingTimeout:   DefaultProcessingTimeout,
 
 		// Security
 		EnableSanitization: true,
@@ -259,6 +324,10 @@ func (c Config) Validate() error {
 		return newConfigError("CacheTTL", c.CacheTTL, "cannot be negative")
 	case c.CacheCleanup < 0:
 		return newConfigError("CacheCleanup", c.CacheCleanup, "cannot be negative")
+	case c.MaxCacheMemoryBytes < 0:
+		return newConfigError("MaxCacheMemoryBytes", c.MaxCacheMemoryBytes, "cannot be negative")
+	case c.MaxCacheMemoryBytes > maxConfigCacheBytes:
+		return newConfigError("MaxCacheMemoryBytes", c.MaxCacheMemoryBytes, fmt.Sprintf("exceeds maximum %d", maxConfigCacheBytes))
 	case c.WorkerPoolSize <= 0:
 		return newConfigError("WorkerPoolSize", c.WorkerPoolSize, "must be positive")
 	case c.WorkerPoolSize > maxConfigWorkerSize:
@@ -316,6 +385,7 @@ func HighSecurityConfig() Config {
 	cfg.MaxCacheEntries = 500
 	cfg.CacheTTL = 30 * time.Minute
 	cfg.CacheCleanup = time.Minute
+	cfg.MaxCacheMemoryBytes = 16 * 1024 * 1024 // 16MB
 	cfg.WorkerPoolSize = 2
 	cfg.ProcessingTimeout = 10 * time.Second
 
@@ -328,7 +398,7 @@ func HighSecurityConfig() Config {
 }
 
 // TextOnlyConfig returns a configuration for extracting plain text only.
-// This disables all media preservation for maximum performance.
+// It disables all media preservation.
 func TextOnlyConfig() Config {
 	cfg := DefaultConfig()
 

@@ -23,6 +23,7 @@ var poolCfg = func() Config {
 	c.MaxCacheEntries = 0
 	c.CacheTTL = 0
 	c.CacheCleanup = 0
+	c.MaxCacheMemoryBytes = 0
 	return c
 }()
 
@@ -53,8 +54,7 @@ func getPooledProcessor() *Processor {
 	if !ok {
 		// Pool corruption detected: create a new processor as fallback.
 		// This builds a fully initialized Processor (New sets stats/scorer/audit),
-		// unlike the old pool.New fallback,
-
+		// unlike the old pool.New fallback.
 		// New(poolCfg) cannot fail (poolCfg is derived from DefaultConfig()),
 		// so a failure is an invariant violation: panic here and let getPooledProcessorSafe convert it into ErrInternalPanic,
 		// rather than returning a nil Processor with a nil error.
@@ -66,11 +66,9 @@ func getPooledProcessor() *Processor {
 	return p
 }
 
-// getPooledProcessorSafe returns a pooled Processor, converting a panic from processorPool.New
-// New into an ErrInternalPanic error.
+// getPooledProcessorSafe returns a pooled Processor, converting a panic from processorPool.New into an ErrInternalPanic error.
 //
-// processorPool.
-// New panics only when poolCfg fails validation — a library invariant violation,
+// processorPool.New panics only when poolCfg fails validation — a library invariant violation,
 // since poolCfg is derived from DefaultConfig() and is valid by construction (see the comment on processorPool).
 // That panic sits on the public-API path: every package-level function reaches the pool through withProcessor/withProcessorBatch.
 // Per SEC-003 (no panic escapes the public API),
@@ -149,6 +147,7 @@ func withProcessor[T any](pooled bool, cfg Config, fn func(*Processor) (T, error
 	cfg.MaxCacheEntries = 0
 	cfg.CacheTTL = 0
 	cfg.CacheCleanup = 0
+	cfg.MaxCacheMemoryBytes = 0
 	p, err := New(cfg)
 	if err != nil {
 		var zero T
@@ -177,6 +176,7 @@ func withProcessorBatch(pooled bool, cfg Config, itemCount int, fn func(*Process
 		cfg.MaxCacheEntries = 0
 		cfg.CacheTTL = 0
 		cfg.CacheCleanup = 0
+		cfg.MaxCacheMemoryBytes = 0
 		var err error
 		p, err = New(cfg)
 		if err != nil {

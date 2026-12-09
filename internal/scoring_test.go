@@ -1,7 +1,9 @@
 package internal
 
 import (
+	"context"
 	"fmt"
+	"math/rand"
 	"strconv"
 	"strings"
 	"testing"
@@ -389,6 +391,96 @@ func TestCountSentenceTerminators(t *testing.T) {
 				t.Errorf("countSentenceTerminators(%q) = %d, want %d", tc.text, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestCountTextSignalsMatchesReference locks the fused countTextSignals scan to
+// its reference computations: strings.Count for the two comma forms and
+// countSentenceTerminators for the sentence tally (the digit tally has no
+// remaining standalone reference and is compared against a direct inline byte
+// count). The case list covers truncated multi-byte sequences at both ends,
+// lead bytes whose continuation does not form a counted character, and
+// deterministic pseudo-random byte strings over the relevant alphabet — the
+// boundary shapes where a fused scan most plausibly diverges from the
+// per-signal originals.
+func TestCountTextSignalsMatchesReference(t *testing.T) {
+	t.Parallel()
+
+	fixed := []string{
+		"",
+		"plain text",
+		"a,b.c!d?e",
+		"，，。。！！？？",
+		"trailing，",
+		"trailing。",
+		"mixed 中文，with, punctuation。and! digits 123？",
+		// Lead bytes with a non-counting continuation (E3 80 81 is "、" — not
+		// a terminator; EF BC 85 is "％" — not comma/terminator).
+		"，、。％，！",
+		// Truncated sequences: the third continuation byte missing.
+		"\xE3\x80",
+		"\xEF\xBC",
+		"\xE3",
+		"\xEF",
+		// Lone continuation bytes.
+		"\x80\x82\xBC\x81",
+		// Terminator spanning to the last byte.
+		"x\xEF\xBC\x81",
+		"。\xE3\x80\x82",
+		// Fullwidth comma at the very end must be counted (strings.Count
+		// semantics), and a truncated "，" must not.
+		"末尾全角逗号，",
+		"\xEF\xBC\x8C",
+		// Lead bytes whose sentence-scan blind spot swallows the following
+		// fullwidth sequence: the comma stream must still count the "，"
+		// (strings.Count has no blind spots) while the sentence stream must
+		// not count a swallowed "！"/"？".
+		"\xE3\xEF\xBC\x8C",
+		"\xE3\xEF\xBC\x81",
+		"\xE3\xEF\xBC\x9F",
+		"\xEF\xEF\xBC\x8C",
+		"\xEF\xE3\x80\x82",
+		"\xE3\x80\x82\xEF\xBC\x8C",
+		"\xE3\xEF\xBC\x8C\xE3\x80\x82",
+		"\xEF\xBC\x8C\xE3\xEF\xBC\x8C",
+		// Digits and ASCII commas inside a lead's blind spot.
+		"\xE3,\xE3 9\xEF,\xEF1",
+	}
+	// Deterministic pseudo-random strings assembled from fragments: whole
+	// counted characters, their individual UTF-8 bytes, lead/continuation
+	// pairs, and filler. Fragment composition aligns pathological byte
+	// patterns (a lead immediately followed by another fullwidth sequence)
+	// orders of magnitude more often than single-byte sampling does.
+	fragments := []string{
+		"，", "。", "！", "？", ",", ".", "!", "?", "0", "9", "a", " ",
+		"\xE3", "\xEF", "\xBC", "\x80", "\x82", "\x8C", "\x81", "\x9F",
+		"\x85", "\xB0", "\x01",
+		"\xE3\x80", "\xEF\xBC", "\xBC\x8C", "\xE3\xEF", "\xEF\xE3",
+		"\xE3\x80\x82", "\xEF\xBC\x8C", "\xEF\xBC\x81",
+	}
+	rng := rand.New(rand.NewSource(20261209))
+	for range 2000 {
+		var sb strings.Builder
+		for range rng.Intn(10) {
+			sb.WriteString(fragments[rng.Intn(len(fragments))])
+		}
+		fixed = append(fixed, sb.String())
+	}
+
+	for _, text := range fixed {
+		wantComma := strings.Count(text, ",") + strings.Count(text, "，")
+		wantSentence := countSentenceTerminators(text)
+		wantDigit := 0
+		for i := 0; i < len(text); i++ {
+			if text[i] >= '0' && text[i] <= '9' {
+				wantDigit++
+			}
+		}
+		gotComma, gotSentence, gotDigit := countTextSignals(text)
+		if gotComma != wantComma || gotSentence != wantSentence || gotDigit != wantDigit {
+			t.Errorf("countTextSignals(%q) = (%d, %d, %d), want (%d, %d, %d)",
+				text, gotComma, gotSentence, gotDigit, wantComma, wantSentence, wantDigit)
+		}
 	}
 }
 
@@ -1567,7 +1659,7 @@ func TestScoreArticleCandidatesMatchesNaiveLoop(t *testing.T) {
 				return true
 			})
 
-			fast := ds.ScoreArticleCandidates(doc)
+			fast := ds.ScoreArticleCandidates(context.Background(), doc)
 
 			if len(naive) != len(fast) {
 				// Report the differing nodes to make a regression actionable.
@@ -1678,7 +1770,7 @@ func BenchmarkArticleScoring_Fast(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		_ = ds.ScoreArticleCandidates(doc)
+		_ = ds.ScoreArticleCandidates(context.Background(), doc)
 	}
 }
 
@@ -1706,7 +1798,7 @@ func TestFindBestArticleNode(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := parseMetricsDoc(t, tc.markup)
-			best := ds.FindBestArticleNode(doc)
+			best := ds.FindBestArticleNode(context.Background(), doc)
 			if tc.wantNil {
 				if best != nil {
 					t.Fatalf("FindBestArticleNode = <%s>, want nil", best.Data)
@@ -1718,7 +1810,7 @@ func TestFindBestArticleNode(t *testing.T) {
 			}
 
 			// Agree with the map path on the winner, and on the winner's score.
-			cands := ds.ScoreArticleCandidates(doc)
+			cands := ds.ScoreArticleCandidates(context.Background(), doc)
 			maxScore := 0
 			var winners []*html.Node
 			for n, sc := range cands {
@@ -1822,7 +1914,7 @@ func TestFindListingContainer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseHTML: %v", err)
 	}
-	if got := FindListingContainer(doc); got == nil {
+	if got := FindListingContainer(context.Background(), doc); got == nil {
 		t.Fatal("FindListingContainer = nil for a 3-card link-dense feed")
 	}
 }
@@ -1838,7 +1930,7 @@ func TestFindListingContainerRejectsChromeWrapper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseHTML: %v", err)
 	}
-	if got := FindListingContainer(doc); got != nil {
+	if got := FindListingContainer(context.Background(), doc); got != nil {
 		t.Fatalf("FindListingContainer returned a removal-marked wrapper (%v), want nil", got)
 	}
 }
@@ -1853,7 +1945,7 @@ func TestFindListingContainerNeedsThreeArticles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseHTML: %v", err)
 	}
-	if got := FindListingContainer(doc); got != nil {
+	if got := FindListingContainer(context.Background(), doc); got != nil {
 		t.Fatalf("FindListingContainer returned a container for 2 cards, want nil (minimum 3)")
 	}
 }
@@ -2091,6 +2183,135 @@ func BenchmarkFoldAndScoreClassHeavy(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		cc := &candidateCollector{bestScore: -1}
-		s.foldAndScore(parsed, false, cc)
+		s.foldAndScore(context.Background(), parsed, false, cc)
 	}
+}
+
+// ---- Direct guards: degenerate receivers, cancellation, pattern edges ----
+
+// TestScorerDirectGuards drives the scorer's guard branches that the public
+// extraction path only reaches incidentally: nil receivers and configs, nil
+// and cancelled contexts, and pattern-scoring edge inputs. Each guard is a
+// documented no-panic/no-score contract, so it is driven directly.
+func TestScorerDirectGuards(t *testing.T) {
+	t.Parallel()
+
+	parsed := func(t *testing.T, src string) *html.Node {
+		t.Helper()
+		doc, err := html.Parse(strings.NewReader(src))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		return doc
+	}
+
+	t.Run("buildRemoveWordIndex skips empty pattern", func(t *testing.T) {
+		t.Parallel()
+		cfg := DefaultScoringConfig()
+		cfg.RemovePatterns[""] = true
+		index := buildRemoveWordIndex(cfg)
+		for _, bucket := range index {
+			for _, entry := range bucket {
+				if entry == "" {
+					t.Error("empty pattern registered in remove-word index")
+				}
+			}
+		}
+	})
+
+	t.Run("scoreWithMetrics degenerate inputs score 0", func(t *testing.T) {
+		t.Parallel()
+		s := NewDefaultScorer()
+		if got := s.scoreWithMetrics(nil, contentMetrics{}); got != 0 {
+			t.Errorf("nil node score = %d, want 0", got)
+		}
+		doc := parsed(t, `<div class="sidebar"><p>x</p></div>`)
+		var textNode *html.Node
+		WalkNodes(doc, func(n *html.Node) bool {
+			if n.Type == html.TextNode && textNode == nil {
+				textNode = n
+			}
+			return true
+		})
+		if got := s.scoreWithMetrics(textNode, contentMetrics{}); got != 0 {
+			t.Errorf("text-node score = %d, want 0", got)
+		}
+		if got := s.scoreWithMetrics(doc, contentMetrics{}); got != 0 {
+			t.Errorf("document-node score = %d, want 0", got)
+		}
+		// A removal-classed node is never a candidate root. A semantic
+		// <article> stays eligible even with the same class, so the fixture
+		// uses a plain div.
+		var sidebar *html.Node
+		WalkNodes(doc, func(n *html.Node) bool {
+			if n.Type == html.ElementNode && n.Data == "div" && sidebar == nil {
+				sidebar = n
+			}
+			return true
+		})
+		if sidebar == nil {
+			t.Fatal("fixture error: article node not found")
+		}
+		if got := s.scoreWithMetrics(sidebar, contentMetrics{}); got != 0 {
+			t.Errorf("ShouldRemove-classed node score = %d, want 0", got)
+		}
+	})
+
+	t.Run("nil contexts are tolerated", func(t *testing.T) {
+		t.Parallel()
+		s := NewDefaultScorer()
+		doc := parsed(t, `<article><p>prose sentence. Another one.</p></article>`)
+		if got := s.ScoreArticleCandidates(nil, doc); len(got) == 0 { //nolint:staticcheck // deliberately nil
+			t.Error("ScoreArticleCandidates(nil ctx) returned no candidates")
+		}
+		if got := s.FindBestArticleNode(nil, doc); got == nil { //nolint:staticcheck // deliberately nil
+			t.Error("FindBestArticleNode(nil ctx) = nil, want a node")
+		}
+	})
+
+	t.Run("foldAndScore nil node and cancelled context", func(t *testing.T) {
+		t.Parallel()
+		s := NewDefaultScorer()
+		if m := s.foldAndScore(context.Background(), nil, false, &candidateCollector{}); m != (contentMetrics{}) {
+			t.Errorf("nil-node metrics = %+v, want zero", m)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		doc := parsed(t, `<article><p>x</p></article>`)
+		if m := s.foldAndScore(ctx, doc, false, &candidateCollector{}); m != (contentMetrics{}) {
+			t.Errorf("cancelled-ctx metrics = %+v, want zero", m)
+		}
+	})
+
+	t.Run("ShouldRemove degenerate receivers", func(t *testing.T) {
+		t.Parallel()
+		var nilScorer *DefaultScorer
+		if nilScorer.ShouldRemove(nil) {
+			t.Error("nil scorer ShouldRemove(nil) = true, want false")
+		}
+		if (&DefaultScorer{}).ShouldRemove(nil) {
+			t.Error("nil-config ShouldRemove(nil) = true, want false")
+		}
+		if IsPrimaryContentContainer(nil) {
+			t.Error("IsPrimaryContentContainer(nil) = true, want false")
+		}
+	})
+
+	t.Run("calculatePatternScore edges", func(t *testing.T) {
+		t.Parallel()
+		s := NewDefaultScorer()
+		if got := s.calculatePatternScore(""); got != 0 {
+			t.Errorf("empty value score = %d, want 0", got)
+		}
+		// The byte fold populates the present-char index for upper-case
+		// values, but hasWordBoundary matches case-sensitively — so an
+		// upper-case class value probes the pattern bucket yet scores 0.
+		// Pinned here: changing the fold must not silently re-enable it.
+		if got := s.calculatePatternScore("CONTENT"); got != 0 {
+			t.Errorf("upper-case value score = %d, want 0 (boundary match is case-sensitive)", got)
+		}
+		if got := s.calculatePatternScore("content"); got == 0 {
+			t.Error("lower-case pattern value scored 0, want non-zero")
+		}
+	})
 }

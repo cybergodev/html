@@ -1,7 +1,7 @@
-// metadata.go collects structured metadata (JSON-LD, OpenGraph, standard
-// <meta>, canonical link) from a parsed document. It must run BEFORE
-// SanitizeDOM: the sanitizer strips <script> elements, which carry the JSON-LD
-// payloads, and this pass is the only consumer that needs them.
+// metadata.go collects structured metadata (JSON-LD, OpenGraph, standard <meta>,
+// canonical link) from a parsed document. It must run BEFORE SanitizeDOM:
+// the sanitizer strips <script> elements, which carry the JSON-LD payloads,
+// and this pass is the only consumer that needs them.
 
 package internal
 
@@ -12,42 +12,35 @@ import (
 	"golang.org/x/net/html"
 )
 
-// maxJSONLDScriptBytes caps how much of a single ld+json script block is
-// parsed. Metadata blocks are a few KB; a block larger than this is treated
-// as unparsable rather than paying a full JSON decode on hostile input (the
-// input size is already bounded by Config.MaxInputSize, this keeps the
-// per-block parse cost bounded too).
+// maxJSONLDScriptBytes caps how much of a single ld+json script block is parsed.
+// Metadata blocks are a few KB;
+// a block larger than this is treated as unparsable rather than paying a full JSON decode on hostile input (the input size is already bounded by Config.MaxInputSize, this keeps the per-block parse cost bounded too).
 const maxJSONLDScriptBytes = 1 << 20
 
-// Metadata holds the structured-metadata values a document declares, with
-// source priorities resolved. Empty fields mean the document declares no such
-// value. PublishedTime stays a raw ISO-8601 string; the caller owns parsing
-// because producers emit a wide range of layouts.
+// Metadata holds the structured-metadata values a document declares,
+// with source priorities resolved. Empty fields mean the document declares no such value.
+// PublishedTime stays a raw ISO-8601 string;
+// the caller owns parsing because producers emit a wide range of layouts.
 type Metadata struct {
 	// Title is the metadata title: the article-typed JSON-LD headline over
 	// og:title (a WebPage/WebSite node's name is the last resort — it names
-	// the site, not the page). It is usually already free of site-name
-	// suffixes.
+	// the site, not the page). It is usually already free of site-name suffixes.
 	Title string
-	// Author is from JSON-LD author (string, {name}, or an array of either)
-	// over <meta name="author">.
+	// Author is from JSON-LD author (string, {name}, or an array of either) over <meta name="author">.
 	Author string
-	// PublishedTime is from article:published_time over JSON-LD
-	// datePublished, raw ISO-8601.
+	// PublishedTime is from article:published_time over JSON-LD datePublished, raw ISO-8601.
 	PublishedTime string
-	// Description is from og:description over JSON-LD description over
-	// <meta name="description">.
+	// Description is from og:description over JSON-LD description over <meta name="description">.
 	Description string
-	// SiteName is from og:site_name over the JSON-LD publisher name (or the
-	// name of a separate Organization/WebSite graph node).
+	// SiteName is from og:site_name over the JSON-LD publisher name (or the name of a separate Organization/WebSite graph node).
 	SiteName string
 	// CanonicalURL is from <link rel="canonical"> over og:url.
 	CanonicalURL string
 }
 
-// rawMetadata holds every source value before priority resolution. Each field
-// is first-wins: the first matching element in document order wins, matching
-// how consumers read duplicated og:/meta tags.
+// rawMetadata holds every source value before priority resolution. Each field is first-wins:
+// the first matching element in document order wins,
+// matching how consumers read duplicated og:/meta tags.
 type rawMetadata struct {
 	ogTitle          string
 	ogDescription    string
@@ -58,8 +51,8 @@ type rawMetadata struct {
 	metaAuthor       string
 	canonicalLink    string
 
-	// ld fields, filled by applyJSONLD with the same two-pass priority
-	// (article-typed blocks first, then any block for remaining gaps).
+	// ld fields, filled by applyJSONLD with the same two-pass priority (article-typed blocks first,
+	// then any block for remaining gaps).
 	ldHeadline    string
 	ldName        string
 	ldAuthor      string
@@ -68,9 +61,8 @@ type rawMetadata struct {
 	ldSiteName    string
 }
 
-// CollectMetadata walks doc once and returns the resolved metadata. It never
-// fails: malformed JSON-LD blocks and missing elements simply leave fields
-// empty.
+// CollectMetadata walks doc once and returns the resolved metadata. It never fails:
+// malformed JSON-LD blocks and missing elements simply leave fields empty.
 func CollectMetadata(doc *html.Node) Metadata {
 	if doc == nil {
 		return Metadata{}
@@ -95,11 +87,10 @@ func CollectMetadata(doc *html.Node) Metadata {
 			if content == "" {
 				return true
 			}
-			// og:*/article:* come via property=; classic tags via name=. The
-			// canonical-related matches go through the shared isMetaProperty
-			// predicates because links.go's base-URL inference must agree with
-			// this walk — the two copies of the match drifted apart once
-			// already (case-sensitive vs EqualFold, opposite source priority).
+			// og:*/article:* come via property=; classic tags via name=.
+			// The canonical-related matches go through the shared isMetaProperty predicates,
+			// because links.go's base-URL inference must agree with this walk:
+			// the two copies of the match drifted apart once already (case-sensitive vs EqualFold, opposite source priority).
 			switch prop := attrVal(n, "property"); {
 			case isMetaProperty(prop, "og:title"):
 				setFirst(&raw.ogTitle, content)
@@ -131,8 +122,8 @@ func CollectMetadata(doc *html.Node) Metadata {
 	return raw.resolve()
 }
 
-// attrVal returns the value of the first attribute named key (case-sensitive
-// match on the key, matching how the parser reports well-formed markup).
+// attrVal returns the value of the first attribute named key (case-sensitive match on the key,
+// matching how the parser reports well-formed markup).
 func attrVal(n *html.Node, key string) string {
 	for _, attr := range n.Attr {
 		if attr.Key == key {
@@ -142,35 +133,26 @@ func attrVal(n *html.Node, key string) string {
 	return ""
 }
 
-// isMetaProperty reports whether a property/rel attribute value names the
-// given declaration, ASCII-case-insensitively with surrounding whitespace
-// tolerated — the attribute-value normalization the HTML spec leaves to
-// consumers. It is spelled once so CollectMetadata and the root package's
-// base-URL inference cannot drift apart again (their previous copies
-// disagreed on case sensitivity and source priority).
+// isMetaProperty reports whether a property/rel attribute value names the given declaration,
+// ASCII-case-insensitively with surrounding whitespace tolerated — the attribute-value normalization the HTML spec leaves to consumers. It is spelled once so CollectMetadata and the root package's base-URL inference cannot drift apart again (their previous copies disagreed on case sensitivity and source priority).
 func isMetaProperty(val, name string) bool {
 	return strings.EqualFold(strings.TrimSpace(val), name)
 }
 
 // IsOgURLProperty reports whether the meta property attribute denotes og:url.
-// Exported because links.go's base-URL inference shares this match — and the
-// canonical source ladder it belongs to — with CollectMetadata.
+// Exported because links.go's base-URL inference shares this match — and the canonical source ladder it belongs to — with CollectMetadata.
 func IsOgURLProperty(val string) bool { return isMetaProperty(val, "og:url") }
 
-// IsCanonicalProperty reports whether the meta property attribute denotes the
-// nonstandard property="canonical" declaration. Exported for links.go's
-// base-URL inference only: CollectMetadata deliberately does not treat it as
-// a CanonicalURL source (the resolve ladder is link rel=canonical > og:url).
+// IsCanonicalProperty reports whether the meta property attribute denotes the nonstandard property="canonical" declaration. Exported for links.go's base-URL inference only: CollectMetadata deliberately does not treat it as a CanonicalURL source (the resolve ladder is link rel=canonical > og:url).
 func IsCanonicalProperty(val string) bool { return isMetaProperty(val, "canonical") }
 
-// IsCanonicalRel reports whether the link rel attribute denotes
-// rel="canonical". Exported because links.go's base-URL inference shares this
-// match with CollectMetadata.
+// IsCanonicalRel reports whether the link rel attribute denotes rel="canonical".
+// Exported because links.go's base-URL inference shares this match with CollectMetadata.
 func IsCanonicalRel(val string) bool { return isMetaProperty(val, "canonical") }
 
-// scriptText concatenates the text children of a script element, reading at
-// most limit bytes. Parsers put script bodies in a single text node; the loop
-// keeps odd multi-node shapes working too.
+// scriptText concatenates the text children of a script element, reading at most limit bytes.
+// Parsers put script bodies in a single text node;
+// the loop keeps odd multi-node shapes working too.
 func scriptText(n *html.Node, limit int) string {
 	var b strings.Builder
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
@@ -193,8 +175,8 @@ func setFirst(dst *string, value string) {
 	}
 }
 
-// ldNode is the subset of schema.org fields this pass consumes. Unknown
-// fields are ignored by encoding/json.
+// ldNode is the subset of schema.org fields this pass consumes.
+// Unknown fields are ignored by encoding/json.
 type ldNode struct {
 	Type          string          `json:"@type"`
 	Headline      string          `json:"headline"`
@@ -210,9 +192,7 @@ type ldPublisher struct {
 	Name string `json:"name"`
 }
 
-// articleTypes are the schema.org types whose headline/author/datePublished
-// describe an article rather than the page or site; a block of one of these
-// types wins over a WebPage/WebSite block for the article-scoped fields.
+// articleTypes are the schema.org types whose headline/author/datePublished describe an article rather than the page or site; a block of one of these types wins over a WebPage/WebSite block for the article-scoped fields.
 var articleTypes = map[string]bool{
 	"article":            true,
 	"newsarticle":        true,
@@ -224,11 +204,11 @@ var articleTypes = map[string]bool{
 	"liveblogposting":    true,
 }
 
-// applyJSONLD parses the collected ld+json blocks into raw. Each block may be
-// a single object, an array of objects, or an object with an embedded @graph
-// array; all shapes are flattened. Two passes give article-typed nodes
-// priority for the article-scoped fields, then any node fills the remaining
-// gaps (WebPage name as a headline fallback, top-level Organization publisher).
+// applyJSONLD parses the collected ld+json blocks into raw. Each block may be a single object,
+// an array of objects, or an object with an embedded @graph array; all shapes are flattened.
+// Two passes give article-typed nodes priority for the article-scoped fields,
+// then any node fills the remaining gaps (WebPage name as a headline fallback,
+// top-level Organization publisher).
 func applyJSONLD(raw *rawMetadata, blocks []string) {
 	var nodes []ldNode
 	for _, block := range blocks {
@@ -247,8 +227,8 @@ func applyJSONLD(raw *rawMetadata, blocks []string) {
 	}
 }
 
-// parseLDBlock decodes one ld+json block into the flattened node list, or
-// returns nil for empty or malformed JSON.
+// parseLDBlock decodes one ld+json block into the flattened node list,
+// or returns nil for empty or malformed JSON.
 func parseLDBlock(block string) []ldNode {
 	trimmed := strings.TrimSpace(block)
 	if trimmed == "" {
@@ -276,10 +256,10 @@ func parseLDBlock(block string) []ldNode {
 	return flat
 }
 
-// fillFromLDNode fills raw's ld fields from node, first-wins. A node without
-// a headline falls back to its name only in the non-article pass: a WebPage's
-// name is the page title, but an article block's name is often the CMS
-// internal name, not the headline.
+// fillFromLDNode fills raw's ld fields from node, first-wins.
+// A node without a headline falls back to its name only in the non-article pass:
+// a WebPage's name is the page title,
+// but an article block's name is often the CMS internal name, not the headline.
 func fillFromLDNode(raw *rawMetadata, node ldNode, fromArticle bool) {
 	if headline := strings.TrimSpace(node.Headline); headline != "" {
 		setFirst(&raw.ldHeadline, headline)
@@ -290,9 +270,7 @@ func fillFromLDNode(raw *rawMetadata, node ldNode, fromArticle bool) {
 	setFirst(&raw.ldPublished, strings.TrimSpace(node.DatePublished))
 	setFirst(&raw.ldDescription, strings.TrimSpace(node.Description))
 	setFirst(&raw.ldSiteName, strings.TrimSpace(node.Publisher.Name))
-	// A separate Organization/WebSite node in the graph is the site-name
-	// source when the article references its publisher only by @id (which
-	// this pass does not resolve).
+	// A separate Organization/WebSite node in the graph is the site-name source when the article references its publisher only by @id (which this pass does not resolve).
 	if !fromArticle {
 		switch strings.ToLower(node.Type) {
 		case "organization", "website":
@@ -301,10 +279,10 @@ func fillFromLDNode(raw *rawMetadata, node ldNode, fromArticle bool) {
 	}
 }
 
-// authorFromJSON extracts a display-ready author from the schema.org author
-// property, whose value may be a plain string, an object with a name field
-// ({"@type":"Person","name":"Jane"}), or an array mixing both. Returns "" for
-// anything else.
+// authorFromJSON extracts a display-ready author from the schema.org author property,
+// whose value may be a plain string,
+// an object with a name field ({"@type":"Person","name":"Jane"}), or an array mixing both.
+// Returns "" for anything else.
 func authorFromJSON(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""
@@ -332,14 +310,12 @@ func authorFromJSON(raw json.RawMessage) string {
 	return ""
 }
 
-// resolve folds the raw source values into the final Metadata with the
-// documented source priorities.
+// resolve folds the raw source values into the final Metadata with the documented source priorities.
 func (raw *rawMetadata) resolve() Metadata {
 	var m Metadata
 
-	// Title: the article-typed JSON-LD headline first, then og:title, and the
-	// non-article ldName (a WebPage/WebSite node's name) only as a last
-	// resort — that name is usually the SITE's name, not the page's title,
+	// Title: the article-typed JSON-LD headline first, then og:title,
+	// and the non-article ldName (a WebPage/WebSite node's name) only as a last resort — that name is usually the SITE's name, not the page's title,
 	// so it must not beat the page-scoped og:title.
 	if raw.ldHeadline != "" {
 		m.Title = raw.ldHeadline

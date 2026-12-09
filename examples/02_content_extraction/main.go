@@ -1,3 +1,4 @@
+// Package main demonstrates content extraction across output-format configurations and presets.
 package main
 
 import (
@@ -43,10 +44,10 @@ func main() {
 	fmt.Println("1. Preset Configurations")
 	fmt.Println("-----------------------")
 
-	// Extract the same document under each preset so the differences show in
-	// one place: TextOnly drops every media field, MarkdownConfig renders
-	// images/links inline as markdown (longer Text), DefaultConfig keeps all
-	// media and leaves the text plain.
+	// Extract the same document under each preset so the differences show in one place:
+	// TextOnly drops every media field,
+	// MarkdownConfig renders images/links inline as markdown (longer Text),
+	// DefaultConfig keeps all media and leaves the text plain.
 	presets := []struct {
 		label string
 		cfg   html.Config
@@ -77,8 +78,7 @@ func main() {
 	fmt.Println("2. Custom Configuration")
 	fmt.Println("-----------------------")
 
-	// Start from preset, modify as needed (PreserveImages/PreserveLinks
-	// already default to true)
+	// Start from preset, modify as needed (PreserveImages/PreserveLinks already default to true)
 	cfg := html.DefaultConfig()
 	cfg.PreserveVideos = false
 	cfg.PreserveAudios = false
@@ -123,8 +123,8 @@ func main() {
 	fmt.Println("4. Table Format Options")
 	fmt.Println("-----------------------")
 
-	// A table-only fixture keeps the rendering comparison free of unrelated
-	// image/link noise. Markdown (default) is compact; html preserves the tags.
+	// A table-only fixture keeps the rendering comparison free of unrelated image/link noise.
+	// Markdown (default) is compact; html preserves the tags.
 	tableHTML := "<table><tr><th>Lang</th><th>Year</th></tr><tr><td>Go</td><td>2009</td></tr></table>"
 	for _, format := range []string{html.FormatMarkdown, html.FormatHTML} {
 		cfg := html.DefaultConfig()
@@ -152,8 +152,8 @@ func main() {
 	}
 
 	// Pretty-print without a lossy unmarshal/remarshal round-trip:
-	// json.Indent reformats the bytes in place, preserving key order and
-	// numeric precision exactly as the library produced them.
+	// json.Indent reformats the bytes in place,
+	// preserving key order and numeric precision exactly as the library produced them.
 	var prettyBuf bytes.Buffer
 	if err := json.Indent(&prettyBuf, jsonBytes, "", "  "); err != nil {
 		log.Fatal(err)
@@ -199,9 +199,7 @@ func main() {
 	fmt.Println("    cfg.Encoding = \"windows-1252\"")
 	fmt.Println("  See 11_encoding for runnable encoding demos.")
 
-	// ============================================================
-	// Summary
-	// ============================================================
+	// ============================================================ Summary ============================================================
 	fmt.Println("\n=== Quick Reference ===")
 	fmt.Println()
 	fmt.Println("Preset configs (recommended):")

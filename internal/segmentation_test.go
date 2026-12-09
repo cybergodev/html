@@ -326,3 +326,94 @@ func TestSegmentPageDeepWrapperChain(t *testing.T) {
 		t.Fatalf("deep chain: main content not classified; kinds = %v", kindsOf(specs))
 	}
 }
+
+// ---- Direct guards: degenerate documents and landmark edges ----
+
+// TestSegmentationDirectGuards drives SegmentPage and the landmark index
+// across the degenerate inputs the page-shaped public path cannot produce:
+// a document with no <body>, a page yielding no sections, the complementary
+// landmark mapping, and the nil/short-circuit guards of the ancestor index.
+func TestSegmentationDirectGuards(t *testing.T) {
+	t.Parallel()
+
+	parsed := func(t *testing.T, src string) *html.Node {
+		t.Helper()
+		doc, err := html.Parse(strings.NewReader(src))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		return doc
+	}
+
+	t.Run("document without body falls back to the document node", func(t *testing.T) {
+		t.Parallel()
+		// A hand-built element root has no <body>; SegmentPage must treat the
+		// root itself as the search container instead of panicking. With no
+		// landmarks below it the result is legitimately empty — the contract
+		// under test is the root fallback, not section discovery.
+		root := &html.Node{Type: html.ElementNode, Data: "div"}
+		root.AppendChild(&html.Node{Type: html.TextNode, Data: "orphan prose enough to segment"})
+		if specs := SegmentPage(root, nil); specs != nil {
+			t.Errorf("SegmentPage(root without body) specs = %+v, want nil", specs)
+		}
+	})
+
+	t.Run("empty page yields no sections", func(t *testing.T) {
+		t.Parallel()
+		if specs := SegmentPage(parsed(t, `<html><head><title>t</title></head><body></body></html>`), nil); specs != nil {
+			t.Errorf("empty page specs = %+v, want nil", specs)
+		}
+	})
+
+	t.Run("complementary landmark maps to aside section", func(t *testing.T) {
+		t.Parallel()
+		specs := SegmentPage(parsed(t, `<body><aside>links</aside><main><p>body prose</p></main></body>`), nil)
+		sawAside := false
+		for _, sp := range specs {
+			if sp.Kind == SectionAside {
+				sawAside = true
+			}
+		}
+		if !sawAside {
+			t.Errorf("no aside section in %+v", specs)
+		}
+	})
+
+	t.Run("page without main classifies residual as main", func(t *testing.T) {
+		t.Parallel()
+		specs := SegmentPage(parsed(t, `<body><article><p>the only content on this page</p></article></body>`), nil)
+		sawMain := false
+		for _, sp := range specs {
+			if sp.Kind == SectionMain {
+				sawMain = true
+			}
+		}
+		if !sawMain {
+			t.Errorf("no main section in %+v (want the no-main residual rule)", specs)
+		}
+	})
+
+	t.Run("landmark index nil and short-circuit guards", func(t *testing.T) {
+		t.Parallel()
+		idx := newLandmarkIndex()
+		if idx.containsLandmark(nil) {
+			t.Error("containsLandmark(nil) = true, want false")
+		}
+		// Two landmarks under one ancestor: the second markAncestors walk
+		// must take the already-marked short-circuit.
+		doc := parsed(t, `<body><div><nav>n</nav><aside>a</aside></div></body>`)
+		var wrapper *html.Node
+		walkAll(doc, func(n *html.Node) {
+			if n.Type == html.ElementNode && n.Data == "div" && wrapper == nil {
+				wrapper = n
+			}
+		})
+		idx2 := newLandmarkIndex()
+		if !idx2.containsLandmark(wrapper) {
+			t.Error("wrapper of two landmarks reported landmark-free")
+		}
+		if !idx2.containsLandmark(wrapper) {
+			t.Error("second containsLandmark query lost the cached verdict")
+		}
+	})
+}

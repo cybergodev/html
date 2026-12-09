@@ -1,3 +1,4 @@
+// Package main demonstrates metadata extraction quality (authors, published times, canonical URLs).
 package main
 
 import (
@@ -9,12 +10,9 @@ import (
 )
 
 // This example demonstrates structured-metadata extraction (JSON-LD,
-// OpenGraph, classic <meta>, rel=canonical) and the extraction-quality
-// signals Result.Confidence and Result.ExtractionMethod.
+// OpenGraph, classic <meta>, rel=canonical) and the extraction-quality signals Result.Confidence and Result.ExtractionMethod.
 //
-// Metadata collection is on by default (Config.ExtractMetadata) and also
-// upgrades the Title priority: a JSON-LD headline or og:title outranks the
-// <title> tag.
+// Metadata collection is on by default (Config.ExtractMetadata) and also upgrades the Title priority: a JSON-LD headline or og:title outranks the <title> tag.
 func main() {
 	fmt.Println("=== Metadata & Quality Signals ===")
 	fmt.Println()
@@ -31,8 +29,8 @@ func main() {
 	fmt.Println("1. JSON-LD (schema.org)")
 	fmt.Println("-----------------------")
 
-	// The JSON-LD block populates every metadata field, and its headline
-	// outranks both the <title> tag and the DOM <h1>.
+	// The JSON-LD block populates every metadata field,
+	// and its headline outranks both the <title> tag and the DOM <h1>.
 	jsonldHTML := `<html><head>
 <title>Legacy Title Tag - Example News</title>
 <script type="application/ld+json">
@@ -90,9 +88,8 @@ func main() {
 	fmt.Println("3. Turning Metadata Off")
 	fmt.Println("-----------------------")
 
-	// ExtractMetadata=false skips collection entirely: the metadata fields
-	// stay empty and Title falls back to the <title> tag (the trailing
-	// " - Site" suffix is still stripped).
+	// ExtractMetadata=false skips collection entirely:
+	// the metadata fields stay empty and Title falls back to the <title> tag (the trailing " - Site" suffix is still stripped).
 	noMetaCfg := html.DefaultConfig()
 	noMetaCfg.ExtractMetadata = false
 	noMetaResult, err := html.Extract([]byte(jsonldHTML), noMetaCfg)
@@ -109,10 +106,10 @@ func main() {
 	fmt.Println("4. Quality Signals")
 	fmt.Println("-----------------")
 
-	// Confidence is a coarse triage signal in [0, 1] — route anything below
-	// 1.0 to review or a fallback strategy; it is not a probability.
-	// ExtractionMethod reports where Text came from: "article" (main-content
-	// node), "listing" (a card feed), or "body" (full-body fallback).
+	// Confidence is a coarse triage signal in [0, 1]; it is not a probability.
+	// Route anything below 1.0 to review or to a fallback strategy.
+	// ExtractionMethod reports where Text came from: "article" (main-content node),
+	// "listing" (a card feed), or "body" (full-body fallback).
 	fixtures := []struct {
 		label string
 		page  string
@@ -144,9 +141,7 @@ func main() {
 		fmt.Printf("                %s\n", f.note)
 	}
 
-	// ============================================================
-	// Summary
-	// ============================================================
+	// ============================================================ Summary ============================================================
 	fmt.Println("\n=== Quick Reference ===")
 	fmt.Println("Metadata priority, per field:")
 	fmt.Println("  Title:         JSON-LD headline > og:title > <title>")
@@ -164,16 +159,15 @@ func main() {
 	fmt.Println("  Config.ExtractMetadata=false disables collection")
 }
 
-// articleBody is filler prose long enough (>= 200 chars) for an article-node
-// extraction to reach the top confidence tier.
+// articleBody is filler prose long enough (>= 200 chars) for an article-node extraction to reach the top confidence tier.
 const articleBody = "Go's concurrency model is built around goroutines and channels. " +
 	"Goroutines are lightweight threads managed by the Go runtime, and channels " +
 	"are typed pipes for safe communication between them. Together they make " +
 	"concurrent designs explicit: data flows through channels, ownership stays " +
 	"clear, and data races become hard to write by accident."
 
-// listingHTML is a card-feed page: link-dense sibling <article> cards dominate
-// the body, so the page is recognized as a listing rather than one article.
+// listingHTML is a card-feed page: link-dense sibling <article> cards dominate the body,
+// so the page is recognized as a listing rather than one article.
 const listingHTML = `<html><head><title>Tech News - Example Wire</title></head><body>
 <nav><a href="/">Home</a> <a href="/tech">Tech</a></nav>
 <div class="feed">
