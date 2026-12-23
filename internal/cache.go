@@ -6,13 +6,21 @@ package internal
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 )
 
-// DefaultCacheCleanupInterval is the default interval between background sweeps of expired cache entries.
 const (
+	// DefaultCacheCleanupInterval is the default interval between background sweeps of expired cache entries.
 	DefaultCacheCleanupInterval = 5 * time.Minute
+
+	// minCacheCleanupInterval floors a positive-but-absurd CacheCleanup value: a 1ns
+	// interval would tick continuously, each pass taking the cache mutex and walking
+	// every entry — a permanent goroutine/CPU burn on a long-lived processor.
+	// 100ms is 10 sweeps/sec (each ~µs on the bounded cache) — far below any meaningful
+	// sweep cadence and far above busy-loop territory.
+	minCacheCleanupInterval = 100 * time.Millisecond
 )
 
 // Cache is a generic, thread-safe LRU cache with optional TTL support.
@@ -165,12 +173,13 @@ func (c *Cache[K]) Set(key K, value any) {
 	var size int
 	if c.maxBytes > 0 && c.sizeFunc != nil {
 		size = c.sizeFunc(value)
-		if size < 0 {
-			// A misbehaving sizeFunc must not corrupt the ledger: clamping keeps
-			// totalBytes monotone so the eviction loop keeps firing.
-			size = 0
-		}
-		if size > int(c.maxBytes) {
+		// A misbehaving sizeFunc must not corrupt the ledger: clamping to 0 keeps
+		// totalBytes monotone so the eviction loop keeps firing.
+		size = max(size, 0)
+		// Compare in int64: on 32-bit builds int(c.maxBytes) wraps for budgets above
+		// 2^31-1 (legal per Config's 1GiB cap), making every Set a silent no-op and
+		// disabling the byte-budget cache entirely.
+		if int64(size) > c.maxBytes {
 			return
 		}
 	}
@@ -188,7 +197,7 @@ func (c *Cache[K]) Set(key K, value any) {
 			entry.size = size
 		}
 		if c.ttl > 0 {
-			entry.expiresAt = now + c.ttl.Nanoseconds()
+			entry.expiresAt = expiresAtFrom(now, c.ttl)
 		}
 		c.moveToFront(entry)
 		return
@@ -214,7 +223,7 @@ func (c *Cache[K]) Set(key K, value any) {
 		size:      size,
 	}
 	if c.ttl > 0 {
-		entry.expiresAt = now + c.ttl.Nanoseconds()
+		entry.expiresAt = expiresAtFrom(now, c.ttl)
 	}
 
 	// Add to front of list and map
@@ -235,6 +244,19 @@ func (c *Cache[K]) moveToFront(entry *cacheEntry[K]) {
 	entry.next.prev = entry.prev
 	// Add to front
 	c.addToFront(entry)
+}
+
+// expiresAtFrom computes an entry's absolute expiry from now and ttl with an overflow
+// guard: now + ttl.Nanoseconds() wraps negative for ttl beyond ~236 years, and isExpired
+// treats a negative expiresAt as never-expiring — silently immortal entries that defeat
+// both the lazy Get probe and the sweeper. Memory stays bounded by the entry/byte budgets,
+// so this is a TTL-policy fix, not a leak fix.
+func expiresAtFrom(now int64, ttl time.Duration) int64 {
+	d := ttl.Nanoseconds()
+	if d > math.MaxInt64-now {
+		return math.MaxInt64
+	}
+	return now + d
 }
 
 // addToFront adds an entry right after head (most recently used position)
@@ -343,7 +365,11 @@ func (c *Cache[K]) StartCleanup(interval time.Duration) context.CancelFunc {
 }
 
 // startCleanupLocked starts the cleanup goroutine; c.cleanupMu must be held.
-// The interval is clamped here so every public entry point shares one policy.
+// The interval is clamped here so every public entry point shares one policy:
+// non-positive intervals map to the default, and a positive interval smaller than
+// minCacheCleanupInterval is floored — Config.Validate rejects only negatives, so
+// CacheCleanup = 1ns would otherwise tick continuously, each pass taking the cache
+// mutex and walking every entry: a permanent goroutine/CPU burn on a long-lived processor.
 //
 // cleanupMu is held across the Once.Do as well,
 // so a concurrent StopCleanup cannot interleave with the goroutine bookkeeping here.
@@ -351,6 +377,8 @@ func (c *Cache[K]) StartCleanup(interval time.Duration) context.CancelFunc {
 func (c *Cache[K]) startCleanupLocked(interval time.Duration) context.CancelFunc {
 	if interval <= 0 {
 		interval = DefaultCacheCleanupInterval
+	} else if interval < minCacheCleanupInterval {
+		interval = minCacheCleanupInterval
 	}
 
 	c.cleanupOnce.Do(func() {

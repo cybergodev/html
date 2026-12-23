@@ -100,8 +100,9 @@ func putPooledProcessor(p *Processor) {
 		return
 	}
 	p.ResetStatistics()
-	// Sink writes are synchronous, so by the time the previous user's Extract returned,
-	// every audit entry was already handed to its sink.
+	// Sink writes are synchronous, so a synchronous Extract return hands every audit entry to its sink before returning.
+	// A TIMED-OUT extraction is the exception: its straggler goroutine can still record entries after the deadline returned to the caller (see the runWithTimeout contract in extract.go).
+	// That is unobservable today only because the pooled config keeps audit disabled — poolCfg must stay that way if this reset-before-Put sequence is kept, and a straggler-visible counter must not be added to a pooled processor.
 	// Wait() is a no-op safety hook kept here to mark the "audit work for this use is done" point before clearing entries and returning the processor to the pool.
 	if p.audit != nil {
 		p.audit.Wait()

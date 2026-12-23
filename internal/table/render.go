@@ -59,6 +59,19 @@ func applyRowspanGrid(tableData [][]CellData, maxCols int) [][]CellData {
 		return tableData
 	}
 
+	// Absurd-shape guard: the rebuild allocates numRows × maxCols scratch (the
+	// flat occupied/fillText grids and one padded row per row). maxCols is
+	// clamped, but a 1-column table with millions of rows (each carrying a
+	// rowspan) would still build a million-row grid — tens of MB of scratch per
+	// table from a small input. Above maxGridCells rows the rebuild is skipped
+	// and rows render as extracted: spanned cells stop repeating into later rows
+	// (the pre-rowspan-grid rendering), the same degradation huge tables already
+	// had, and calculateMaxColumns skips its replay under the identical gate so
+	// the width estimate cannot disagree with the skipped rebuild.
+	if len(tableData) > maxGridCells {
+		return tableData
+	}
+
 	numRows := len(tableData)
 	// Flatten the two scratch grids into single 1-D buffers of length numRows*maxCols,
 	// indexed [r*maxCols+c]: occupied marks a column already taken by a rowspan from an earlier row;
@@ -110,6 +123,8 @@ func applyRowspanGrid(tableData [][]CellData, maxCols int) [][]CellData {
 
 // spannedFill builds a Markdown cell that repeats a rowspan origin's text in a spanned row.
 // Alignment is left at AlignDefault so the cell does not participate in the column's majority-alignment vote — the originating cell already votes once from its own row, and letting every spanned copy vote would over-weight that alignment by the rowspan count.
+// The fill is marked IsSpannedFill so boundSpannedFills can collapse repetitions
+// of a large origin without touching real cells or padding.
 func spannedFill(text string) CellData {
 	if text == "" {
 		text = " "
@@ -120,6 +135,56 @@ func spannedFill(text string) CellData {
 		Colspan:         1,
 		Rowspan:         1,
 		OriginalColspan: 1,
+		IsSpannedFill:   true,
+	}
+}
+
+// Spanned-fill bounds. A rowspan fill repeats its ORIGIN cell's full text in
+// every spanned row, and the grid budget counts CELLS (~5 bytes each by its
+// rationale), so a large origin cell multiplied across the rowspan cap was an
+// output amplifier: a 58KB input with a 40KB origin cell over 999 spanned rows
+// rendered ~40MB (≈689×, scaling to ~1000× — tens of GB from a legal 50MB
+// document). Two bounds close it:
+//
+//   - maxSpannedFillBytes caps ONE fill: an origin larger than this renders its
+//     fills as the "^" continuation marker (the Pandoc rowspan convention) in
+//     every spanned row.
+//   - maxSpannedFillBudgetBytes caps the table's TOTAL fill bytes: once spent,
+//     further fills render as the marker, so many mid-size fills cannot
+//     re-amplify.
+//
+// Tables whose combined repeated fill content stays under both bounds — every
+// realistic rowspan table (category/merged-header columns repeating short
+// values) — render byte-identically. The HTML path is unaffected: it emits the
+// rowspan attribute and never repeats cell text.
+const (
+	maxSpannedFillBytes       = 200
+	maxSpannedFillBudgetBytes = 64 * 1024
+)
+
+// spannedFillMarker replaces fills beyond the bounds. One byte, meaningful in
+// the Pandoc convention, and impossible to amplify.
+const spannedFillMarker = "^"
+
+// boundSpannedFills collapses spanned-fill cells whose text exceeds the
+// per-fill cap, or once the table's cumulative fill budget is spent, to
+// spannedFillMarker. It runs on the grid AFTER applyRowspanGrid/padTableColumns
+// and BEFORE rendering, so the renderer needs no fill-awareness and the budget
+// is one linear pass over the (already bounded) grid.
+func boundSpannedFills(tableData [][]CellData) {
+	budget := maxSpannedFillBudgetBytes
+	for r := range tableData {
+		row := tableData[r]
+		for c := range row {
+			if !row[c].IsSpannedFill {
+				continue
+			}
+			if len(row[c].Text) > maxSpannedFillBytes || budget <= 0 {
+				row[c].Text = spannedFillMarker
+				continue
+			}
+			budget -= len(row[c].Text)
+		}
 	}
 }
 
@@ -132,8 +197,17 @@ func spannedFill(text string) CellData {
 // colspan is already expanded into separate one-column entries by the inline expansion in extractTableData, so each cell occupies exactly one column here.
 // maxGridCells bounds the rendering grid (numRows x maxCols) the Markdown renderer allocates:
 // padTableColumns, applyRowspanGrid, and the per-column slices all size off that product,
-// and maxCols can be dominated by synthetic colspan expansion — a 1000-column row against tens of thousands of rows would otherwise allocate gigabytes from a small document. 2^20 cells is over an order of magnitude above the largest realistic HTML table.
-const maxGridCells = 1 << 20
+// and maxCols can be dominated by synthetic colspan expansion — a 1000-column row against tens of thousands of rows would otherwise allocate gigabytes from a small document. 2^18 cells is one to two orders of magnitude above the largest realistic HTML table (a 1000-row × 256-column spreadsheet lands exactly on it); the tighter bound matters because the per-table budget multiplies across the many tables a hostile document can carry, and every padded cell is also re-emitted into the output text (~5 bytes each), so the grid bound is an OUTPUT-amplification bound as much as a memory one.
+const maxGridCells = 1 << 18
+
+// maxTableColumns caps the rendered column count at the HTML spec's own colspan ceiling.
+// Without it, a ~230-byte "<td colspan=1000>" row expanded to maxExpandedCells (10,000) synthetic
+// columns drove maxCols to 10,000, and every short sibling row was then padded out to that
+// width — a 27KB document measured at 2.18MB of Result.Text and ~424MB of allocation churn in
+// one Extract call, scaling linearly with the number of such tables. No realistic table exceeds
+// 1000 columns; cells beyond the cap fall to the renderer's existing col >= maxCols guards,
+// the same degradation overlong rows already had.
+const maxTableColumns = 1000
 
 func calculateMaxColumns(tableData [][]CellData) int {
 	maxCols := 0
@@ -148,15 +222,27 @@ func calculateMaxColumns(tableData [][]CellData) int {
 				maxCols = len(row)
 			}
 		}
-		if maxCols > 1 && numRows > maxGridCells/maxCols {
-			maxCols = max(maxGridCells/numRows, 1)
+		return clampRenderedColumns(maxCols, numRows)
+	}
+	// Absurd-shape guard, mirroring applyRowspanGrid's: the replay allocates a
+	// per-row occupied map for every row that receives a span and iterates each
+	// rowspan's covered rows — a narrow, million-row table of rowspan cells pays
+	// rows × min(rowspan, 1000) for a width estimate. Above maxGridCells rows the
+	// replay is skipped for the raw max-row-count estimate — the same fallback
+	// the skipped rebuild degrades to, so the two cannot disagree.
+	if numRows > maxGridCells {
+		maxCols := 0
+		for _, row := range tableData {
+			if len(row) > maxCols {
+				maxCols = len(row)
+			}
 		}
-		return maxCols
+		return clampRenderedColumns(maxCols, numRows)
 	}
 	// occupied[r] records columns in row r already taken by a rowspan from an earlier row.
 	// Only rows that receive a span get a non-nil map.
 	occupied := make([]map[int]bool, numRows)
-	for r := range numRows {
+	for r := range tableData {
 		occ := occupied[r]
 		col := 0
 		for _, cell := range tableData[r] {
@@ -165,6 +251,12 @@ func calculateMaxColumns(tableData [][]CellData) int {
 			}
 			if col+1 > maxCols {
 				maxCols = col + 1
+				// Beyond-cap width: the clamp depends only on (maxCols, numRows),
+				// and no later cell can lower maxCols — the replay can stop here
+				// instead of reserving spans for a width that will be clamped away.
+				if maxCols > maxTableColumns {
+					return clampRenderedColumns(maxCols, numRows)
+				}
 			}
 			if rs := cell.Rowspan; rs > 1 {
 				for rr := 1; rr < rs && r+rr < numRows; rr++ {
@@ -179,8 +271,18 @@ func calculateMaxColumns(tableData [][]CellData) int {
 		}
 	}
 	// Clamp the grid so numRows*maxCols stays bounded (see maxGridCells).
-	// The comparison is written as a division to avoid overflow on hostile inputs.
 	// Cells beyond the clamped width are dropped by the renderer's existing col >= maxCols guards — the same degradation overlong rows already had.
+	return clampRenderedColumns(maxCols, numRows)
+}
+
+// clampRenderedColumns applies the two render-width bounds to a computed maxCols:
+// the absolute column cap (maxTableColumns) and the per-table cell budget
+// (numRows*maxCols <= maxGridCells). Both comparisons are written to avoid overflow
+// on hostile inputs, and the result never dips below 1 so a degenerate table still renders.
+func clampRenderedColumns(maxCols, numRows int) int {
+	if maxCols > maxTableColumns {
+		maxCols = maxTableColumns
+	}
 	if maxCols > 1 && numRows > maxGridCells/maxCols {
 		maxCols = max(maxGridCells/numRows, 1)
 	}
@@ -199,6 +301,12 @@ func extractTableAsMarkdown(tableData [][]CellData, tb *TrackedBuilder, maxCols 
 
 	// Pad rows to have consistent column count
 	tableData = padTableColumns(tableData, maxCols)
+
+	// Bound the rowspan fill repetitions before rendering: each fill repeats its
+	// origin cell's text, so an unrepeated large origin was an output amplifier
+	// (see the bound constants' comment). Runs after the grid/pad so it sees
+	// exactly the cells that will render.
+	boundSpannedFills(tableData)
 
 	// Calculate column properties. Cells are deliberately NOT space-padded to a common column width:
 	// every public consumer runs the walk output through CleanTextBytes,

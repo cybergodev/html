@@ -1,6 +1,6 @@
 package html
 
-// errors_test.go - Tests for error types and constructors
+// errors_internal_test.go - Tests for error types and constructors
 // This file tests all error types, their constructors, and errors.Is() support.
 
 import (
@@ -459,6 +459,9 @@ func TestFileErrorSanitizesOSWordings(t *testing.T) {
 		{"not found wordings", "open secret.txt: The system cannot find the file specified.", "file not found"},
 		{"permission wording", "access is denied", "permission denied"},
 		{"directory wording", "is a directory", "is a directory"},
+		// Windows sharing-violation wording (row merged in from
+		// regressions_internal_test.go's deleted TestFileErrorWindowsWordingsSanitized).
+		{"in-use wording", `read C:\dir\sub: The process cannot access the file because it is being used by another process.`, "file operation failed"},
 	}
 	for _, tt := range tests {
 		e := newFileError("ReadFile", "C:/Users/me/secret.txt", errors.New(tt.raw))

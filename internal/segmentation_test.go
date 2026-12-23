@@ -348,13 +348,28 @@ func TestSegmentationDirectGuards(t *testing.T) {
 	t.Run("document without body falls back to the document node", func(t *testing.T) {
 		t.Parallel()
 		// A hand-built element root has no <body>; SegmentPage must treat the
-		// root itself as the search container instead of panicking. With no
-		// landmarks below it the result is legitimately empty — the contract
-		// under test is the root fallback, not section discovery.
+		// root itself as the search container instead of panicking. The root's
+		// only content is a bare text run: since text runs are covered by
+		// synthetic specs (collectSections), the result is one residual that
+		// promotes to main — the orphan prose must not be dropped the way it
+		// was before the text-run coverage existed. The contract under test is
+		// the root fallback plus the non-mutation of the caller's tree.
 		root := &html.Node{Type: html.ElementNode, Data: "div"}
-		root.AppendChild(&html.Node{Type: html.TextNode, Data: "orphan prose enough to segment"})
-		if specs := SegmentPage(root, nil); specs != nil {
-			t.Errorf("SegmentPage(root without body) specs = %+v, want nil", specs)
+		orphan := &html.Node{Type: html.TextNode, Data: "orphan prose enough to segment"}
+		root.AppendChild(orphan)
+		specs := SegmentPage(root, nil)
+		if len(specs) != 1 {
+			t.Fatalf("SegmentPage(root without body) specs = %d, want 1 (the bare text run)", len(specs))
+		}
+		if specs[0].Kind != SectionMain {
+			t.Errorf("bare-text-only root kind = %q, want %q", specs[0].Kind, SectionMain)
+		}
+		if specs[0].Node == root || specs[0].Node == orphan {
+			t.Errorf("spec node must be the detached synthetic wrapper, not a tree node")
+		}
+		// The original tree must be untouched: the wrapper clones, never detaches.
+		if orphan.Parent != root || root.FirstChild != orphan {
+			t.Errorf("SegmentPage mutated the caller's tree: orphan.Parent=%v root.FirstChild=%v", orphan.Parent, root.FirstChild)
 		}
 	})
 
@@ -414,6 +429,137 @@ func TestSegmentationDirectGuards(t *testing.T) {
 		}
 		if !idx2.containsLandmark(wrapper) {
 			t.Error("second containsLandmark query lost the cached verdict")
+		}
+	})
+
+	t.Run("markAncestors stops at an already-marked ancestor", func(t *testing.T) {
+		t.Parallel()
+		// containsLandmark(inner) marks inner (the nav's parent) as proven. A
+		// later query from the outer wrapper finds the same landmark, and its
+		// markAncestors climb must take the already-marked short-circuit at
+		// inner instead of re-marking the chain up to outer.
+		doc := parsed(t, `<body><div id="outer"><div id="inner"><nav>n</nav></div></div></body>`)
+		var outer, inner *html.Node
+		walkAll(doc, func(n *html.Node) {
+			if n.Type != html.ElementNode {
+				return
+			}
+			for _, a := range n.Attr {
+				if a.Key == "id" && a.Val == "outer" && outer == nil {
+					outer = n
+				}
+				if a.Key == "id" && a.Val == "inner" && inner == nil {
+					inner = n
+				}
+			}
+		})
+		idx := newLandmarkIndex()
+		if !idx.containsLandmark(inner) {
+			t.Fatal("inner wrapper reported landmark-free")
+		}
+		if !idx.containsLandmark(outer) {
+			t.Fatal("outer wrapper reported landmark-free (markAncestors chain broken)")
+		}
+		if !idx.containsLandmark(outer) {
+			t.Error("repeat outer query lost the cached verdict")
+		}
+	})
+
+	t.Run("semanticSectionKind tag and role table", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			markup string
+			kind   string
+			chrome bool
+			ok     bool
+		}{
+			{`<nav class="t"></nav>`, SectionNavigation, true, true},
+			{`<header class="t"></header>`, SectionHeader, true, true},
+			{`<footer class="t"></footer>`, SectionFooter, true, true},
+			{`<aside class="t"></aside>`, SectionAside, true, true},
+			{`<main class="t"></main>`, SectionMain, false, true},
+			{`<article class="t"></article>`, SectionMain, false, true},
+			{`<div role="main" class="t"></div>`, SectionMain, false, true},
+			{`<div role=" Article " class="t"></div>`, SectionMain, false, true},
+			{`<div role="navigation" class="t"></div>`, SectionNavigation, true, true},
+			{`<div role="banner" class="t"></div>`, SectionHeader, true, true},
+			{`<div role="contentinfo" class="t"></div>`, SectionFooter, true, true},
+			{`<div role="complementary" class="t"></div>`, SectionAside, true, true},
+			// Non-landmark roles and plain elements classify nothing.
+			{`<div role="tabpanel" class="t"></div>`, "", false, false},
+			{`<div class="t"></div>`, "", false, false},
+		}
+		for _, tt := range tests {
+			node := parseElement(t, tt.markup, "t")
+			kind, chrome, ok := semanticSectionKind(node)
+			if kind != tt.kind || chrome != tt.chrome || ok != tt.ok {
+				t.Errorf("semanticSectionKind(%s) = (%q, %v, %v), want (%q, %v, %v)",
+					tt.markup, kind, chrome, ok, tt.kind, tt.chrome, tt.ok)
+			}
+		}
+	})
+}
+
+// TestSegmentPageCoversBareTextRuns pins the text-run coverage: bare text under
+// the sectioning root must be wrapped into synthetic specs in document order.
+// Before this coverage existed, "<body>Hello</body>" yielded zero specs and
+// ReadPage silently dropped the page's only content while Extract returned it.
+func TestSegmentPageCoversBareTextRuns(t *testing.T) {
+	t.Parallel()
+
+	parse := func(t *testing.T, src string) *html.Node {
+		t.Helper()
+		doc, err := html.Parse(strings.NewReader(src))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		return doc
+	}
+
+	t.Run("bare-text-only body yields one spec", func(t *testing.T) {
+		t.Parallel()
+		specs := SegmentPage(parse(t, `<html><body>Hello bare text world</body></html>`), nil)
+		if len(specs) != 1 {
+			t.Fatalf("specs = %d (%v), want 1", len(specs), kindsOf(specs))
+		}
+		if specs[0].Kind != SectionMain {
+			t.Errorf("kind = %q, want %q (the page's only content promotes to main)", specs[0].Kind, SectionMain)
+		}
+	})
+
+	t.Run("text runs flanking a block stay in document order", func(t *testing.T) {
+		t.Parallel()
+		specs := SegmentPage(parse(t, `<body>Intro line <div>block content</div> outro line</body>`), nil)
+		if len(specs) != 3 {
+			t.Fatalf("specs = %d (%v), want 3 (text, block, text)", len(specs), kindsOf(specs))
+		}
+		// Every spec covers its own content: nothing was dropped.
+		for i, want := range []string{"Intro line", "block content", "outro line"} {
+			if got := GetTextContent(specs[i].Node); got != want {
+				t.Errorf("spec %d text = %q, want %q", i, got, want)
+			}
+		}
+	})
+
+	t.Run("whitespace-only runs create no spec", func(t *testing.T) {
+		t.Parallel()
+		specs := SegmentPage(parse(t, `<body>   <div>x</div>`+"\n</body>"), nil)
+		if len(specs) != 1 {
+			t.Fatalf("specs = %d (%v), want 1 (the div only)", len(specs), kindsOf(specs))
+		}
+	})
+
+	t.Run("text inside a descended wrapper is covered too", func(t *testing.T) {
+		t.Parallel()
+		specs := SegmentPage(parse(t, `<body><div>leading prose<nav>menu</nav>trailing prose</div></body>`), nil)
+		if len(specs) != 3 {
+			t.Fatalf("specs = %d (%v), want 3 (text, nav, text)", len(specs), kindsOf(specs))
+		}
+		if countKind(specs, SectionNavigation) != 1 {
+			t.Errorf("navigation specs = %d, want 1; kinds = %v", countKind(specs, SectionNavigation), kindsOf(specs))
+		}
+		if countKind(specs, SectionMain) != 1 {
+			t.Errorf("main specs = %d, want 1 (largest text run promoted); kinds = %v", countKind(specs, SectionMain), kindsOf(specs))
 		}
 	})
 }

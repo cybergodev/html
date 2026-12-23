@@ -33,6 +33,11 @@ type CellData struct {
 	Width string
 	// IsExpanded indicates if this cell was created from colspan expansion.
 	IsExpanded bool
+	// IsSpannedFill indicates if this cell is a rowspan fill — the repeated copy
+	// of a spanning cell's text placed in a row it spans (applyRowspanGrid).
+	// boundSpannedFills collapses oversized fill repetitions via this mark; real
+	// cells and padding never carry it.
+	IsSpannedFill bool
 	// OriginalColspan is the original colspan value before expansion (for HTML output).
 	OriginalColspan int
 }

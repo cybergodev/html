@@ -117,10 +117,10 @@ func TestDoubleDotFilenameNotFlaggedAsTraversal(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestValidateAndReadFileEdgePaths covers the remaining validateAndReadFile /
-// readBounded error branches through the public ExtractFromFile entry: an
-// empty path, and a path that names a directory (a non-regular file whose
-// Stat size is implausible, so the read itself must fail with a *FileError
-// rather than succeed or panic).
+// readBounded error branch through the public ExtractFromFile entry: a path
+// that names a directory (a non-regular file whose Stat size is implausible,
+// so the read itself must fail with a *FileError rather than succeed or
+// panic). The empty-path rejection is pinned black-box in file_io_test.go.
 func TestValidateAndReadFileEdgePaths(t *testing.T) {
 	t.Parallel()
 
@@ -129,13 +129,6 @@ func TestValidateAndReadFileEdgePaths(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer func() { _ = p.Close() }()
-
-	t.Run("empty path", func(t *testing.T) {
-		_, err := p.ExtractFromFile("")
-		if !errors.Is(err, ErrInvalidFilePath) {
-			t.Errorf("ExtractFromFile(\"\") = %v, want ErrInvalidFilePath", err)
-		}
-	})
 
 	t.Run("directory path", func(t *testing.T) {
 		dir := t.TempDir()
@@ -192,6 +185,13 @@ func TestReadContainedOpenErrors(t *testing.T) {
 
 	if _, err := p.readContained("no-such-file.html", "ExtractFromFile"); !errors.Is(err, ErrFileNotFound) {
 		t.Errorf("readContained(non-existent) = %v, want ErrFileNotFound", err)
+	} else {
+		// The sentinel must arrive wrapped in the read path's *FileError, not
+		// as the bare sentinel.
+		var fileErr *FileError
+		if !errors.As(err, &fileErr) {
+			t.Errorf("readContained(non-existent) error = %T (%v), want a *FileError", err, err)
+		}
 	}
 	if _, err := p.readContained("bad\x00name.html", "ExtractFromFile"); err == nil {
 		t.Error("readContained(NUL in name) = nil error, want an open error")
@@ -202,8 +202,9 @@ func TestReadContainedOpenErrors(t *testing.T) {
 
 // TestFileIODirectGuards drives the file pipeline's guard branches the
 // well-formed caller paths cannot reach: nil/closed processors on the
-// format-switch helpers, the contained-read file-not-found branch, and the
-// containment comparison helpers across case and length boundaries.
+// format-switch helpers, and the containment comparison helpers across case
+// and length boundaries. (The contained-read file-not-found branch is covered
+// by TestReadContainedOpenErrors above.)
 func TestFileIODirectGuards(t *testing.T) {
 	t.Parallel()
 
@@ -225,27 +226,6 @@ func TestFileIODirectGuards(t *testing.T) {
 		}
 		if _, err := p.extractFromFileWithFormatsWithContext(context.Background(), "no-such-file.html", "markdown", "markdown"); err == nil {
 			t.Error("missing file returned nil error")
-		}
-	})
-
-	t.Run("readContained missing file inside base", func(t *testing.T) {
-		t.Parallel()
-		base := t.TempDir()
-		cfg := DefaultConfig()
-		cfg.AllowedBaseDir = base
-		p, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer func() { _ = p.Close() }()
-		missing := filepath.Join(base, "missing.html")
-		_, err = p.readContained(missing, "ExtractFromFile")
-		if err == nil {
-			t.Fatal("missing file inside the allowed base returned nil error")
-		}
-		var fileErr *FileError
-		if !errors.As(err, &fileErr) {
-			t.Fatalf("error = %T (%v), want *FileError", err, err)
 		}
 	})
 

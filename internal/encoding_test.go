@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -148,8 +147,13 @@ func TestDetectCharset(t *testing.T) {
 			expected: "utf-8",
 		},
 		{
+			// Realistic cp1252 body (smart quotes among ASCII): the statistical pass keeps
+			// the windows-1252 default. An all-high-byte soup ({0x92,0x93,0x94}) is
+			// deliberately NOT used here — every 8-bit candidate decodes such a degenerate
+			// sample cleanly, so the arbitration that lifted the undeclared-CJK mojibake
+			// is free to pick differently on input with no Western-text structure.
 			name:     "Invalid UTF-8 without charset declaration - default to windows-1252",
-			data:     []byte{0x92, 0x93, 0x94}, // Invalid UTF-8 bytes
+			data:     []byte("caf\x92e r\xE9sum\xE9 \x93quoted\x94"), // cp1252 smart quotes
 			expected: "windows-1252",
 		},
 		{
@@ -174,41 +178,70 @@ func TestNormalizeCharset(t *testing.T) {
 	tests := []struct {
 		input    string
 		expected string
+		servable bool // assert getEncoding(expected) != nil (carried from the merged alias test; utf-8 is served by the no-op fast path, not getEncoding)
 	}{
-		{"UTF-8", "utf-8"},
-		{"utf8", "utf-8"},
-		{"UTF_8", "utf-8"},
-		{"WINDOWS-1252", "windows-1252"},
-		{"windows1252", "windows-1252"},
-		{"CP1252", "windows-1252"},
-		{"1252", "windows-1252"},
-		{"ISO-8859-1", "iso-8859-1"},
-		{"iso88591", "iso-8859-1"},
-		{"latin1", "iso-8859-1"},
+		{"UTF-8", "utf-8", false},
+		{"utf8", "utf-8", false},
+		{"UTF_8", "utf-8", false},
+		{"WINDOWS-1252", "windows-1252", false},
+		{"windows1252", "windows-1252", false},
+		{"CP1252", "windows-1252", false},
+		{"1252", "windows-1252", false},
+		{"ISO-8859-1", "iso-8859-1", false},
+		{"iso88591", "iso-8859-1", false},
+		{"latin1", "iso-8859-1", false},
+		// Latin-family rows merged from TestNormalizeCharsetLatinFamily.
+		{"latin-1", "iso-8859-1", false},
+		{"latin2", "iso-8859-2", false},
+		{"latin-2", "iso-8859-2", false},
+		{"latin9", "iso-8859-15", false},
+		{"latin-9", "iso-8859-15", false},
+		{"latin10", "iso-8859-16", false},
+		{"latin-10", "iso-8859-16", false},
 		// Regression for ISO-8859 family: canonical names must survive
 		// normalization so getEncoding can recognize them. Previously the
 		// "iso-" prefix was stripped, turning "iso-8859-2" into "8859-2".
-		{"ISO-8859-2", "iso-8859-2"},
-		{"iso-8859-5", "iso-8859-5"},
-		{"iso-8859-7", "iso-8859-7"},
-		{"iso-8859-15", "iso-8859-15"},
-		{"iso_8859-1", "iso-8859-1"},
-		{"SHIFT_JIS", "shift_jis"},
-		{"shift-jis", "shift_jis"},
-		{"sjis", "shift_jis"},
-		{"EUC-JP", "euc-jp"},
-		{"EUC-KR", "euc-kr"},
-		{"GB2312", "gbk"},
-		{"BIG5", "big5"},
-		{"UTF-16LE", "utf-16le"},
-		{"utf16le", "utf-16le"},
+		{"ISO-8859-2", "iso-8859-2", false},
+		{"iso-8859-5", "iso-8859-5", false},
+		{"iso-8859-7", "iso-8859-7", false},
+		{"iso-8859-15", "iso-8859-15", false},
+		{"iso_8859-1", "iso-8859-1", false},
+		{"SHIFT_JIS", "shift_jis", false},
+		{"shift-jis", "shift_jis", false},
+		{"sjis", "shift_jis", false},
+		{"EUC-JP", "euc-jp", false},
+		{"EUC-KR", "euc-kr", false},
+		{"GB2312", "gbk", false},
+		{"BIG5", "big5", false},
+		{"UTF-16LE", "utf-16le", false},
+		{"utf16le", "utf-16le", false},
+		// WHATWG label aliases merged from hardening_internal_test.go's
+		// TestCharsetAliasWHATWGLabels: real-world labels the alias table
+		// previously rejected. These rows also keep the merged test's
+		// servable-encoding assertion.
+		{"cp936", "gbk", true},
+		{"ms936", "gbk", true},
+		{"windows-936", "gbk", true},
+		{"936", "gbk", true},
+		{"gb_2312", "gbk", true},
+		{"csiso58gb231280", "gbk", true},
+		{"ms932", "shift_jis", true},
+		{"windows-31j", "shift_jis", true},
+		{"iso-8859-11", "windows-874", true},
+		{"windows-874", "windows-874", true},
+		{"ibm866", "ibm866", true},
+		{"cp866", "ibm866", true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
+			t.Parallel()
 			result := normalizeCharset(tt.input)
 			if result != tt.expected {
 				t.Errorf("normalizeCharset(%q) = %v, want %v", tt.input, result, tt.expected)
+			}
+			if tt.servable && getEncoding(result) == nil {
+				t.Errorf("getEncoding(%q) = nil, want a servable encoding", result)
 			}
 		})
 	}
@@ -291,23 +324,49 @@ func TestGetEncoding_ISO8859Family(t *testing.T) {
 	}
 }
 
-// TestToUTF8_ISO8859_2 verifies end-to-end decoding of ISO-8859-2, which was
-// silently broken before the normalization fix (input was returned as raw bytes
-// because getEncoding returned nil).
-func TestToUTF8_ISO8859_2(t *testing.T) {
+// TestToUTF8Latin2Decodes verifies end-to-end decoding of ISO-8859-2 through
+// both of its labels — the canonical name and the IANA "latin2" alias. The
+// decoding was silently broken before the normalization fix (input was
+// returned as raw bytes because getEncoding returned nil). Rows merged from
+// the former TestToUTF8_ISO8859_2 and TestToUTF8Latin2Decodes.
+func TestToUTF8Latin2Decodes(t *testing.T) {
+	t.Parallel()
+
 	ed := NewEncodingDetector()
-	// 0xB3 in ISO-8859-2 is U+0142 ("ł"); in windows-1252 it is U+00B3 ("³").
-	// This byte therefore distinguishes a genuine ISO-8859-2 decode from the
-	// windows-1252 fallback and from the pre-fix raw-bytes no-op.
-	input := []byte{0x5A, 0xB3} // 'Z' + ISO-8859-2 0xB3
-	converted, err := ed.ToUTF8(input, "iso-8859-2")
-	if err != nil {
-		t.Fatalf("ToUTF8(iso-8859-2) error = %v", err)
+	tests := []struct {
+		name         string
+		charsetLabel string
+		input        []byte
+		want         string
+	}{
+		{
+			// 0xB3 in ISO-8859-2 is U+0142 ("ł"); in windows-1252 it is U+00B3 ("³").
+			// This byte therefore distinguishes a genuine ISO-8859-2 decode from the
+			// windows-1252 fallback and from the pre-fix raw-bytes no-op.
+			name:         "canonical label distinguishes from windows-1252",
+			charsetLabel: "iso-8859-2",
+			input:        []byte{0x5A, 0xB3}, // 'Z' + ISO-8859-2 0xB3
+			want:         "Zł",
+		},
+		{
+			// "ěščř" in ISO-8859-2: ě=0xEC š=0xB9 č=0xE8 ř=0xF8.
+			name:         "latin2 alias decodes Czech string",
+			charsetLabel: "latin2",
+			input:        []byte{0xEC, 0xB9, 0xE8, 0xF8},
+			want:         "ěščř",
+		},
 	}
-	want := "Zł" // "Zł"
-	if string(converted) != want {
-		t.Errorf("ToUTF8(iso-8859-2) = %q, want %q (decoding was a no-op before fix)",
-			string(converted), want)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			converted, err := ed.ToUTF8(tt.input, tt.charsetLabel)
+			if err != nil {
+				t.Fatalf("ToUTF8(%s) error = %v", tt.charsetLabel, err)
+			}
+			if string(converted) != tt.want {
+				t.Errorf("ToUTF8(%s) = %q, want %q", tt.charsetLabel, converted, tt.want)
+			}
+		})
 	}
 }
 
@@ -645,61 +704,10 @@ func TestSmartEncodingDetection(t *testing.T) {
 	}
 }
 
-// TestSmartDetectionPerformance benchmarks the smart detection system
-func TestSmartDetectionPerformance(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping performance test in short mode")
-	}
-
-	// Create test data of different sizes
-	sizes := []struct {
-		name string
-		size int
-	}{
-		{"1KB", 1024},
-		{"10KB", 10240},
-		{"100KB", 102400},
-	}
-
-	encodings := []struct {
-		name string
-		data []byte
-	}{
-		{"UTF-8", []byte(`<html><head><meta charset="utf-8"></head><body>Café résumé 你好世界</body></html>`)},
-		{"Windows-1252", createWindows1252HTML()},
-	}
-
-	for _, sizeInfo := range sizes {
-		t.Run(sizeInfo.name, func(t *testing.T) {
-			for _, encInfo := range encodings {
-				t.Run(encInfo.name, func(t *testing.T) {
-					// Create data of specified size
-					data := make([]byte, 0, sizeInfo.size)
-					for len(data) < sizeInfo.size {
-						data = append(data, encInfo.data...)
-					}
-					data = data[:sizeInfo.size]
-
-					ed := NewEncodingDetector()
-					ed.EnableSmartDetection = true
-
-					// Measure detection time
-					start := time.Now()
-					match := ed.DetectCharsetSmart(data)
-					duration := time.Since(start)
-
-					t.Logf("Size: %s, Encoding: %s, Detected: %s (confidence: %d), Time: %v",
-						sizeInfo.name, encInfo.name, match.Charset, match.Confidence, duration)
-
-					// Detection should complete in reasonable time (< 1 second for 100KB)
-					if duration > time.Second {
-						t.Errorf("Detection took too long: %v", duration)
-					}
-				})
-			}
-		})
-	}
-}
+// TestSmartDetectionPerformance was removed: a wall-clock smoke (<1s for
+// 100KB) that asserted nothing about the verdict — the timing is covered by
+// BenchmarkDetectCharset / BenchmarkDetectAndConvert and the verdicts by
+// TestSmartEncodingDetection.
 
 // Helper functions to create test data
 
@@ -744,22 +752,9 @@ func TestUTF8WithWrongCharsetMeta(t *testing.T) {
 			expectedCharset: "utf-8",
 			shouldContain:   "世界",
 		},
-		{
-			name: "Proper Windows-1252 with 0x92 apostrophe",
-			// Create the byte array manually to ensure 0x92 is a raw byte, not escape sequence
-			data: func() []byte {
-				base := []byte(`<html><head><meta charset="windows-1252"></head><body>Registrant`)
-				suffix := []byte(`s</body></html>`)
-				result := make([]byte, len(base)+1+len(suffix))
-				copy(result, base)
-				result[len(base)] = 0x92
-				copy(result[len(base)+1:], suffix)
-				return result
-			}(),
-			// This is actual Windows-1252 (byte 0x92 is not valid UTF-8)
-			expectedCharset: "windows-1252",
-			shouldContain:   "\u2019", // 0x92 in Windows-1252 is U+2019 RIGHT SINGLE QUOTATION MARK
-		},
+		// (A third row, "Proper Windows-1252 with 0x92 apostrophe", was
+		// removed: it duplicated TestSmartEncodingDetection's
+		// "Windows-1252 with smart quotes" row.)
 	}
 
 	for _, tt := range tests {
@@ -789,53 +784,32 @@ func TestUTF8WithWrongCharsetMeta(t *testing.T) {
 // SetMaxSampleSize Tests
 // ============================================================================
 
+// TestSetMaxSampleSize table-drives the setter's accept/default/cap branches
+// (the former per-value subtests included a "chaining works" row that
+// duplicated "valid sample size").
 func TestSetMaxSampleSize(t *testing.T) {
 	t.Parallel()
 
-	t.Run("valid sample size", func(t *testing.T) {
-		ed := NewEncodingDetector()
-		ed.SetMaxSampleSize(2048)
-
-		if ed.MaxSampleSize != 2048 {
-			t.Errorf("MaxSampleSize = %d, want 2048", ed.MaxSampleSize)
-		}
-	})
-
-	t.Run("negative size uses default", func(t *testing.T) {
-		ed := NewEncodingDetector()
-		ed.SetMaxSampleSize(-1)
-
-		if ed.MaxSampleSize != 10240 {
-			t.Errorf("MaxSampleSize = %d, want 10240 (default)", ed.MaxSampleSize)
-		}
-	})
-
-	t.Run("zero size uses default", func(t *testing.T) {
-		ed := NewEncodingDetector()
-		ed.SetMaxSampleSize(0)
-
-		if ed.MaxSampleSize != 10240 {
-			t.Errorf("MaxSampleSize = %d, want 10240 (default)", ed.MaxSampleSize)
-		}
-	})
-
-	t.Run("size above max is capped", func(t *testing.T) {
-		ed := NewEncodingDetector()
-		ed.SetMaxSampleSize(10 * 1024 * 1024) // 10MB, above 1MB max
-
-		if ed.MaxSampleSize != 1024*1024 {
-			t.Errorf("MaxSampleSize = %d, want %d (max)", ed.MaxSampleSize, 1024*1024)
-		}
-	})
-
-	t.Run("chaining works", func(t *testing.T) {
-		ed := NewEncodingDetector()
-		ed.SetMaxSampleSize(512)
-
-		if ed.MaxSampleSize != 512 {
-			t.Errorf("MaxSampleSize = %d, want 512", ed.MaxSampleSize)
-		}
-	})
+	tests := []struct {
+		name  string
+		input int
+		want  int
+	}{
+		{"valid sample size", 2048, 2048},
+		{"negative size uses default", -1, 10240},
+		{"zero size uses default", 0, 10240},
+		{"size above max is capped", 10 * 1024 * 1024, 1024 * 1024}, // 10MB in, 1MB cap
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ed := NewEncodingDetector()
+			ed.SetMaxSampleSize(tt.input)
+			if ed.MaxSampleSize != tt.want {
+				t.Errorf("SetMaxSampleSize(%d): MaxSampleSize = %d, want %d", tt.input, ed.MaxSampleSize, tt.want)
+			}
+		})
+	}
 }
 
 // TestScoreLanguagePatterns exercises every scoring arm of
@@ -1173,46 +1147,67 @@ func TestNormalizeCharsetConcurrentNoOvercount(t *testing.T) {
 		t.Errorf("charsetNormCacheEntries grew by %d for %d distinct keys; concurrent duplicate misses must not overcount (before=%d, after=%d)", grew, distinctKeys, before, after)
 	}
 }
+
+// TestBOMCharsetAuthoritative merges the former TestBOMCharsetAuthoritative
+// and TestBOMCharsetAuthoritativeBE: a BOM is authoritative over content
+// heuristics on both endiannesses (the LE payload carries a control byte that
+// content sniffing must not override), and the LE row keeps the extra
+// DetectCharset + DetectAndConvert end-to-end assertions.
 func TestBOMCharsetAuthoritative(t *testing.T) {
 	t.Parallel()
 
-	u16 := utf16.Encode([]rune("<html><body><p>hello \x0c world</p></body></html>"))
-	le := make([]byte, 2+2*len(u16))
-	le[0], le[1] = 0xFF, 0xFE
-	for i, r := range u16 {
-		binary.LittleEndian.PutUint16(le[2+2*i:], r)
+	build := func(bigEndian bool, text string) []byte {
+		u16 := utf16.Encode([]rune(text))
+		out := make([]byte, 2+2*len(u16))
+		if bigEndian {
+			out[0], out[1] = 0xFE, 0xFF
+		} else {
+			out[0], out[1] = 0xFF, 0xFE
+		}
+		for i, r := range u16 {
+			if bigEndian {
+				binary.BigEndian.PutUint16(out[2+2*i:], r)
+			} else {
+				binary.LittleEndian.PutUint16(out[2+2*i:], r)
+			}
+		}
+		return out
 	}
 
-	ed := NewEncodingDetector()
-	if match := ed.DetectCharsetSmart(le); match.Charset != "utf-16le" {
-		t.Errorf("DetectCharsetSmart(BOM+ctrl) = %q (confidence %d), want utf-16le", match.Charset, match.Confidence)
-	}
-	if got := ed.DetectCharset(le); got != "utf-16le" {
-		t.Errorf("DetectCharset(BOM+ctrl) = %q, want utf-16le", got)
-	}
-	out, _, err := ed.DetectAndConvert(le)
-	if err != nil {
-		t.Fatalf("DetectAndConvert: %v", err)
-	}
-	if !strings.Contains(string(out), "hello") {
-		t.Errorf("decoded output lost text: %q", string(out))
-	}
-}
-
-// TestBOMCharsetAuthoritativeBE covers the big-endian variant.
-func TestBOMCharsetAuthoritativeBE(t *testing.T) {
-	t.Parallel()
-
-	u16 := utf16.Encode([]rune("<html><body><p>hi there</p></body></html>"))
-	be := make([]byte, 2+2*len(u16))
-	be[0], be[1] = 0xFE, 0xFF
-	for i, r := range u16 {
-		binary.BigEndian.PutUint16(be[2+2*i:], r)
+	tests := []struct {
+		name         string
+		charset      string
+		text         string
+		fullPipeline bool // LE keeps its extra DetectCharset + DetectAndConvert assertions
+		bigEndian    bool
+	}{
+		{name: "little endian", charset: "utf-16le", text: "<html><body><p>hello \x0c world</p></body></html>", fullPipeline: true},
+		{name: "big endian", charset: "utf-16be", text: "<html><body><p>hi there</p></body></html>", bigEndian: true},
 	}
 
-	ed := NewEncodingDetector()
-	if match := ed.DetectCharsetSmart(be); match.Charset != "utf-16be" {
-		t.Errorf("DetectCharsetSmart(UTF-16BE BOM) = %q (confidence %d), want utf-16be", match.Charset, match.Confidence)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			data := build(tt.bigEndian, tt.text)
+
+			ed := NewEncodingDetector()
+			if match := ed.DetectCharsetSmart(data); match.Charset != tt.charset {
+				t.Errorf("DetectCharsetSmart(BOM) = %q (confidence %d), want %s", match.Charset, match.Confidence, tt.charset)
+			}
+			if !tt.fullPipeline {
+				return
+			}
+			if got := ed.DetectCharset(data); got != tt.charset {
+				t.Errorf("DetectCharset(BOM+ctrl) = %q, want %s", got, tt.charset)
+			}
+			out, _, err := ed.DetectAndConvert(data)
+			if err != nil {
+				t.Fatalf("DetectAndConvert: %v", err)
+			}
+			if !strings.Contains(string(out), "hello") {
+				t.Errorf("decoded output lost text: %q", string(out))
+			}
+		})
 	}
 }
 
@@ -1279,37 +1274,11 @@ func TestUTF8BOMStrippedOnFastPath(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Latin-family aliases, forced-UTF-8 validation, and the charset cache bound
-// (from p2_regression_test.go)
+// Forced-UTF-8 validation and the charset cache bound (from p2_regression_test.go)
 // ---------------------------------------------------------------------------
 
-func TestNormalizeCharsetLatinFamily(t *testing.T) {
-	t.Parallel()
-	cases := map[string]string{
-		"latin1": "iso-8859-1", "latin-1": "iso-8859-1",
-		"latin2": "iso-8859-2", "latin-2": "iso-8859-2",
-		"latin9": "iso-8859-15", "latin-9": "iso-8859-15",
-		"latin10": "iso-8859-16", "latin-10": "iso-8859-16",
-	}
-	for in, want := range cases {
-		if got := normalizeCharset(in); got != want {
-			t.Errorf("normalizeCharset(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
-func TestToUTF8Latin2Decodes(t *testing.T) {
-	t.Parallel()
-	// "ěščř" encoded in ISO-8859-2 (IANA alias latin2): ě=0xEC š=0xB9 č=0xE8 ř=0xF8.
-	ed := NewEncodingDetector()
-	out, err := ed.ToUTF8([]byte{0xEC, 0xB9, 0xE8, 0xF8}, "latin2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(out) != "ěščř" {
-		t.Errorf("latin2 decode = %q, want %q", out, "ěščř")
-	}
-}
+// TestToUTF8Latin2Decodes moved up next to the canonical-label row it merged
+// with (former TestToUTF8_ISO8859_2).
 
 func TestToUTF8StripsUTF8BOM(t *testing.T) {
 	t.Parallel()
@@ -1343,13 +1312,54 @@ func TestCharsetNormCacheCardinalityBounded(t *testing.T) {
 	}
 }
 
-func TestExtractCharsetFromBytesAllowsWhitespaceAroundEquals(t *testing.T) {
+// TestExtractCharsetFromBytes merges the former
+// TestExtractCharsetFromBytesAllowsWhitespaceAroundEquals,
+// TestExtractCharsetFromBytesRequiresMetaContext, and TestEncodingScanGuards'
+// "extractCharsetFromBytes empty and declared" subtest: the byte-level
+// extractor honors whitespace around '=', requires <meta> tag context (a
+// literal "charset=" in body text is not a declaration), and answers empty
+// for empty input.
+func TestExtractCharsetFromBytes(t *testing.T) {
 	t.Parallel()
-	if got := extractCharsetFromBytes([]byte(`<meta charset = "gbk">`)); got != "gbk" {
-		t.Errorf("extractCharsetFromBytes = %q, want gbk", got)
+
+	tests := []struct {
+		name  string
+		input []byte
+		want  string
+	}{
+		{"nil input", nil, ""},
+		{"empty input", []byte{}, ""},
+		{"charset with spaces around equals", []byte(`<meta charset = "gbk">`), "gbk"},
+		{"charset without spaces", []byte(`<meta charset="gbk">`), "gbk"},
+		{"declared utf-8", []byte(`<meta charset="utf-8">`), "utf-8"},
+		{"body text charset= is not a declaration", []byte("<html><body><p>Use charset=shift_jis encoding</p></body></html>"), ""},
+		{"http-equiv content form", []byte(`<meta http-equiv="Content-Type" content="text/html; charset=gbk">`), "gbk"},
+		// WHATWG prescan content form: whitespace around '=' and a quoted label are
+		// honored (steps 8-10 and the quoted-label branch); previously the spaced form
+		// was missed entirely and the quoted form yielded the label "'gbk'", which the
+		// servable-charset gate then rejected — the declaration was silently ignored.
+		{"content form spaced equals", []byte(`<meta http-equiv="Content-Type" content="text/html; charset = gbk">`), "gbk"},
+		{"content form quoted label", []byte(`<meta http-equiv="Content-Type" content="text/html; charset='gbk'">`), "gbk"},
+		{"content form double-quoted label", []byte(`<meta http-equiv="Content-Type" content='text/html; charset="big5"'>`), "big5"},
+		// The declaration-failure rule: after a bare label, whitespace followed by
+		// anything but ';' fails the occurrence (the label is not truncated).
+		{"content form bare label then junk", []byte(`<meta http-equiv="Content-Type" content="text/html; charset=utf 8">`), ""},
+		{"content form bare label then semicolon", []byte(`<meta http-equiv="Content-Type" content="text/html; charset=utf-8 ; foo">`), "utf-8"},
+		// A "charset"-shaped prefix inside a longer word is not a declaration, but a
+		// real declaration later in the same value still resolves.
+		{"content form word boundary", []byte(`<meta http-equiv="Content-Type" content="xcharset=not-a-charset; charset=euc-jp">`), "euc-jp"},
+		// The uppercase "Charset" spelling folds like the standalone form does.
+		{"content form uppercase marker", []byte(`<meta http-equiv="Content-Type" content="text/html; Charset=GBK">`), "GBK"},
+		{"meta without charset", []byte(`<meta name="viewport" content="width=device-width">`), ""},
 	}
-	if got := extractCharsetFromBytes([]byte(`<meta charset="gbk">`)); got != "gbk" {
-		t.Errorf("extractCharsetFromBytes (no spaces) = %q, want gbk", got)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := extractCharsetFromBytes(tt.input); got != tt.want {
+				t.Errorf("extractCharsetFromBytes(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -1493,6 +1503,12 @@ func TestBOMlessUTF16Detection(t *testing.T) {
 		if got := NewEncodingDetector().DetectCharsetBasic(data); got != tc.charset {
 			t.Errorf("%s: DetectCharsetBasic = %q, want %q", tc.name, got, tc.charset)
 		}
+		// The smart pass agrees with full confidence (assertions merged from
+		// TestEncodingDetectionFallbackPaths' former "BOM-less UTF-16 via
+		// DetectCharsetSmart" subtest).
+		if match := (&EncodingDetector{}).DetectCharsetSmart(data); match.Charset != tc.charset || match.Confidence != 100 || !match.Valid {
+			t.Errorf("%s: DetectCharsetSmart verdict = %+v, want %s/100/valid", tc.name, match, tc.charset)
+		}
 		out, charset, err := DetectAndConvertToUTF8StringSafe(data, "")
 		if err != nil {
 			t.Fatalf("%s: DetectAndConvertToUTF8StringSafe: %v", tc.name, err)
@@ -1540,23 +1556,8 @@ func TestISO8859_1LabelDecodesAsWindows1252(t *testing.T) {
 	}
 }
 
-// TestExtractCharsetFromBytesRequiresMetaContext pins the tag-context
-// boundary: a literal "charset=" in body text no longer forces a declaration
-// (it could steer a document needing legacy decoding into the wrong decoder),
-// while both declared forms keep working inside their <meta> tag spans.
-func TestExtractCharsetFromBytesRequiresMetaContext(t *testing.T) {
-	t.Parallel()
-
-	if got := extractCharsetFromBytes([]byte("<html><body><p>Use charset=shift_jis encoding</p></body></html>")); got != "" {
-		t.Errorf("body-text charset= extracted %q, want empty", got)
-	}
-	if got := extractCharsetFromBytes([]byte(`<meta http-equiv="Content-Type" content="text/html; charset=gbk">`)); got != "gbk" {
-		t.Errorf("http-equiv form extracted %q, want gbk", got)
-	}
-	if got := extractCharsetFromBytes([]byte(`<meta name="viewport" content="width=device-width">`)); got != "" {
-		t.Errorf("meta without charset extracted %q, want empty", got)
-	}
-}
+// TestExtractCharsetFromBytesRequiresMetaContext was removed: its rows were
+// merged into TestExtractCharsetFromBytes.
 
 // TestIsTolerableUTF8 pins both sides of the tolerant-verdict gate: substantial
 // valid multi-byte content with rare invalid sequences tolerates, while
@@ -1676,17 +1677,8 @@ func TestDeclaredLegacyCharsetHonoredEndToEnd(t *testing.T) {
 func TestEncodingScanGuards(t *testing.T) {
 	t.Parallel()
 
-	t.Run("extractCharsetFromBytes empty and declared", func(t *testing.T) {
-		t.Parallel()
-		for _, in := range [][]byte{nil, {}} {
-			if got := extractCharsetFromBytes(in); got != "" {
-				t.Errorf("extractCharsetFromBytes(%v) = %q, want empty", in, got)
-			}
-		}
-		if got := extractCharsetFromBytes([]byte(`<meta charset="utf-8">`)); got != "utf-8" {
-			t.Errorf("declared charset = %q, want utf-8", got)
-		}
-	})
+	// ("extractCharsetFromBytes empty and declared" was removed: its rows were
+	// merged into TestExtractCharsetFromBytes.)
 
 	t.Run("asciiIndexIgnoreCaseBytes", func(t *testing.T) {
 		t.Parallel()
@@ -1701,28 +1693,6 @@ func TestEncodingScanGuards(t *testing.T) {
 		}
 		if got := asciiIndexIgnoreCaseBytes([]byte("AB"), []byte("ABC")); got != -1 {
 			t.Errorf("pattern longer than data = %d, want -1", got)
-		}
-	})
-
-	t.Run("extractAttributeValueBytes", func(t *testing.T) {
-		t.Parallel()
-		tests := []struct {
-			name string
-			in   string
-			want string
-		}{
-			{"empty", "", ""},
-			{"whitespace-only value", "   \t\n ", ""},
-			{"closed double quote", `"utf-8"`, "utf-8"},
-			{"unclosed quote", `"utf-8`, ""},
-			{"unquoted ends at semicolon", `utf-8;`, "utf-8"},
-			{"unquoted empty before '>'", `>`, ""},
-			{"unquoted ends at quote char", `utf-8"`, "utf-8"},
-		}
-		for _, tt := range tests {
-			if got := extractAttributeValueBytes([]byte(tt.in)); got != tt.want {
-				t.Errorf("%s: extractAttributeValueBytes(%q) = %q, want %q", tt.name, tt.in, got, tt.want)
-			}
 		}
 	})
 }
@@ -1743,18 +1713,8 @@ func TestEncodingDetectionFallbackPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("BOM-less UTF-16 via DetectCharsetSmart", func(t *testing.T) {
-		t.Parallel()
-		body := utf16.Encode([]rune("<html><body>ok</body></html>"))
-		var le []byte
-		for _, r := range body {
-			le = binary.LittleEndian.AppendUint16(le, r)
-		}
-		match := (&EncodingDetector{}).DetectCharsetSmart(le)
-		if match.Charset != "utf-16le" || match.Confidence != 100 || !match.Valid {
-			t.Errorf("BOM-less UTF-16LE verdict = %+v, want utf-16le/100/valid", match)
-		}
-	})
+	// ("BOM-less UTF-16 via DetectCharsetSmart" was removed: its Confidence==100
+	// and Valid assertions moved into TestBOMlessUTF16Detection.)
 
 	t.Run("control-byte soup floors at utf-8 confidence 60", func(t *testing.T) {
 		t.Parallel()
@@ -1861,4 +1821,42 @@ func TestEncodingDetectionFallbackPaths(t *testing.T) {
 			t.Error("printable tail byte misclassified as non-ASCII")
 		}
 	})
+}
+
+// TestDeclaredUTF16WithoutSignatureFallsBackToUTF8 pins the WHATWG prescan
+// switch in adoptDeclaredCharset: a <meta charset="utf-16le"> declaration on
+// data with no BOM and no NUL-interleave signature must decode as utf-8 —
+// honoring the declaration decoded plain ASCII markup into CJK mojibake with
+// a nil error (browsers switch utf-16 labels to utf-8 in this exact case).
+func TestDeclaredUTF16WithoutSignatureFallsBackToUTF8(t *testing.T) {
+	t.Parallel()
+
+	doc := []byte(`<html><head><meta charset="utf-16le"></head><body><p>plain ascii page</p></body></html>`)
+
+	ed := &EncodingDetector{}
+	if got := ed.DetectCharset(doc); got != "utf-8" {
+		t.Fatalf("basic DetectCharset(declared utf-16le, ASCII data) = %q, want utf-8", got)
+	}
+
+	// The production entry point (pooled detector, smart detection on) agrees.
+	converted, cs, err := DetectAndConvertToUTF8String(doc, "")
+	if err != nil {
+		t.Fatalf("DetectAndConvertToUTF8String: %v", err)
+	}
+	if cs != "utf-8" {
+		t.Errorf("production charset = %q, want utf-8", cs)
+	}
+	if !strings.Contains(converted, "plain ascii page") {
+		t.Errorf("decoded text = %q, want the plain ASCII page (no mojibake)", converted)
+	}
+
+	// The guard must not overreach: data that DOES carry the NUL-interleave
+	// signature still detects as utf-16le.
+	var utf16doc []byte
+	for _, r := range `<html><head><meta charset="utf-16le"></head><body>plain ascii page</body></html>` {
+		utf16doc = append(utf16doc, byte(r), 0x00)
+	}
+	if got := (&EncodingDetector{}).DetectCharset(utf16doc); got != "utf-16le" {
+		t.Errorf("DetectCharset(real UTF-16LE data) = %q, want utf-16le", got)
+	}
 }

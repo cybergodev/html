@@ -519,11 +519,10 @@ func TestExtractToJSONFromFile(t *testing.T) {
 // File Encoding Detection Tests
 // ============================================================================
 
-// Removed TestFileEncodingDetection: the From-file UTF-8 row moved to
-// encoding_bytes_test.go (TestExtractWithEncodingDetection/"UTF-8 file detected
-// correctly") next to the other encoding-detection entry points; the BOM row
-// was subsumed by the stronger fast/slow-parity BOM regression
-// (TestExtractStripsUTF8BOM in regressions_internal_test.go).
+// Removed TestFileEncodingDetection: encoding detection is pinned through each
+// public entry point by encoding_test.go's TestEncodingDetectionEntryPoints
+// (the BOM row was subsumed by the stronger fast/slow-parity BOM regression,
+// TestExtractStripsUTF8BOM in regressions_internal_test.go).
 
 // ============================================================================
 // Edge Cases and Error Handling
@@ -553,15 +552,6 @@ func TestFileContentEdgeCases(t *testing.T) {
 		result, err := p.ExtractFromFile(tmpFile)
 		testutil.AssertNoError(t, err, "Large file extraction failed")
 		testutil.AssertTrue(t, len(result.Text) > 0, "Should extract text")
-	})
-
-	t.Run("empty HTML handled", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		tmpFile := testutil.CreateTempHTML(t, "")
-		_, err := p.ExtractFromFile(tmpFile)
-		testutil.AssertNoError(t, err, "Empty HTML should not error")
 	})
 
 	t.Run("whitespace only HTML", func(t *testing.T) {

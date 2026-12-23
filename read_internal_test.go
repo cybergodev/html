@@ -564,12 +564,9 @@ func TestReadPageEmptyAndErrors(t *testing.T) {
 	if _, err := ReadPage([]byte("<html><body>way more than sixteen bytes of content here</body></html>"), cfg); !errors.Is(err, ErrInputTooLarge) {
 		t.Fatalf("oversize error = %v, want ErrInputTooLarge", err)
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := ReadPageWithContext(ctx, []byte("<p>x</p>")); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled context error = %v, want context.Canceled", err)
-	}
+	// The cancelled-context case is pinned by layer_equivalence_test.go's
+	// TestPublicAPIPreCancelledContext and the reader-mode WithContext tables
+	// below, so it is not repeated here.
 }
 
 func TestReadPageCustomScorerFallback(t *testing.T) {
@@ -705,7 +702,13 @@ func TestReadPageChromeTableCounterAlignment(t *testing.T) {
 	}
 }
 
-func TestReadPageFromFileToMarkdown(t *testing.T) {
+// TestReadPageFromFileVariants merges the three former FromFile tests
+// (TestReadPageFromFile, TestReadPageFromFileToMarkdown,
+// TestReadPageFromFileToMarkdownText): every reader-mode FromFile entry point
+// is driven on the same fixture file, each variant's processor form must agree
+// byte-for-byte with its package-level form, and the ReadPageFromFile row
+// pins the section kinds and title.
+func TestReadPageFromFileVariants(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "page.html")
@@ -713,47 +716,99 @@ func TestReadPageFromFileToMarkdown(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	// Package-level, config-passing form.
-	out, err := ReadPageFromFileToMarkdown(path)
-	if err != nil {
-		t.Fatalf("ReadPageFromFileToMarkdown: %v", err)
-	}
-	for _, want := range []string{
-		"# Example News",
-		"# Header", // the nav is nested in the header, so the section label is Header
-		"[Tech](/tech)",
-		"# Main Content",
-		"# Quarterly Results Announced",
-		"# Footer",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("output missing %q:\n%s", want, out)
-		}
+	tests := []struct {
+		name string
+		// proc renders the file through one processor entry point; the return
+		// value is the variant's primary text output (the markdown text, or
+		// the ReadResult view's rendered text).
+		proc         func(p *Processor, path string) (string, error)
+		pkg          func(path string) (string, error)
+		wantContains []string
+		denyContains []string
+	}{
+		{
+			name: "ReadPageFromFile",
+			proc: func(p *Processor, path string) (string, error) {
+				page, err := p.ReadPageFromFile(path)
+				if err != nil {
+					return "", err
+				}
+				return page.RenderText(), nil
+			},
+			pkg: func(path string) (string, error) {
+				page, err := ReadPageFromFile(path)
+				if err != nil {
+					return "", err
+				}
+				return page.RenderText(), nil
+			},
+		},
+		{
+			name: "ReadPageFromFileToMarkdown",
+			proc: func(p *Processor, path string) (string, error) {
+				return p.ReadPageFromFileToMarkdown(path)
+			},
+			pkg: func(path string) (string, error) { return ReadPageFromFileToMarkdown(path) },
+			wantContains: []string{
+				"# Example News",
+				"# Header", // the nav is nested in the header, so the section label is Header
+				"[Tech](/tech)",
+				"# Main Content",
+				"# Quarterly Results Announced",
+				"# Footer",
+			},
+		},
+		{
+			name: "ReadPageFromFileToMarkdownText",
+			proc: func(p *Processor, path string) (string, error) {
+				return p.ReadPageFromFileToMarkdownText(path)
+			},
+			pkg:          func(path string) (string, error) { return ReadPageFromFileToMarkdownText(path) },
+			wantContains: []string{"# Header", "Tech"},
+			denyContains: []string{"](/tech)"},
+		},
 	}
 
-	// Processor form on the same file.
-	p, err := New()
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = p.Close() }()
-	out2, err := p.ReadPageFromFileToMarkdown(path)
-	if err != nil {
-		t.Fatalf("Processor.ReadPageFromFileToMarkdown: %v", err)
-	}
-	if out2 != out {
-		t.Errorf("processor and package-level outputs differ (%d vs %d bytes)", len(out2), len(out))
-	}
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-func TestReadPageFromFile(t *testing.T) {
-	t.Parallel()
+			p, err := New()
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			defer func() { _ = p.Close() }()
 
-	path := filepath.Join(t.TempDir(), "page.html")
-	if err := os.WriteFile(path, []byte(readerDoc), 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
+			out, err := tt.proc(p, path)
+			if err != nil {
+				t.Fatalf("%s: %v", tt.name, err)
+			}
+
+			for _, want := range tt.wantContains {
+				if !strings.Contains(out, want) {
+					t.Errorf("output missing %q:\n%s", want, out)
+				}
+			}
+			for _, banned := range tt.denyContains {
+				if strings.Contains(out, banned) {
+					t.Errorf("output leaked %q:\n%s", banned, out)
+				}
+			}
+
+			// The package-level form must agree byte-for-byte with the
+			// processor form (the former tests pinned this parity per variant).
+			pkgOut, err := tt.pkg(path)
+			if err != nil {
+				t.Fatalf("package-level %s: %v", tt.name, err)
+			}
+			if pkgOut != out {
+				t.Errorf("processor and package-level outputs differ (%d vs %d bytes)", len(pkgOut), len(out))
+			}
+		})
 	}
 
+	// The ReadPageFromFile section kinds are pinned once here (kept from the
+	// former TestReadPageFromFile).
 	page, err := ReadPageFromFile(path)
 	if err != nil {
 		t.Fatalf("ReadPageFromFile: %v", err)
@@ -764,20 +819,6 @@ func TestReadPageFromFile(t *testing.T) {
 	}
 	if page.Title != "Example News" {
 		t.Fatalf("Title = %q, want %q", page.Title, "Example News")
-	}
-
-	// Processor form produces the same view.
-	p, err := New()
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = p.Close() }()
-	page2, err := p.ReadPageFromFile(path)
-	if err != nil {
-		t.Fatalf("Processor.ReadPageFromFile: %v", err)
-	}
-	if page2.Title != page.Title || page2.RenderText() != page.RenderText() {
-		t.Errorf("processor and package-level results differ")
 	}
 }
 
@@ -1177,26 +1218,6 @@ func TestReadPageToMarkdownText(t *testing.T) {
 	}
 }
 
-func TestReadPageFromFileToMarkdownText(t *testing.T) {
-	t.Parallel()
-
-	path := filepath.Join(t.TempDir(), "page.html")
-	if err := os.WriteFile(path, []byte(readerDoc), 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-
-	out, err := ReadPageFromFileToMarkdownText(path)
-	if err != nil {
-		t.Fatalf("ReadPageFromFileToMarkdownText: %v", err)
-	}
-	if !strings.Contains(out, "# Header") || !strings.Contains(out, "Tech") {
-		t.Errorf("output missing structure/labels:\n%s", out)
-	}
-	if strings.Contains(out, "](/tech)") {
-		t.Errorf("link-free file form leaked links:\n%s", out)
-	}
-}
-
 func TestReadPageLinkLabelImages(t *testing.T) {
 	t.Parallel()
 
@@ -1587,8 +1608,8 @@ func TestRemoveImageTokenSpansMalformed(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := removeImageTokenSpans(tc.in); got != tc.want {
-				t.Errorf("removeImageTokenSpans(%q) = %q, want %q", tc.in, got, tc.want)
+			if got := string(removeImageTokenSpans(nil, tc.in)); got != tc.want {
+				t.Errorf("removeImageTokenSpans(nil, %q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}
@@ -1636,4 +1657,51 @@ func TestReaderDirectGuards(t *testing.T) {
 			t.Errorf("ReadPage(ExtractArticle=false) lost body content: %+v", res)
 		}
 	})
+}
+
+// TestReadPageBareBodyText pins the bare-text coverage end to end: the Extract
+// path's body fallback always extracted body-level bare text, but before the
+// text-run specs existed (internal.collectSections) ReadPage returned ZERO
+// sections for the same document — a silent data-loss divergence between the
+// two layers on a legal HTML shape.
+func TestReadPageBareBodyText(t *testing.T) {
+	t.Parallel()
+
+	page, err := ReadPage([]byte("<html><body>Hello bare text world</body></html>"))
+	if err != nil {
+		t.Fatalf("ReadPage: %v", err)
+	}
+	if len(page.Sections) != 1 {
+		t.Fatalf("sections = %d, want 1 (the bare text run as main)", len(page.Sections))
+	}
+	sec := page.Sections[0]
+	if sec.Kind != SectionMain {
+		t.Errorf("kind = %q, want %q", sec.Kind, SectionMain)
+	}
+	if sec.PlainText != "Hello bare text world" {
+		t.Errorf("plain text = %q, want %q", sec.PlainText, "Hello bare text world")
+	}
+	if sec.WordCount != 4 {
+		t.Errorf("word count = %d, want 4", sec.WordCount)
+	}
+
+	// Text flanking a block element is covered too: the pre-fix behavior
+	// dropped BOTH flanking runs and broke document order.
+	page, err = ReadPage([]byte("<body>Intro line <div>block content</div> outro line</body>"))
+	if err != nil {
+		t.Fatalf("ReadPage(mixed): %v", err)
+	}
+	if len(page.Sections) != 3 {
+		t.Fatalf("mixed sections = %d (%v), want 3 (text, block, text)", len(page.Sections), readerSectionKinds(t, page))
+	}
+	var joined strings.Builder
+	for _, s := range page.Sections {
+		joined.WriteString(s.PlainText)
+		joined.WriteString("\n")
+	}
+	for _, want := range []string{"Intro line", "block content", "outro line"} {
+		if !strings.Contains(joined.String(), want) {
+			t.Errorf("mixed document lost %q across sections:\n%s", want, joined.String())
+		}
+	}
 }

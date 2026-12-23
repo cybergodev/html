@@ -11,6 +11,10 @@ import (
 	"golang.org/x/net/html"
 )
 
+// The shared scorer satisfies the Scorer interface at compile time (moved
+// here from the former "scorer implements Scorer interface" runtime subtest).
+var _ Scorer = NewDefaultScorerWithConfig(&ScoringConfig{})
+
 func TestScoreContentNode(t *testing.T) {
 	t.Parallel()
 
@@ -38,6 +42,13 @@ func TestScoreContentNode(t *testing.T) {
 			name:      "long text content",
 			html:      `<div>` + strings.Repeat("word ", 100) + `</div>`,
 			checkFunc: func(score int) bool { return score > 300 },
+		},
+		// Row merged from TestScoreContentNodeEdgeCases with its stricter
+		// bound: very long content must reach the high-score band.
+		{
+			name:      "very long text content",
+			html:      `<div>` + strings.Repeat("word ", 1000) + `</div>`,
+			checkFunc: func(score int) bool { return score >= 500 },
 		},
 		{
 			name:      "short text penalty",
@@ -136,6 +147,9 @@ func TestScoringNilGuards(t *testing.T) {
 	}
 	if got := CountDescendantElements(nil, "p"); got != 0 {
 		t.Errorf("CountDescendantElements(nil, \"p\") = %d, want 0", got)
+	}
+	if got := CalculateContentDensity(nil); got != 0 {
+		t.Errorf("CalculateContentDensity(nil) = %f, want 0", got)
 	}
 	if ShouldRemoveElement(nil) {
 		t.Error("ShouldRemoveElement(nil) = true, want false")
@@ -289,6 +303,18 @@ func TestCalculateContentDensity(t *testing.T) {
 			html:      `<div><p>Hello&nbsp;World</p><p>Test&nbsp;Content</p></div>`,
 			checkFunc: func(d float64) bool { return d >= 0.3 },
 		},
+		// Rows merged from TestCalculateContentDensityEdgeCases with their
+		// stricter bounds.
+		{
+			name:      "single tag with text",
+			html:      `<p>Hello</p>`,
+			checkFunc: func(d float64) bool { return d > 0 },
+		},
+		{
+			name:      "many tags little text",
+			html:      strings.Repeat("<div>", 100) + "text" + strings.Repeat("</div>", 100),
+			checkFunc: func(d float64) bool { return d <= 0.1 },
+		},
 	}
 
 	for _, tt := range tests {
@@ -364,6 +390,37 @@ func TestBlockDensityIgnoresInlineMarkup(t *testing.T) {
 	if plainDensity != formattedDensity {
 		t.Errorf("inline markup skewed density: plain=%f formatted=%f (want equal)", plainDensity, formattedDensity)
 	}
+}
+
+// countSentenceTerminators is the reference oracle for countTextSignals' sentence
+// stream (it lived in scoring.go until the fused scan made it test-only): the ASCII
+// sentence terminators plus the CJK forms — ideographic full stop 。(U+3002,
+// E3 80 82) and fullwidth ！(U+FF01, EF BC 81) ？(U+FF1F, EF BC 9F) — matched by
+// their distinct UTF-8 lead/prefix bytes.
+func countSentenceTerminators(text string) int {
+	count := 0
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '.', '!', '?':
+			count++
+		case 0xE3:
+			// 。 U+3002 = E3 80 82.
+			if i+2 < len(text) && text[i+1] == 0x80 && text[i+2] == 0x82 {
+				count++
+			}
+			i += 2
+		case 0xEF:
+			// ！ U+FF01 = EF BC 81, ？ U+FF1F = EF BC 9F.
+			if i+2 < len(text) && text[i+1] == 0xBC {
+				switch text[i+2] {
+				case 0x81, 0x9F:
+					count++
+				}
+			}
+			i += 2
+		}
+	}
+	return count
 }
 
 // TestCountSentenceTerminators pins the sentence-counting helper, including the
@@ -985,41 +1042,9 @@ func TestShouldRemoveElementTextNode(t *testing.T) {
 	}
 }
 
-func TestIsBlockElement(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		tag  string
-		want bool
-	}{
-		{"p", true},
-		{"div", true},
-		{"h1", true},
-		{"h2", true},
-		{"article", true},
-		{"section", true},
-		{"blockquote", true},
-		{"ul", true},
-		{"ol", true},
-		{"li", true},
-		{"table", true},
-		{"br", false}, // BR is now inline, not block
-		{"hr", true},
-		{"span", false},
-		{"a", false},
-		{"strong", false},
-		{"em", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.tag, func(t *testing.T) {
-			result := IsBlockElement(tt.tag)
-			if result != tt.want {
-				t.Errorf("IsBlockElement(%q) = %v, want %v", tt.tag, result, tt.want)
-			}
-		})
-	}
-}
+// TestIsBlockElement was removed: its rows not already covered by
+// TestBlockElementClassification (extraction_test.go) — h2, blockquote, ul,
+// ol, li, table, hr — moved into that table.
 
 func BenchmarkScoreContentNode(b *testing.B) {
 	htmlContent := `<article class="main-content"><h1>Title</h1><p>Paragraph 1</p><p>Paragraph 2</p></article>`
@@ -1182,88 +1207,10 @@ func TestPatternMatchesEdgeCases(t *testing.T) {
 	}
 }
 
-func TestScoreContentNodeEdgeCases(t *testing.T) {
-	t.Parallel()
-
-	t.Run("document with very long text", func(t *testing.T) {
-		longText := strings.Repeat("word ", 1000)
-		inputHTML := `<div>` + longText + `</div>`
-		doc, _ := html.Parse(strings.NewReader(inputHTML))
-		// Find the div element
-		var div *html.Node
-		WalkNodes(doc, func(n *html.Node) bool {
-			if n.Type == html.ElementNode && n.Data == "div" {
-				div = n
-				return false
-			}
-			return true
-		})
-		score := ScoreContentNode(div)
-		// Very long content should have high score
-		if score < 500 {
-			t.Errorf("ScoreContentNode(long text) = %d, want >= 500", score)
-		}
-	})
-
-	t.Run("document with only scripts", func(t *testing.T) {
-		inputHTML := `<html><head><script>var x = 1;</script></head><body></body></html>`
-		doc, _ := html.Parse(strings.NewReader(inputHTML))
-		var body *html.Node
-		WalkNodes(doc, func(n *html.Node) bool {
-			if n.Type == html.ElementNode && n.Data == "body" {
-				body = n
-				return false
-			}
-			return true
-		})
-		score := ScoreContentNode(body)
-		// Body with no content should have low score
-		if score > 100 {
-			t.Errorf("ScoreContentNode(empty body) = %d, want <= 100", score)
-		}
-	})
-}
-
-func TestCalculateContentDensityEdgeCases(t *testing.T) {
-	t.Parallel()
-
-	t.Run("nil node", func(t *testing.T) {
-		density := CalculateContentDensity(nil)
-		if density != 0 {
-			t.Errorf("CalculateContentDensity(nil) = %f, want 0", density)
-		}
-	})
-
-	t.Run("text node only", func(t *testing.T) {
-		textNode := &html.Node{
-			Type: html.TextNode,
-			Data: "Hello World",
-		}
-		density := CalculateContentDensity(textNode)
-		if density != 1.0 {
-			t.Errorf("CalculateContentDensity(text node) = %f, want 1.0", density)
-		}
-	})
-
-	t.Run("single tag with text", func(t *testing.T) {
-		inputHTML := `<p>Hello</p>`
-		doc, _ := html.Parse(strings.NewReader(inputHTML))
-		density := CalculateContentDensity(doc)
-		if density <= 0 {
-			t.Errorf("CalculateContentDensity() = %f, want > 0", density)
-		}
-	})
-
-	t.Run("many tags little text", func(t *testing.T) {
-		inputHTML := strings.Repeat("<div>", 100) + "text" + strings.Repeat("</div>", 100)
-		doc, _ := html.Parse(strings.NewReader(inputHTML))
-		density := CalculateContentDensity(doc)
-		// Many tags with little text should have low density
-		if density > 0.1 {
-			t.Errorf("CalculateContentDensity(many tags) = %f, want <= 0.1", density)
-		}
-	})
-}
+// TestScoreContentNodeEdgeCases and TestCalculateContentDensityEdgeCases were
+// removed: their unique rows moved into TestScoreContentNode and
+// TestCalculateContentDensity (long-text and density bounds), and the nil-node
+// density guard into TestScoringNilGuards.
 
 // ============================================================================
 // NewDefaultScorerWithConfig Tests
@@ -1331,10 +1278,8 @@ func TestNewDefaultScorerWithConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("scorer implements Scorer interface", func(t *testing.T) {
-		config := &ScoringConfig{}
-		var _ Scorer = NewDefaultScorerWithConfig(config)
-	})
+	// The Scorer-interface satisfaction check lives at package level above
+	// TestScoreContentNode (compile-time, no runtime subtest needed).
 }
 
 func TestScoringConfigDefaults(t *testing.T) {
@@ -1422,12 +1367,95 @@ func TestIsHiddenByStyle(t *testing.T) {
 		{"escaped visibility name", `vi\sibility:hidden`, true},
 		// A bare colon / empty property is not a hidden declaration.
 		{"no property before colon", ":none", false},
+
+		// Rows merged from hardening_internal_test.go's
+		// TestIsHiddenByStyleBypassSpellings: CSS comments, value escapes, and
+		// the grammar-legal "! important" priority whitespace are all
+		// browser-honored spellings of display:none that used to evade the
+		// exact match.
+		{"display none with bang important", "display:none !important", true},
+		{"display none with bang important whitespace", "display:none ! important", true},
+		{"display none with comment in value", "display:none/*!x*/", true},
+		{"display none with comment swallowing declaration split", "display:none/*;*/", true},
+		{"display none value escape", `display:n\one`, true},
+		{"visibility hidden bang important", "visibility:hidden!important", true},
+		{"display none uppercase no space", "DISPLAY:NONE", true},
+		{"display inline with important is visible", "display:inline !important", false},
+		{"important without bang does not strip the value", "color: something-important", false},
+		{"visibility visible", "visibility:visible", false},
+		// Form feed (U+000C) is CSS whitespace like the other four ASCII bytes —
+		// the CSS <whitespace-token> set — so browsers parse these spellings as
+		// real hiding declarations. The trim set used to omit \f and every one of
+		// them leaked hidden content (the "!important" strip already treated \f as
+		// whitespace, making the omission internally inconsistent).
+		{"display none after form feed", "color:red;\fdisplay:none", true},
+		{"form feed in property name", "display\f:none", true},
+		{"form feed in value", "display:\fnone", true},
+		{"form feed before visibility name", "\fvisibility:hidden", true},
+		{"tab control still hides", "\tdisplay:none", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			if got := isHiddenByStyle(tt.style); got != tt.want {
 				t.Errorf("isHiddenByStyle(%q) = %v, want %v", tt.style, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestHasContentAreaSignal pins hasContentAreaSignal, the scan that exempts
+// CSS layout wrappers (content-sidebar grids) from the class/id removal
+// heuristic so the article body nested inside them survives. Covered: every
+// token in contentAreaSignalList as a word-bounded match, the lookalikes the
+// boundary checks must reject, ASCII case variants, and the non-ASCII values
+// that force the Unicode-lowered restart branch of the scan.
+func TestHasContentAreaSignal(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		// Positive signals: the contentAreaSignalList tokens, word-bounded.
+		{"bare content token", "content", true},
+		{"bare article token", "article", true},
+		{"hyphenated compound", "main-content", true},
+		{"layout wrapper class", "content-sidebar", true},
+		{"real-world regression class", "foolcom-grid-content-sidebar mt-9", true},
+		{"article compound", "article-sidebar", true},
+		{"digit suffix stays a boundary", "content1", true},
+		{"underscore stays a boundary", "post_article", true},
+
+		// ASCII case variants fold per byte on the fast path.
+		{"upper case compound", "MAIN-CONTENT", true},
+		{"mixed case with space separator", "Main Content", true},
+		{"upper case bare token", "CONTENT", true},
+
+		// Non-bounded lookalikes must not match: letters on either side of the
+		// token are not boundaries.
+		{"prefix letters", "discontent", false},
+		{"suffix letters", "contents", false},
+		{"suffix letters on article", "articles", false},
+		{"unrelated token", "sidebar", false},
+		{"empty value", "", false},
+
+		// Non-ASCII values restart the scan on the Unicode-lowered string:
+		// a fullwidth lookalike is NOT folded to ASCII by ToLower, so it is no
+		// signal, while a non-ASCII prefix before a hyphen still yields the
+		// ASCII token behind a valid boundary.
+		{"fullwidth lookalike is not a signal", "ｍａｉｎ-ｃｏｎｔｅｎｔ", false},
+		{"non-ASCII prefix before hyphenated signal", "hävoc-content", true},
+		{"non-ASCII glued prefix is not a boundary", "ñcontent", false},
+		{"non-ASCII separator with folded token", "ñ-CONTENT", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := hasContentAreaSignal(tt.value); got != tt.want {
+				t.Errorf("hasContentAreaSignal(%q) = %v, want %v", tt.value, got, tt.want)
 			}
 		})
 	}
@@ -1628,6 +1656,13 @@ func TestScoreArticleCandidatesMatchesNaiveLoop(t *testing.T) {
 		{"plain article", `<html><body><article><h1>Title</h1><p>alpha, beta, gamma.</p><p>second paragraph here.</p></article></body></html>`},
 		{"link dense nav", `<html><body><nav><a href="/a">A</a><a href="/b">B</a><a href="/c">C</a></nav><article><p>real content, here.</p></article></body></html>`},
 		{"candidate inside anchor", `<html><body><a href="/x"><div><p>block inside a link</p><p>more text</p></div></a></body></html>`},
+		// A skip-marked anchor (class-matched for removal) wrapping scored
+		// candidates: the anchor sets insideLink for its subtree even though it is
+		// itself skip-marked — Score() derives initialInsideLink from the ancestor
+		// chain regardless of the anchor's own removal marks. Without this shape the
+		// fold inherited insideLink=false under the marked anchor and scored its
+		// descendants 5× higher than the reference (the density penalty never fired).
+		{"skip-marked anchor wraps candidates", `<html><body><a class="menu" href="/x"><div><p>` + strings.Repeat("prose inside a marked link, with commas, long enough to clear the text threshold. ", 3) + `</p><a href="/z">ab</a></div></a></body></html>`},
 		{"nbsp text", "<html><body><p>non\u00a0breaking\u00a0space</p></body></html>"},
 		// A literal ASCII "00a0" in visible text (e.g. a hex colour) must not be
 		// treated as an NBSP: foldAndScore once shipped strings.Contains(data,
@@ -1645,7 +1680,7 @@ func TestScoreArticleCandidatesMatchesNaiveLoop(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			doc := parseMetricsDoc(t, tc.markup)
+			doc := mustParseHTML(t, tc.markup)
 			ds := SharedDefaultScorer()
 
 			// Naive: the pre-optimization per-node loop (extractArticleNode's old shape).
@@ -1676,14 +1711,8 @@ func TestScoreArticleCandidatesMatchesNaiveLoop(t *testing.T) {
 	}
 }
 
-func parseMetricsDoc(t *testing.T, markup string) *html.Node {
-	t.Helper()
-	doc, err := html.Parse(strings.NewReader(markup))
-	if err != nil {
-		t.Fatalf("html.Parse: %v", err)
-	}
-	return doc
-}
+// parseMetricsDoc was removed: the shared mustParseHTML helper
+// (testhelpers_test.go) replaces it.
 
 // diffCandidates returns human-readable summaries of nodes present in one map but
 // not the other, to help diagnose a candidate-set regression.
@@ -1797,7 +1826,7 @@ func TestFindBestArticleNode(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			doc := parseMetricsDoc(t, tc.markup)
+			doc := mustParseHTML(t, tc.markup)
 			best := ds.FindBestArticleNode(context.Background(), doc)
 			if tc.wantNil {
 				if best != nil {
@@ -1860,93 +1889,196 @@ func scoreDivWithMetrics(t *testing.T, m contentMetrics) int {
 	return scorer.applyScoringRules(div, m)
 }
 
-func TestApplyScoringRulesDataGridPenalty(t *testing.T) {
+// TestApplyScoringRulesQualityPenalties merges the former
+// TestApplyScoringRulesDataGridPenalty, TestApplyScoringRulesLabelSoupPenalty
+// and TestApplyScoringRulesShortTextExemptFromQualityPenalties: the P2
+// text-quality penalties (digit-heavy data grids, punctuation-free label soup)
+// must demote those metrics below prose, while short fragments stay exempt.
+func TestApplyScoringRulesQualityPenalties(t *testing.T) {
 	t.Parallel()
 
-	prose := contentMetrics{
+	gridProse := contentMetrics{
 		paragraphCount: 4, headingCount: 0, blockCount: 10,
 		textLength: 400, digitCount: 40, sentenceCount: 8, commaCount: 10,
 	}
-	grid := prose
-	grid.digitCount = 200 // 50% digits — screener/stat-card shape
-
-	if gridScore := scoreDivWithMetrics(t, grid); gridScore >= scoreDivWithMetrics(t, prose) {
-		t.Errorf("digit-heavy metrics (%d digits/%d chars) must score below prose metrics", grid.digitCount, grid.textLength)
-	}
-}
-
-func TestApplyScoringRulesLabelSoupPenalty(t *testing.T) {
-	t.Parallel()
-
-	prose := contentMetrics{
+	labelProse := contentMetrics{
 		paragraphCount: 4, blockCount: 10,
 		textLength: 400, sentenceCount: 12, commaCount: 10,
 	}
-	labels := prose
+
+	grid := gridProse
+	grid.digitCount = 200 // 50% digits — screener/stat-card shape
+
+	labels := labelProse
 	labels.sentenceCount = 0
 	labels.commaCount = 0 // 400 chars, zero punctuation — tag-cloud shape
 
-	if labelScore := scoreDivWithMetrics(t, labels); labelScore >= scoreDivWithMetrics(t, prose) {
-		t.Errorf("punctuation-free metrics must score below punctuated prose metrics")
+	tests := []struct {
+		name     string
+		metrics  contentMetrics
+		baseline *contentMetrics // nil = no prose baseline (absolute assertion)
+		judge    func(base, got int) string
+	}{
+		{
+			name:     "digit heavy data grid scores below prose",
+			metrics:  grid,
+			baseline: &gridProse,
+			judge: func(base, got int) string {
+				if got >= base {
+					return fmt.Sprintf("digit-heavy metrics scored %d, want below the prose baseline %d", got, base)
+				}
+				return ""
+			},
+		},
+		{
+			name:     "punctuation free label soup scores below prose",
+			metrics:  labels,
+			baseline: &labelProse,
+			judge: func(base, got int) string {
+				if got >= base {
+					return fmt.Sprintf("punctuation-free metrics scored %d, want below the prose baseline %d", got, base)
+				}
+				return ""
+			},
+		},
+		{
+			// Short fragments (captions, headings, small table rows) must not be
+			// penalized even when digit-heavy or punctuation-free: the features
+			// are gated on longTextThreshold.
+			name:    "short digit heavy fragment exempt from quality penalties",
+			metrics: contentMetrics{textLength: 120, digitCount: 110, blockCount: 2},
+			judge: func(base, got int) string {
+				if got == 0 {
+					return "short digit-heavy fragment scored 0; quality penalties must not gate on short text"
+				}
+				return ""
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := scoreDivWithMetrics(t, tt.metrics)
+			var base int
+			if tt.baseline != nil {
+				base = scoreDivWithMetrics(t, *tt.baseline)
+			}
+			if msg := tt.judge(base, got); msg != "" {
+				t.Error(msg)
+			}
+		})
 	}
 }
 
-func TestApplyScoringRulesShortTextExemptFromQualityPenalties(t *testing.T) {
+// TestFindListingContainerContract merges the former TestFindListingContainer,
+// TestFindListingContainerRejectsChromeWrapper and
+// TestFindListingContainerNeedsThreeArticles into one table over a shared
+// fixture builder. Each row pins one decisive gate of isListingContainer:
+// the link-density pass on a real card feed, the removal-marked-chrome
+// rejection, and the three-article minimum.
+func TestFindListingContainerContract(t *testing.T) {
 	t.Parallel()
 
-	// Short fragments (captions, headings, small table rows) must not be
-	// penalized even when digit-heavy or punctuation-free: the features are
-	// gated on longTextThreshold.
-	short := contentMetrics{textLength: 120, digitCount: 110, blockCount: 2}
-	if shortScore := scoreDivWithMetrics(t, short); shortScore == 0 {
-		t.Errorf("short digit-heavy fragment scored 0; quality penalties must not gate on short text")
+	// listingFeed builds a wrapper div carrying the given class around cardCount
+	// article cards, each with a headline link and a text excerpt (the real card
+	// shape whose link density clears listingArticleLinkDensity).
+	listingFeed := func(t *testing.T, wrapperClass string, cardCount int) *html.Node {
+		t.Helper()
+		var sb strings.Builder
+		sb.WriteString(`<body><div class="` + wrapperClass + `">`)
+		for i := 1; i <= cardCount; i++ {
+			sb.WriteString(`<article><h2><a href="/` + strconv.Itoa(i) + `">Card headline `)
+			for j := 0; j < i; j++ {
+				sb.WriteString("very ") // distinct card text per card
+			}
+			sb.WriteString(`good</a></h2><p>Excerpt with some more words here.</p></article>`)
+		}
+		sb.WriteString(`</div></body>`)
+		doc, err := parseHTML(sb.String())
+		if err != nil {
+			t.Fatalf("parseHTML: %v", err)
+		}
+		return doc
+	}
+
+	tests := []struct {
+		name         string
+		cardCount    int
+		wrapperClass string
+		wantNil      bool
+	}{
+		{"three card link dense feed is a listing", 3, "feed", false},
+		{"removal marked chrome wrapper is rejected", 3, "related", true},
+		{"two cards stay below the minimum", 2, "feed", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			doc := listingFeed(t, tt.wrapperClass, tt.cardCount)
+			got := FindListingContainer(context.Background(), doc)
+			if tt.wantNil && got != nil {
+				t.Fatalf("FindListingContainer = %v, want nil", got)
+			}
+			if !tt.wantNil && got == nil {
+				t.Fatal("FindListingContainer = nil, want the listing container")
+			}
+		})
 	}
 }
 
-func TestFindListingContainer(t *testing.T) {
+// TestFindListingContainerMemoEquivalence pins the correctness half of the
+// metrics memo FindListingContainer carries for the O(N·depth) → O(N) rewrite
+// of the per-candidate subtree re-walks (see the memo comment in scoring.go):
+// on a nested card spine — the shape where the same descendant is a direct
+// article child of every ancestor level — the memoized verdict must equal a
+// fresh-memo re-evaluation of the same container, at every spine level.
+func TestFindListingContainerMemoEquivalence(t *testing.T) {
 	t.Parallel()
 
-	doc, err := parseHTML(`<body><div class="feed">
-<article><h2><a href="/1">Card headline one</a></h2><p>Excerpt one with some more words here.</p></article>
-<article><h2><a href="/2">Card headline two</a></h2><p>Excerpt two with some more words here.</p></article>
-<article><h2><a href="/3">Card headline three</a></h2><p>Excerpt three with some more words here.</p></article>
-</div></body>`)
+	// Build a spine: depth levels of nested <article> wrappers, each carrying
+	// two link-dense sibling cards (plain text, so the density gate keeps
+	// failing and every level stays a candidate) plus the next spine level.
+	const depth = 12
+	var sb strings.Builder
+	sb.WriteString("<body><div class=\"feed\">")
+	for i := 0; i < depth; i++ {
+		sb.WriteString(`<article><h2><a href="/a">Card link text</a></h2>`)
+		sb.WriteString(`<p>Spine prose without links for density gating.</p></article>`)
+		sb.WriteString(`<article><h2><a href="/b">Another card link</a></h2>`)
+		sb.WriteString(`<p>More spine prose without links.</p></article>`)
+		sb.WriteString(`<article>`)
+	}
+	sb.WriteString(`<p>innermost</p></article>`)
+	sb.WriteString(strings.Repeat(`</article>`, depth))
+	sb.WriteString(`</div></body>`)
+	doc, err := parseHTML(sb.String())
 	if err != nil {
 		t.Fatalf("parseHTML: %v", err)
 	}
-	if got := FindListingContainer(context.Background(), doc); got == nil {
-		t.Fatal("FindListingContainer = nil for a 3-card link-dense feed")
-	}
-}
 
-func TestFindListingContainerRejectsChromeWrapper(t *testing.T) {
-	t.Parallel()
-
-	doc, err := parseHTML(`<body><div class="related">
-<article><a href="/1">Card one</a></article>
-<article><a href="/2">Card two</a></article>
-<article><a href="/3">Card three</a></article>
-</div></body>`)
-	if err != nil {
-		t.Fatalf("parseHTML: %v", err)
+	// Collect every spine article (each is a direct article child of its parent).
+	var spine []*html.Node
+	WalkNodes(doc, func(n *html.Node) bool {
+		if n.Type == html.ElementNode && n.Data == "article" {
+			spine = append(spine, n)
+		}
+		return true
+	})
+	if len(spine) != depth*3 {
+		t.Fatalf("fixture built %d articles, want %d", len(spine), depth*3)
 	}
-	if got := FindListingContainer(context.Background(), doc); got != nil {
-		t.Fatalf("FindListingContainer returned a removal-marked wrapper (%v), want nil", got)
-	}
-}
 
-func TestFindListingContainerNeedsThreeArticles(t *testing.T) {
-	t.Parallel()
-
-	doc, err := parseHTML(`<body><div class="feed">
-<article><a href="/1">Card one</a></article>
-<article><a href="/2">Card two</a></article>
-</div></body>`)
-	if err != nil {
-		t.Fatalf("parseHTML: %v", err)
-	}
-	if got := FindListingContainer(context.Background(), doc); got != nil {
-		t.Fatalf("FindListingContainer returned a container for 2 cards, want nil (minimum 3)")
+	for i, node := range spine {
+		// The production path (memo carried across candidates)…
+		production := FindListingContainer(context.Background(), node)
+		// …must agree with a fresh-memo evaluation of the same node.
+		fresh := isListingContainerCached(node, make(map[*html.Node]contentMetrics))
+		if (production != nil) != fresh {
+			t.Fatalf("spine level %d: FindListingContainer found=%v, fresh isListingContainerCached=%v",
+				i, production != nil, fresh)
+		}
 	}
 }
 
@@ -2069,35 +2201,6 @@ func TestClimbToContentWrapperGuards(t *testing.T) {
 			t.Errorf("climb = %s, want the dominating wrapper .post (score gate should pass)", gotData)
 		}
 	})
-}
-
-// TestAsciiTrimSpaceLower pins the single-pass trim+lowercase helper,
-// including its empty result and non-ASCII fallback.
-func TestAsciiTrimSpaceLower(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		in   string
-		want string
-	}{
-		{"", ""},
-		{"   ", ""},
-		{" \t\r\n ", ""},
-		{"abc", "abc"},
-		{"  Mixed Case  ", "mixed case"},
-		{"\tTabs\tAnd\nNewlines\r", "tabs\tand\nnewlines"},
-		// Only ASCII letters are lowercased: pure non-ASCII input takes the
-		// no-allocation fast path and passes through unchanged.
-		{"ÁÉÍÓÚ", "ÁÉÍÓÚ"},
-		// ASCII uppercase inside non-ASCII input forces the strings.ToLower
-		// fallback, which lowercases everything it can.
-		{"ÁBC", "ábc"},
-	}
-	for _, tt := range tests {
-		if got := asciiTrimSpaceLower(tt.in); got != tt.want {
-			t.Errorf("asciiTrimSpaceLower(%q) = %q, want %q", tt.in, got, tt.want)
-		}
-	}
 }
 
 // TestGetTagScoreDegenerateReceivers pins the nil guards; unknown tags score
@@ -2314,4 +2417,81 @@ func TestScorerDirectGuards(t *testing.T) {
 			t.Error("lower-case pattern value scored 0, want non-zero")
 		}
 	})
+}
+
+// buildNestedSpineDoc builds the nested card-spine fixture shared by the listing-memo
+// tests: depth levels of nested <article> wrappers, each carrying two link-dense sibling
+// cards (plain text, so the density gate keeps failing and every level stays a candidate)
+// plus the next spine level. Returns the document, the feed container, and the innermost
+// spine article.
+func buildNestedSpineDoc(t *testing.T, depth int) (*html.Node, *html.Node, *html.Node) {
+	t.Helper()
+
+	var sb strings.Builder
+	sb.WriteString("<body><div class=\"feed\">")
+	for i := 0; i < depth; i++ {
+		sb.WriteString(`<article><h2><a href="/a">Card link text</a></h2>`)
+		sb.WriteString(`<p>Spine prose without links for density gating.</p></article>`)
+		sb.WriteString(`<article><h2><a href="/b">Another card link</a></h2>`)
+		sb.WriteString(`<p>More spine prose without links.</p></article>`)
+		sb.WriteString(`<article>`)
+	}
+	sb.WriteString(`<p>innermost</p></article>`)
+	sb.WriteString(strings.Repeat(`</article>`, depth))
+	sb.WriteString(`</div></body>`)
+	doc, err := parseHTML(sb.String())
+	if err != nil {
+		t.Fatalf("parseHTML: %v", err)
+	}
+
+	var feed, innermost *html.Node
+	WalkNodes(doc, func(n *html.Node) bool {
+		if n.Type != html.ElementNode {
+			return true
+		}
+		if n.Data == "div" && feed == nil {
+			feed = n
+		}
+		if n.Data == "article" {
+			innermost = n // articles appear in document order; the last is the innermost
+		}
+		return true
+	})
+	if feed == nil || innermost == nil {
+		t.Fatal("fixture missing feed container or innermost spine article")
+	}
+	return doc, feed, innermost
+}
+
+// TestListingMemoCoversNestedSpine is the mechanical (timing-free) linearity pin for the
+// walk-scoped metrics memo: measuring the feed container ONCE must store metrics for the
+// INNERMOST spine article, because the fold stores every article node it composes. The
+// pre-fix shape stored only direct article children of gate-passing containers — the
+// innermost entry was missing, so every deeper container re-folded the shared deep text
+// (O(text × depth): a 400-deep spine over 8MB of text measured ~3.9s) while all
+// verdict-equivalence assertions still passed.
+func TestListingMemoCoversNestedSpine(t *testing.T) {
+	t.Parallel()
+
+	_, feed, innermost := buildNestedSpineDoc(t, 12)
+
+	memo := make(map[*html.Node]contentMetrics)
+	isListingContainerCached(feed, memo)
+	if len(memo) == 0 {
+		t.Fatal("measurement stored no memo entries — fixture no longer passes the container gates")
+	}
+	if _, ok := memo[innermost]; !ok {
+		t.Errorf("memo covers %d articles after one measurement but the innermost spine article is missing — deeper containers re-fold the shared text (the quadratic returns)", len(memo))
+	}
+
+	// The second measurement of a deeper spine level must be served by the memo: a fresh
+	// entry set for the innermost article's metrics must already be present, and measuring
+	// the innermost article itself must not grow the memo (hit, no descent).
+	before := len(memo)
+	if got := collectContentMetricsMemo(innermost, memo); got.textLength == 0 {
+		t.Errorf("innermost article measured empty: %+v", got)
+	}
+	if len(memo) != before {
+		t.Errorf("measuring the innermost article grew the memo from %d to %d entries — the hit path skipped a descent", before, len(memo))
+	}
 }

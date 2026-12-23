@@ -211,10 +211,11 @@ func main() {
 	fmt.Println("-----------------------")
 
 	perfCfg := html.DefaultConfig()
-	perfCfg.MaxCacheEntries = 5000     // More cache for repeated content
-	perfCfg.CacheTTL = 2 * time.Hour   // Longer TTL for stable content
-	perfCfg.WorkerPoolSize = 8         // Match CPU cores for CPU-bound work
-	perfCfg.CacheCleanup = time.Minute // Frequent cleanup for memory efficiency
+	perfCfg.MaxCacheEntries = 5000         // More cache for repeated content
+	perfCfg.CacheTTL = 2 * time.Hour       // Longer TTL for stable content
+	perfCfg.WorkerPoolSize = 8             // Match CPU cores for CPU-bound work
+	perfCfg.CacheCleanup = time.Minute     // Frequent cleanup for memory efficiency
+	perfCfg.MaxCacheMemoryBytes = 64 << 20 // Cap cached-result memory at 64MB (LRU eviction)
 
 	perfProcessor, err := html.New(perfCfg)
 	if err != nil {
@@ -227,7 +228,10 @@ func main() {
 	fmt.Printf("  CacheTTL: %v\n", perfCfg.CacheTTL)
 	fmt.Printf("  MaxCacheMemoryBytes: %d (0 = no byte budget)\n", perfCfg.MaxCacheMemoryBytes)
 	fmt.Printf("  WorkerPoolSize: %d\n", perfCfg.WorkerPoolSize)
-	fmt.Printf("  CacheCleanup: %v\n\n", perfCfg.CacheCleanup)
+	fmt.Printf("  CacheCleanup: %v\n", perfCfg.CacheCleanup)
+	fmt.Println("  (Results larger than the byte budget are never cached;")
+	fmt.Println("   insertion evicts least-recently-used entries until the budget fits.)")
+	fmt.Println()
 
 	// ============================================================
 	// 7. Statistics Monitoring

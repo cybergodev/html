@@ -173,13 +173,32 @@ func (p *Processor) extractAllLinksFromContent(ctx context.Context, htmlContent 
 	default:
 	}
 
-	baseURL := p.config.BaseURL
+	// Trim the caller-supplied base like the detected candidates are trimmed (see
+	// usableDetectedBase): template padding around Config.BaseURL used to defeat the
+	// scheme test and garble every resolved URL, and a whitespace-only value set
+	// baseFromCaller and silently disabled base detection. The dangerous-scheme gate
+	// makes the caller path run ONE scheme policy with the detected path: a caller base
+	// of "javascript:alert(1)/" resolved into every link — and with an HTML inline
+	// format shipped a live script-scheme href in the library's own output. A rejected
+	// caller base is treated as unset, so detection runs (a dangerous base was producing
+	// garbage either way); relative caller bases ("/app/") remain legal and untouched.
+	baseURL := strings.TrimSpace(p.config.BaseURL)
+	// The control-byte gate makes the caller base pass the byte class IsValidURL enforces
+	// on every collected URL: an interior LF/CR/tab survives the trim and the scheme test,
+	// and NormalizeBaseURL does not cut at control bytes — every link resolved against such
+	// a base would inherit the raw byte (a LF in a Markdown destination terminates it).
+	// A rejected caller base is treated as unset, so detection runs — matching the
+	// dangerous-scheme behavior below.
+	if internal.ContainsDangerousScheme(baseURL) || internal.HasControlByte(baseURL) {
+		baseURL = ""
+	}
+	baseFromCaller := baseURL != ""
 	if p.config.ResolveRelativeURLs && baseURL == "" {
 		baseURL = p.detectBaseURL(ctx, doc)
 	}
 
 	linkMap := make(map[string]LinkResource, linkMapCap)
-	p.extractLinksFromDocument(ctx, doc, baseURL, linkMap)
+	p.extractLinksFromDocument(ctx, doc, baseURL, baseFromCaller, linkMap)
 
 	// The link walk aborts on cancellation (WalkNodesCtx), leaving a partial map —
 	// report the cancellation instead of returning the partial link list as a
@@ -205,14 +224,49 @@ func (p *Processor) extractAllLinksFromContent(ctx context.Context, htmlContent 
 	return links, nil
 }
 
+// usableDetectedBase trims a base candidate detected in the document and accepts it only
+// when it is an absolute HTTP(S) or protocol-relative URL that normalizes to a base.
+//
+// Three rejections are deliberate:
+//   - A non-HTTP scheme (about:blank, data:, javascript:) normalizes to "" — not a usable base — and falls through the ladder.
+//   - A dangerous scheme in protocol-relative disguise ("//javascript:…", "//data:…") passes IsExternalURL
+//     (it starts with "//") and NormalizeBaseURL truncates it to a non-empty "base" — but adopting it
+//     made every resolved link carry that scheme prefix ("//javascript:alert(1)/page.html"), output the
+//     library's own scheme policy rejects, while the metadata path dropped the same value.
+//     The shared scheme predicate rejects the candidate so both paths agree.
+//   - A RELATIVE candidate (<base href="/app/">, a relative canonical or og:url) also normalizes to itself,
+//     but resolving against it leaves every link still relative,
+//     silently breaking the "relative URLs are resolved to absolute URLs" contract for consumers that
+//     treat resolved output as absolute (fetchers, dedup stores, allowlist joins).
+//     A relative declaration is therefore not a usable base either and falls through the ladder,
+//     exactly like the non-normalizable schemes.
+//
+// Trimming matches CollectMetadata (which trims the canonical href) and browser behavior:
+// attribute values routinely carry template padding, and a leading space used to defeat
+// hasSchemePrefix/hasHTTPScheme and steer the padded value into the relative branch,
+// garbling every URL resolved against it.
+func usableDetectedBase(candidate string) string {
+	trimmed := strings.TrimSpace(candidate)
+	// HasControlByte keeps detected candidates inside the byte class every collected URL
+	// must pass (IsValidURL rejects bytes < 0x20 and 0x7F): an og:url/canonical content
+	// value preserves interior LF/CR/tab, the scheme gate strips them only for its own
+	// comparison, and resolution composes them raw into every URL steered by the base.
+	if trimmed == "" || !internal.IsExternalURL(trimmed) || internal.ContainsDangerousScheme(trimmed) || internal.HasControlByte(trimmed) {
+		return ""
+	}
+	return internal.NormalizeBaseURL(trimmed)
+}
+
 // detectBaseURL attempts to detect base URL from HTML document.
 // ctx is checked per node; a done context abandons the ladder walk (empty result).
 func (p *Processor) detectBaseURL(ctx context.Context, doc *stdxhtml.Node) string {
 	if baseNode := internal.FindElementByTag(doc, "base"); baseNode != nil {
 		for _, attr := range baseNode.Attr {
 			if attr.Key == "href" && attr.Val != "" {
-				// A <base> value that normalizes to nothing (about:blank, data:, …) is not a usable base: fall through to the canonical / og:url / first-absolute-href ladder below instead of disabling URL resolution for the whole document.
-				if u := internal.NormalizeBaseURL(attr.Val); u != "" {
+				// A <base> value that is not an absolute HTTP(S)/protocol-relative URL —
+				// a non-normalizable scheme (about:blank, data:) or a relative path —
+				// is not a usable base: fall through to the canonical / og:url / first-absolute-href ladder below instead of disabling URL resolution for the whole document.
+				if u := usableDetectedBase(attr.Val); u != "" {
 					return u
 				}
 				break
@@ -264,8 +318,19 @@ func (p *Processor) detectBaseURL(ctx context.Context, doc *stdxhtml.Node) strin
 		default:
 			if firstAbsoluteURL == "" {
 				for _, attr := range n.Attr {
-					if (attr.Key == "href" || attr.Key == "src") && internal.IsExternalURL(attr.Val) {
-						if base := internal.ExtractBaseFromURL(attr.Val); base != "" {
+					// The dangerous-scheme gate matches usableDetectedBase: a protocol-relative
+					// dangerous href ("//javascript:…" — including the one ON the <base> tag
+					// itself, which reaches this fallback after its usableDetectedBase rejection)
+					// passes the IsExternalURL shape test and would otherwise be adopted as the
+					// base and resolved into every link.
+					if attr.Key != "href" && attr.Key != "src" {
+						continue
+					}
+					// Trim inside the key check so the fallback's attr scan does not trim
+					// every attribute value on the page while the base is still unfilled.
+					trimmed := strings.TrimSpace(attr.Val)
+					if internal.IsExternalURL(trimmed) && !internal.ContainsDangerousScheme(trimmed) {
+						if base := internal.ExtractBaseFromURL(trimmed); base != "" {
 							firstAbsoluteURL = base
 							break
 						}
@@ -278,12 +343,12 @@ func (p *Processor) detectBaseURL(ctx context.Context, doc *stdxhtml.Node) strin
 
 	// Source ladder mirrors CollectMetadata's documented priority (link rel=canonical over og:url) so ExtractAllLinks and Extract report ONE canonical location for the same document;
 	// the nonstandard meta[property=canonical] is the last declared-source tier before the first-absolute-href fallback.
-	// Each candidate must normalize to a usable base — a data:/about:blank declaration falls through to the next tier.
+	// Each candidate must be an absolute, trimmable-to-usable base — a data:/about:blank declaration or a relative canonical falls through to the next tier (see usableDetectedBase).
 	for _, candidate := range [...]string{canonicalLink, ogURL, metaCanonical} {
 		if candidate == "" {
 			continue
 		}
-		if u := internal.NormalizeBaseURL(candidate); u != "" {
+		if u := usableDetectedBase(candidate); u != "" {
 			return u
 		}
 	}
@@ -291,8 +356,11 @@ func (p *Processor) detectBaseURL(ctx context.Context, doc *stdxhtml.Node) strin
 }
 
 // extractLinksFromDocument walks the whole document collecting link resources into linkMap.
+// baseFromCaller records whether baseURL came from Config.BaseURL (true) or was detected
+// inside the document (false): it decides which form the external/internal classification
+// uses (see extractContentLinks).
 // A done ctx abandons the walk; the caller's next checkpoint reports the error.
-func (p *Processor) extractLinksFromDocument(ctx context.Context, doc *stdxhtml.Node, baseURL string, linkMap map[string]LinkResource) {
+func (p *Processor) extractLinksFromDocument(ctx context.Context, doc *stdxhtml.Node, baseURL string, baseFromCaller bool, linkMap map[string]LinkResource) {
 	_ = internal.WalkNodesCtx(ctx, doc, func(n *stdxhtml.Node) bool {
 		if n.Type != stdxhtml.ElementNode {
 			return true
@@ -301,7 +369,7 @@ func (p *Processor) extractLinksFromDocument(ctx context.Context, doc *stdxhtml.
 		switch n.Data {
 		case "a":
 			if p.config.IncludeContentLinks || p.config.IncludeExternalLinks {
-				p.extractContentLinks(n, baseURL, linkMap)
+				p.extractContentLinks(n, baseURL, baseFromCaller, linkMap)
 			}
 		case "img":
 			if p.config.IncludeImages {
@@ -346,7 +414,7 @@ func (p *Processor) resolveURLIfEnabled(baseURL, raw string) string {
 	return raw
 }
 
-func (p *Processor) extractContentLinks(n *stdxhtml.Node, baseURL string, linkMap map[string]LinkResource) {
+func (p *Processor) extractContentLinks(n *stdxhtml.Node, baseURL string, baseFromCaller bool, linkMap map[string]LinkResource) {
 	var href, title string
 	for _, attr := range n.Attr {
 		switch attr.Key {
@@ -363,9 +431,20 @@ func (p *Processor) extractContentLinks(n *stdxhtml.Node, baseURL string, linkMa
 
 	resolvedURL := p.resolveURLIfEnabled(baseURL, href)
 
-	// isExternal reflects IsExternalURL(href) verbatim: a URL resolved from baseURL always shares its authority,
+	// With a CALLER-supplied base, isExternal reflects IsExternalURL(href) on the raw form:
+	// a relative href resolved from that base always lands on the caller's own site,
 	// so the former IsDifferentDomain refinement on the resolved form could never flip the result (before the authority-bounded ExtractDomain fix it could only misfire, flagging same-site "/@user" profile links as cross-domain).
+	//
+	// With a DETECTED base (from <base>/canonical/og:url — attacker-controlled content),
+	// the raw form lies: a relative href classified "internal" resolves to an absolute
+	// cross-origin URL, slipping past the IncludeExternalLinks=false gate while the same
+	// URL written as an absolute href would have been excluded. The resolved form decides
+	// the classification there. (A detected base is guaranteed absolute by usableDetectedBase,
+	// so a relative href always resolves to an external URL.)
 	isExternal := internal.IsExternalURL(href)
+	if !baseFromCaller && resolvedURL != href {
+		isExternal = internal.IsExternalURL(resolvedURL)
+	}
 
 	if isExternal && !p.config.IncludeExternalLinks {
 		return

@@ -90,6 +90,11 @@ cfg.MaxDepth = 50 // Limit nesting to 50 levels
 > `<form>`, so removing it would discard all visible content. Text extraction never
 > renders or submits forms, so only the form controls (`<input>`/`<button>`) are
 > stripped while `<form>` content is preserved.
+>
+> **Note (reader mode):** the `ReadPage*` pipeline unwraps `<button>` instead of dropping
+> it whole: the element is removed, but its child text is spliced into the parent so a
+> menu's button-carried labels survive the navigation-preserving reading view. No
+> interactive control surface survives in either mode.
 
 ```go
 cfg := html.DefaultConfig()
@@ -131,20 +136,19 @@ cfg.EnableSanitization = true // Default: true
 **Regex DoS (ReDoS)**
 - **Threat**: Malicious input causes catastrophic backtracking in regex
 - **Mitigation**:
-  - All regex patterns pre-compiled at initialization
-  - The media-URL scan is not regex-based at all — it is a hand-rolled scanner
+  - Production code contains no regex at all; the media-URL scan is a hand-rolled scanner
     (`internal/media.go`'s `ScanMediaURLs`) that touches only candidate bytes,
     so it cannot backtrack catastrophically
-  - Media scanning is only applied to size-limited content (`maxHTMLForRegex = 1,000,000 bytes`)
-  - Match limits enforced (`maxRegexMatches = 1000`)
-  - Simple, non-backtracking patterns used for the remaining (charset / CSS padding) regexes
+  - Media scanning is only applied to size-limited content (`maxHTMLForMediaScan = 1,000,000 bytes`, config.go)
+  - Match limits enforced (`maxMediaMatches = 1000`); the raw tag-attribute scan caps per collected value
+  - The scan additionally only runs when a media signature is actually present (`HasMediaReference` pre-gate)
 
 ```go
 // Illustrative — the real path additionally gates on len > 0 and a
 // HasMediaReference() pre-scan, so the media scan only runs when a media
 // signature is actually present (see extractMedia in the root package's media.go).
-if len(htmlContent) <= maxHTMLForRegex {
-    internal.ScanMediaURLs(htmlContent, true, maxRegexMatches, func(url string) bool {
+if len(htmlContent) <= maxHTMLForMediaScan {
+    internal.ScanMediaURLs(htmlContent, true, maxMediaMatches, func(url string) bool {
         // … classify and record url …
         return true
     })
@@ -518,7 +522,7 @@ Security fixes are released as:
 
 ### Automated Testing
 
-The library includes comprehensive security-focused tests with **~95–98% code coverage** (main package 98.0%; `internal` 95.6%, `internal/table` 95.8%, via `go test -cover ./...`):
+The library includes comprehensive security-focused tests with **~98% code coverage** on the extraction packages (main package 98.2%; `internal` 97.9%, `internal/table` 97.8%; the `internal/testutil` helper package is lower, ~79%; via `go test -cover ./...`):
 
 ```bash
 # Run all tests including security tests
@@ -643,6 +647,170 @@ func FuzzExtract(f *testing.F) {
 
 > This section highlights security-relevant changes per release. For the complete
 > change history (features, performance, bug fixes), see [CHANGES.md](../CHANGES.md).
+
+### v1.5.3 (unreleased, 2026-12-23) — Full audit hardening (continued)
+
+A second full-repo audit round (five parallel adversarial reviews + fuzzing + race
+detection) closed the following; output- and extraction-behavior changes are
+fail-closed or confined to hostile shapes:
+
+Code injection / output integrity:
+
+- Base candidates are now control-byte gated (`internal.HasControlByte`, the same byte
+  class `IsValidURL` rejects on every collected URL — C0 controls and DEL): the
+  `<base>`/`rel=canonical`/`og:url`/first-absolute-href ladder, the caller `Config.BaseURL`,
+  and the metadata `CanonicalURL` gate previously accepted values with interior LF/CR/tab —
+  `strings.TrimSpace` trims edges only and the scheme predicate strips those bytes solely
+  for its own comparison. The base is the one URL component `IsValidURL` never sees, and
+  `NormalizeBaseURL` does not cut at control bytes, so every URL resolved against such a
+  base inherited the raw byte; in reader-mode Markdown a destination containing a raw LF
+  terminates at it for every conforming renderer, breaking every link on the page. A
+  rejected candidate now falls through the ladder like a rejected scheme
+- `VideoInfo.Poster` now passes the same `IsValidURL` scheme gate as `src`: with
+  sanitization disabled (a legal configuration), a hostile
+  `poster="javascript:…"`/`data:text/html…` previously reached the public struct
+  and JSON unvalidated. An invalid poster blanks the field; the video itself stays
+- Render/RenderText titles are hardened: embedded newlines in a page-controlled
+  `og:title`/JSON-LD headline are collapsed unconditionally (they forged
+  additional `# ` headings above every real section — a prompt-injection surface
+  for the documented LLM consumer), and under `EscapeMarkdownHTMLChars` the
+  title gets the same literal-HTML/bracket escape the section text gets. The raw
+  title remains on `ReadResult.Title`
+- The opt-in `EscapeMarkdownHTMLChars` escape now also covers `[`/`]` on the
+  construct-free plain surfaces (Extract's plain path, reader `PlainText`,
+  `RenderText`): page text shaped like `[label](javascript:…)` composed a live,
+  attacker-chosen-destination link in the explicitly link-free output. The linked
+  forms are unchanged (they carry the library's own constructs and escape labels)
+- With the default inline image format (`none`), a resolvable `[IMAGE:n]`
+  placeholder inside a link label no longer leaks literally into the linked form
+  while `PlainText` stripped it — the label drops the token and both forms keep
+  the same words (`markdown`/`html`/`placeholder` image formats are unaffected)
+- The hidden-element class-token scan no longer makes its trailing-boundary
+  decision from raw bytes: a non-ASCII byte after a matched token restarts the
+  exact Unicode-lowered scan (`class="hiddenİ"` — İ lowers to ASCII `i` — was
+  wrongly removed as a longer-word false positive)
+- Form feed (U+000C) joins the CSS whitespace set in the hidden-style matcher's
+  property/value trim: FF is CSS `<whitespace-token>` whitespace, so a browser
+  parses `style="\fdisplay:none"`, `display\f:none`, and `display:\fnone` as real
+  hiding declarations, while the matcher's four-byte trim set left the FF in
+  place and every one of those spellings leaked hidden content (the `!important`
+  strip in the same function already treated `\f` as whitespace)
+- The shared CSS declaration matcher skips matched-but-empty declarations
+  (`behavior:;`, `behavior:!important` stripped to nothing) in favor of a later
+  real declaration: the single-shot consumers previously failed open — the
+  sanitizer treated a dangerous property as absent while a later
+  `behavior:url(evil)` existed — and the table cell's last-recognized-wins
+  `text-align` cascade broke on an empty first declaration
+
+Resource exhaustion:
+
+- Table rowspan fills are bounded: a fill repeats its origin cell's text in
+  every spanned row, so a 58KB input with a 40KB origin cell rendered ~40MB of
+  Markdown (≈689×, scaling to the rowspan cap). Fills larger than 200 bytes —
+  and fills beyond a 64KB per-table cumulative budget — now render as the `^`
+  continuation marker; realistic tables render byte-identically
+- The table rowspan grid rebuild and width-estimate replay are skipped above
+  `maxGridCells` rows (a narrow, million-row table of rowspan cells built an
+  O(rows) grid), and the width replay stops once the width provably exceeds the
+  rendered cap
+- The depth-validation traversal stack is no longer pooled above 8192 entries:
+  one flat hostile document previously left a ~100-200MB backing array in the
+  sync.Pool, taxing every later extraction on that P with a full-capacity clear
+- `FindListingContainer`'s metrics memo is walk-scoped and consulted inside the
+  measurement fold itself: an earlier revision memoized by direct article child, but a
+  node is the direct article child of exactly one container, so every entry was written
+  once and never read — the nested-card-spine re-walk it claimed to remove survived in
+  full (O(text·depth): a 400-deep `<article>` spine over 8MB of text measured ~3.9s,
+  linear in BOTH text and depth, ~57 input bytes per level to reach the `MaxDepth`
+  ceiling against the default watchdog). The fold now stores metrics for every
+  `<article>` node it composes and returns on a hit without descending — metrics(n) is
+  a pure function of the tree (the inside-link flag is fixed by the ancestor chain,
+  skip rules are node-local), so the memo cannot change any verdict (pinned by
+  `TestFindListingContainerMemoEquivalence` plus the timing-free
+  `TestListingMemoCoversNestedSpine`); the hostile shape now costs one fold plus
+  per-level lookups (measured ~30ms probe at the same scale), with entries bounded by
+  the document's `<article>` count
+- The cache byte-budget estimate uses per-type overheads (ImageInfo ≈ 96 B,
+  LinkInfo ≈ 72 B, …) instead of a flat 64 B, so image/link-dense results no
+  longer undershoot `MaxCacheMemoryBytes` by a real fraction of tight budgets
+- The raw tag-attribute scan's match cap is enforced per collected value (a tag
+  carrying both requested attributes appended one value past the per-tag check),
+  and a non-positive cap collects nothing without scanning
+
+Correctness / contract fidelity:
+
+- The article-scoring fold now inherits the inside-link flag from
+  removal-marked `<a>` elements (the `Score()` reference derives it from the
+  ancestor chain), restoring the documented "identical to scoring each element
+  with Score" equivalence for candidates under class-marked anchors
+- `<meta http-equiv=Content-Type>` charset declarations now tolerate whitespace
+  around `=` and a quoted label in the content form (`charset = gbk`,
+  `charset='gbk'` — WHATWG prescan steps 8-10); both were silently ignored
+  before, and the quoted form fed a non-servable label
+- The raw tag-attribute scan, the text pass, and the link/image collector now
+  agree when a custom scorer hands back a skip-element content root (the text
+  pass exempted the traversal root inconsistently, producing populated links
+  with silently empty Text)
+- Custom `ScoringConfig` first-byte dispatch tables can no longer silently wrap
+  at the 256th distinct initial (uint16 class ids), and `SubstringRemovePatterns`
+  are lowercased at construction like the other pattern tables, so uppercase
+  custom entries match in both scan paths
+- `FileError` documentation now states the residual disclosure channel:
+  `Error()`/`MarshalJSON` sanitize, but unwrapping the chain (`errors.Unwrap`,
+  `%+v` error trees, `errors.As` to `*fs.PathError`) reaches the raw OS error
+  message with the full path — deliberate, to keep `errors.Is(err,
+  fs.ErrPermission)` working
+- The processing-timeout straggler memory envelope (cap × (MaxInputSize + DOM))
+  and the process-global nature of the concurrency admission cap are documented
+  at `maxTimeoutGoroutines`
+
+### v1.5.3 (unreleased, 2026-12-23) — Full audit hardening
+
+DoS (quadratic passes made linear, all now bounded by one O(N) scan):
+
+- Reader-mode `stripLinkTokens` gained the same `noEndTagFrom` floor `formatInlineLinks` has: page text dense with unmatched `[LINK:n]` markers no longer rescans the whole tail per marker (~31s of CPU per MB before)
+- Reader-mode `mergeAdjacentSections` accumulates run text through a pre-sized builder instead of `+=` per merge (O(T·K) memcpy amplifier on many same-kind sections)
+- `imageByPosition` gained an ascending-verified binary-search path (mirroring the links side): pages dense with out-of-range `[IMAGE:n]` tokens no longer pay a full image-list scan per token
+- The `<ol>` list-marker ordinal is cached per walk (`listOrdinalCache`): a 1MB hostile `<ol>` no longer costs k²/2 sibling visits
+- `collectContentMetrics` tracks link nesting during traversal instead of walking the parent chain per text node — O(N) at any depth (a 500-deep wrapper over millions of text leaves previously burned ~10⁹ pointer hops per call, uncancellable)
+- Table rendering gained `maxTableColumns` (1000, the HTML colspan ceiling) and a tighter `maxGridCells` (2²⁰ → 2¹⁸): a 27KB hostile table previously produced 2.18MB of output and ~424MB of allocation churn. The caps bound each table (~10× less than before); total amplification stays linear in table count, so `MaxInputSize` remains the total bound
+
+Code injection:
+
+- `Result.CanonicalURL` is now scheme-gated: attacker-chosen `javascript:`/`data:` values in `og:url` content or a canonical href no longer reach the public output field (the metadata pass runs pre-sanitization, and `content` is not a URI attribute the sanitizer checks)
+- Detected base candidates (`<base>`/canonical/og:url) must now be absolute HTTP(S)/protocol-relative URLs, are whitespace-trimmed, and pass the shared dangerous-scheme predicate — a relative, padded, or protocol-relative dangerous declaration (`//javascript:…`, including via the first-absolute-href fallback and the `<base>` tag's own href) no longer steers every resolved URL; the caller's `Config.BaseURL` is trimmed the same way
+- With a DETECTED base, the external/internal classification follows the resolved (output) form: a relative href can no longer slip past `IncludeExternalLinks=false` as an absolute cross-origin URL
+- Fullwidth `ＤＡＴＡ:` URIs now pass through the same normalization pipeline as `javascript:` — the data-URL size/media gates can no longer be bypassed by fullwidth spelling (fail-closed; browsers do not fold fullwidth in schemes either)
+- `isValidDataURLWithAudit` now records an audit event on every rejection path (a leading C0 edge byte previously produced the sanitizer's one silent rejection)
+- `sanitizeStyleValue` drops any style value containing a backslash (CSS escape sequences such as `\65xpression(…)` contain none of the literal blocklist substrings; no metadata reader needs backslashes)
+- Markdown output gains opt-in `Config.EscapeMarkdownHTMLChars` (enabled by `HighSecurityConfig`): entity-decoded page text that reads as a literal HTML tag is backslash-escaped in composed Markdown (`\<`/`\>`), de-fanging downstream renderers with raw-HTML enabled while keeping the text byte-faithful; skipped when an inline format is HTML (those constructs are intentional)
+- `escapeMarkdownText` (image alt) and `escapeMarkdownLinkLabel` (link labels) now both escape the backtick — a backtick in a label paired with the next backtick in the paragraph, swallowing everything between into one code span — and `escapeMarkdownURLDest` percent-encodes backslashes (a trailing `\` escaped the writer's own closing `)`)
+- The meta-charset scan tokenizes `<meta>` attributes quote-aware: `charset=` inside another attribute's value (`content="charset=big5 test"`) or an attribute name (`data-charset="big5"`) is no longer honored — closing a charset-confusion primitive — and `charset` is accepted only standalone or inside `http-equiv=Content-Type`'s content, per the WHATWG prescan
+
+Extraction integrity:
+
+- The hidden-element policy normalizes style values the way browsers resolve them: `/*…*/` comments, single-character value escapes, and the grammar-legal `! important` whitespace no longer evade `display:none` detection
+- Word-boundary scans treat LF/CR/FF as HTML5 class-token separators — a class attribute pretty-printed across lines is two tokens to every browser and now to the removal/scoring scans as well
+- The article scorer counts only text-bearing `<p>` elements toward the paragraph bonus and caps the bonus at 100 paragraphs: millions of auto-closed `<p>` elements (≈4 input bytes each) can no longer drive the score past 10⁹ and hijack node selection
+- The title fallback ladder prunes `template`/`svg`/`math` subtrees: an SVG icon tooltip or inert template fragment can no longer become `Result.Title`
+- `LinkInfo.Text` uses the same visible-text policy as the rendered label (template/svg/math/head/title subtrees skipped in both)
+- Encoding: undeclared double-byte CJK documents (GBK/Shift_JIS/EUC-KR/Big5) with dense high-byte content now arbitrate to a double-byte candidate instead of decoding as windows-1252/windows-1251 mojibake with a nil error (the legacy-default verdict no longer short-circuits on its always-printable score; dense high-byte input withdraws the Western-Latin printable bonus — low-density CJK content, where the Western decode looks like plausible sparse text, still resolves to the windows-1252 default, matching the browser default encoding); the candidate list covers KOI8-R, GB18030, Greek/Hebrew/Arabic/Thai/Turkish tables; WHATWG labels `cp936`/`ms936`/`windows-936`/`ms932`/`windows-31j`/`iso-8859-11` are served; an unservable declared name is ignored (the scan continues) instead of hard-failing conversion; an auto-detected utf-8 verdict (pure-ASCII sample) that fails full-document validation falls back to the legacy default instead of erroring — callers using that error to detect corruption should rely on `ForcedEncoding`/declared-charset strictness, which is unchanged
+
+Resource hygiene:
+
+- `SlicePool.Put` clears the used portion: stale URL/title strings no longer stay pinned in process-lifetime scratch pools
+- Cache TTL expiry computation is overflow-guarded (a ~236-year `CacheTTL` no longer wraps to immortal entries); the byte-budget comparison is 64-bit (a >2GB `MaxCacheMemoryBytes` no longer disables the cache on 32-bit builds); `CacheCleanup` is floored at 100ms (a 1ns interval no longer busy-loops the sweeper); oversize file errors report a positive size on 32-bit builds
+- The batch worker-pool size is clamped defensively: a hand-built `WorkerPoolSize: 0` config blocks forever in the acquire select instead of panicking into the recover backstop
+
+Known limitations (documented, unchanged behavior):
+
+- The `[LINK:n]`/`[IMAGE:n]` placeholder grammar is forgeable by page text: literal `[LINK:1]fake[/LINK]` in body text is substituted with link #1's real URL carrying the attacker's label. Closing this robustly requires recording emitted-token offsets through every emitter; until then, callers feeding Markdown output to renderers should treat extracted text as untrusted input (the `EscapeMarkdownHTMLChars` escape covers the raw-HTML half of the surface)
+- The invisibility policy recognizes `display:none`/`visibility:hidden` plus attribute/class signals; `opacity:0`, `font-size:0`, and offscreen positioning are deliberately not hidden signals — fade-in-on-scroll pages carry `opacity:0` in their parse-time markup while rendering visible content, so excluding them would drop real articles
+- Reader-mode `Render`/`RenderText` labels (`# Main Content`, `# Footer`) are structural, but page-controlled section text is rendered verbatim and can contain identically-shaped lines; consumers must not parse the flattened output structurally
+- Reader-mode segmentation is bounded-linear but not ctx-braked (cancellation lands at phase boundaries, not per residual)
+- Media extraction's raw-HTML scan is tag-shape-based and can report a "phantom" embed from tag-like text inside a quoted attribute value (bounded by the 1MB scan gate; DOM-sourced media is unaffected)
+- Link deduplication is keyed by URL: the same URL classified under two resource types collapses to one `LinkResource` (the walk's last classification wins)
+- `srcset`/`ping` scheme checks apply to the value's start only; mid-value candidates are never re-emitted as URLs by any extraction path
 
 ### v1.5.0 (2026-10-26)
 

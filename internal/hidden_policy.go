@@ -9,6 +9,7 @@ package internal
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 )
@@ -67,7 +68,7 @@ func isResponsiveHiddenSuffix(lowerVal string, end int) bool {
 // or 0 when no token begins with that byte.
 // It is the same one-byte dispatch idiom as removeScanClass (and mediaEmbedScanClass in media.go):
 // ShouldRemove consults it per byte of a class/id value so the whole hidden-token set is evaluated in one pass, without a strings.Index scan per token per attribute.
-var hiddenClassScanClass, hiddenClassScanBuckets = func() ([256]uint8, [][]string) {
+var hiddenClassScanClass, hiddenClassScanBuckets = func() ([256]uint16, [][]string) {
 	var index [256][]string
 	for _, token := range hiddenClassTokens {
 		if token == "" {
@@ -78,12 +79,56 @@ var hiddenClassScanClass, hiddenClassScanBuckets = func() ([256]uint8, [][]strin
 	return densifyFirstByteIndex(index)
 }()
 
-// matchesHiddenClassToken reports whether lowerVal (a lowercased class or id attribute value) contains a class token that reliably denotes a hidden element. Unlike matchesRemovalPatterns, no leading word boundary is required:
+// matchesHiddenClassToken reports whether val (a class or id attribute value; ASCII case-insensitive) contains a class token that reliably denotes a hidden element. Unlike matchesRemovalPatterns, no leading word boundary is required:
 // tokens such as "d-none" (Bootstrap) and "sr-only" are complete class names.
 // A trailing boundary IS required (end-of-string or a non-alphanumeric byte),
 // so a token cannot fire inside a longer word ("hiddenize" is not "hidden").
 // The "hidden"/"hide" tokens are additionally exempted when they carry a Bootstrap 3 responsive-visibility suffix (hidden-sm, ...), which means "hidden only on that breakpoint" — visible elsewhere. They are likewise exempted behind a visible-compound prefix (overflow-, scrollbar-, any Tailwind variant prefix such as "xl:" or "hover:") — those compounds clip or style the element without hiding it, or hide it only under a state or viewport a text extractor cannot resolve (see hasVisibleCompoundPrefix). A standalone "hidden" token keeps its documented Extract-path semantics and still hides.
-func matchesHiddenClassToken(lowerVal string) bool {
+// The scan folds ASCII case during the pass (foldscan.go — byte-for-byte what lowering first produces); a non-ASCII byte met along the way restarts the exact scan on the Unicode-lowered string, because only the lowered string's own byte positions are trustworthy when ToLower can change byte counts.
+func matchesHiddenClassToken(val string) bool {
+	for i := 0; i < len(val); i++ {
+		b := val[i]
+		if b >= utf8.RuneSelf {
+			return matchesHiddenClassTokenLowered(strings.ToLower(val))
+		}
+		class := hiddenClassScanClass[asciiFoldTable[b]]
+		if class == 0 {
+			continue
+		}
+		for _, token := range hiddenClassScanBuckets[class-1] {
+			if !hasASCIIFoldedPrefix(val[i:], token) {
+				continue
+			}
+			end := i + len(token)
+			if end < len(val) {
+				if val[end] >= utf8.RuneSelf {
+					// The trailing-boundary decision would read a non-ASCII byte:
+					// ToLower can change byte counts there (Go's simple mappings only
+					// ever SHRINK them, e.g. U+0130 -> 'i', U+212A -> 'k'), so the raw
+					// "non-alphanumeric" verdict can be wrong — the lowered bytes may
+					// hold an alphanumeric ("hidden" + U+0130 lowers to "hiddeni",
+					// a longer word to keep). Never decide on raw bytes: restart the
+					// exact lowered scan, whose positions are the trustworthy ones.
+					return matchesHiddenClassTokenLowered(strings.ToLower(val))
+				}
+				if isAlphaNumericByte(val[end]) {
+					continue // token continues into a longer word ("hiddenize")
+				}
+			}
+			if (token == "hidden" || token == "hide") && isResponsiveHiddenSuffixFolded(val, end) {
+				continue
+			}
+			if (token == "hidden" || token == "hide") && hasVisibleCompoundPrefixFolded(val, i) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// matchesHiddenClassTokenLowered is the exact Unicode-lowered scan behind matchesHiddenClassToken's non-ASCII fallback: byte-for-byte the scan matchesHiddenClassToken performed before the fold path existed.
+func matchesHiddenClassTokenLowered(lowerVal string) bool {
 	for i := 0; i < len(lowerVal); i++ {
 		class := hiddenClassScanClass[lowerVal[i]]
 		if class == 0 {
@@ -103,6 +148,45 @@ func matchesHiddenClassToken(lowerVal string) bool {
 			if (token == "hidden" || token == "hide") && hasVisibleCompoundPrefix(lowerVal, i) {
 				continue
 			}
+			return true
+		}
+	}
+	return false
+}
+
+// isResponsiveHiddenSuffixFolded is isResponsiveHiddenSuffix with ASCII case folding on the suffix compare, so the fold path of matchesHiddenClassToken shares its semantics without a lowered copy.
+func isResponsiveHiddenSuffixFolded(val string, end int) bool {
+	if end+2 > len(val) || val[end] != '-' {
+		return false
+	}
+	rest := val[end+1:]
+	for _, suffix := range hiddenResponsiveSuffixes {
+		if len(rest) < len(suffix) {
+			continue
+		}
+		if !hasASCIIFoldedPrefix(rest, suffix) {
+			continue
+		}
+		// The suffix must be bounded: end of string, or a non-alphanumeric boundary ("hidden-sm ",
+		// "hidden-md-up"). A following letter/digit would mean a longer word ("hidden-smaller") that is not a breakpoint.
+		after := len(suffix)
+		if after >= len(rest) {
+			return true
+		}
+		if !isAlphaNumericByte(rest[after]) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasVisibleCompoundPrefixFolded is hasVisibleCompoundPrefix with ASCII case folding on the compound-prefix compare, so the fold path of matchesHiddenClassToken shares its semantics without a lowered copy.
+func hasVisibleCompoundPrefixFolded(val string, i int) bool {
+	if i > 0 && val[i-1] == ':' {
+		return true
+	}
+	for _, p := range visibleCompoundPrefixes {
+		if hasASCIIFoldedSuffix(val[:i], p) {
 			return true
 		}
 	}
@@ -260,8 +344,13 @@ func containsClassToken(lowerVal, token string) bool {
 }
 
 // isClassBoundaryByte reports whether c separates CSS class tokens (whitespace).
+// It includes the form feed: HTML5 class lists are whitespace-split with the same
+// five-byte set the tokenizer uses (space, tab, LF, FF, CR), so "d-none\ftoken" is two
+// tokens to every browser — the earlier four-byte set fused them and let a
+// FF-separated hidden token escape detection. It matches isBoundaryChar (helpers.go)
+// on the whitespace bytes for the same reason.
 func isClassBoundaryByte(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
 }
 
 // responsiveBreakpoints are the Tailwind responsive breakpoint prefixes,
@@ -309,8 +398,13 @@ func hasBreakpointDisplayClass(lowerVal string) bool {
 //   - CSS escape sequences in the property name (di\splay:none, the valid CSS
 //     spelling of display:none) are decoded before comparison, so a hidden
 //     element can no longer evade removal.
+//   - The VALUE side is normalized the same way browsers resolve it before the
+//     comparisons: /*...*/ comment spans are removed (display:none/*x*/ hides in
+//     every browser), value escapes are decoded, and the "!important" priority
+//     marker is stripped with its grammar-legal internal whitespace
+//     ("none ! important") — each spelling used to evade the exact match.
 //
-// Note: hex CSS escapes (\64...) in property names are not decoded;
+// Note: hex CSS escapes (\64..., \6f...) are not decoded, on the property-name side or the value side;
 // they are vanishingly rare in real style attributes and out of scope for this content-extraction heuristic.
 func isHiddenByStyle(style string) bool {
 	pos := 0
@@ -329,10 +423,20 @@ func isHiddenByStyle(style string) bool {
 			continue // empty declaration or no property name before the colon
 		}
 		prop := decodeCSSEscapeInline(raw[:colon])
-		val := asciiTrimSpaceLower(raw[colon+1:])
-		// "!important" is a CSS priority marker, not part of the value,
-		// and "display:none !important" is the most common spelling in SPA/CMS markup for hidden elements. Strip it so the exact comparisons below still recognize the declaration as hiding the element.
-		val = strings.TrimSpace(strings.TrimSuffix(val, "!important"))
+		val := stripCSSComments(raw[colon+1:])
+		val = decodeCSSEscapeInline(val)
+		// "!important" is a CSS priority marker, not part of the value, and
+		// "display:none !important" is the most common spelling in SPA/CMS markup for hidden elements.
+		// The CSS grammar spells the marker '!' S* 'important', so strip it with optional
+		// internal whitespace — an exact-suffix trim left "none ! important" unrecognized.
+		// decodeCSSEscapeInline has already lowercased, so a case-folded suffix test suffices;
+		// a value that merely ENDS in "important" without a preceding '!' is left intact.
+		if strings.HasSuffix(val, "important") {
+			head := strings.TrimRight(val[:len(val)-len("important")], " \t\n\r\f")
+			if strings.HasSuffix(head, "!") {
+				val = strings.TrimRight(head[:len(head)-1], " \t\n\r\f")
+			}
+		}
 		switch {
 		case prop == "display" && val == "none":
 			return true
@@ -343,28 +447,29 @@ func isHiddenByStyle(style string) bool {
 	return false
 }
 
-// asciiTrimSpaceLower trims leading/trailing ASCII whitespace and lowercases ASCII letters in a single pass, returning a substring of s (no allocation) when possible. For values containing non-ASCII bytes it falls back to strings.ToLower + strings.TrimSpace.
-func asciiTrimSpaceLower(s string) string {
-	// Trim leading whitespace
-	start := 0
-	for start < len(s) && (s[start] == ' ' || s[start] == '\t' || s[start] == '\n' || s[start] == '\r') {
-		start++
+// stripCSSComments removes /* ... */ comment spans from a CSS fragment (comments do not nest).
+// An unterminated comment consumes the remainder, matching CSS parsing.
+// Fast path: no "/*" anywhere returns the input unchanged (no allocation).
+func stripCSSComments(s string) string {
+	if !strings.Contains(s, "/*") {
+		return s
 	}
-	// Trim trailing whitespace
-	end := len(s)
-	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\n' || s[end-1] == '\r') {
-		end--
-	}
-	if start >= end {
-		return ""
-	}
-	// Check if already lowercase ASCII (common case — no allocation)
-	for i := start; i < end; i++ {
-		if s[i] >= 'A' && s[i] <= 'Z' {
-			return strings.ToLower(s[start:end])
+	var b strings.Builder
+	b.Grow(len(s))
+	for {
+		i := strings.Index(s, "/*")
+		if i < 0 {
+			b.WriteString(s)
+			return b.String()
 		}
+		b.WriteString(s[:i])
+		rest := s[i+2:]
+		j := strings.Index(rest, "*/")
+		if j < 0 {
+			return b.String() // unterminated comment: the rest is comment text to EOF
+		}
+		s = rest[j+2:]
 	}
-	return s[start:end]
 }
 
 // decodeCSSEscapeInline decodes CSS backslash escapes and lowercases ASCII in a single pass.
@@ -372,16 +477,20 @@ func asciiTrimSpaceLower(s string) string {
 // it returns a substring of the input with no allocation.
 func decodeCSSEscapeInline(s string) string {
 	// Trim leading/trailing whitespace first,
-	// with all four ASCII whitespace bytes matching asciiTrimSpaceLower:
-	// a declaration following ";\n" hands this function a property name with a leading newline,
-	// which the space/tab-only trim let through ("\ndisplay" never equaled "display",
-	// so a hidden element survived the style check).
+	// covering all five ASCII whitespace bytes (space, tab, newline, CR, form feed —
+	// the CSS <whitespace-token> set, which browsers strip around property names and
+	// values): a declaration following ";\n" hands this function a property name with a
+	// leading newline, which the space/tab-only trim let through ("\ndisplay" never
+	// equaled "display", so a hidden element survived the style check); form feed is the
+	// same story ("\fdisplay:none", "display\f:none", "display:\fnone" are real hiding
+	// declarations to a browser and used to survive here — the "!important" strip below
+	// already treated \f as whitespace).
 	start := 0
-	for start < len(s) && (s[start] == ' ' || s[start] == '\t' || s[start] == '\n' || s[start] == '\r') {
+	for start < len(s) && (s[start] == ' ' || s[start] == '\t' || s[start] == '\n' || s[start] == '\r' || s[start] == '\f') {
 		start++
 	}
 	end := len(s)
-	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\n' || s[end-1] == '\r') {
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t' || s[end-1] == '\n' || s[end-1] == '\r' || s[end-1] == '\f') {
 		end--
 	}
 	if start >= end {

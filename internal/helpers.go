@@ -63,27 +63,42 @@ func hasWordBoundaryAt(text string, i int, pattern string) bool {
 	if patLen == 0 || len(text)-i < patLen {
 		return false
 	}
-	if text[i:i+patLen] != pattern {
-		return false
-	}
+	// Boundary checks first: most candidate positions sit mid-word and reject on
+	// the left boundary without the byte compare below.
 	if i > 0 && !isBoundaryChar(text[i-1]) {
 		return false
 	}
 	if end := i + patLen; end < len(text) && !isBoundaryChar(text[end]) {
 		return false
 	}
-	return true
+	return text[i:i+patLen] == pattern
 }
 
 // isBoundaryChar checks if a character is a valid boundary character:
-// -, _, space, and tab, plus digits (0-9).
+// -, _, space, tab, LF, CR, and FF, plus digits (0-9).
 // CSS class/id naming conventions frequently append numeric suffixes to semantic tokens (menu3, nav2,
 // sidebar2, content1), and these should still match their base patterns.
 // Without digits as boundaries,
 // "nv-menu3-container" escapes the "menu" removal pattern even though it is unmistakably a navigation menu element.
+// LF/CR/FF are HTML5 class-token separators alongside space and tab (the spec's whitespace
+// definition): a class attribute pretty-printed across lines ("ad\nbanner") is two tokens to
+// every browser, and without these bytes the word-boundary scans see one token and miss both.
+// boundaryCharTable marks the bytes isBoundaryChar accepts, so the word-boundary
+// scans pay one table load per byte instead of the seven-way comparison chain
+// (the scans test a boundary on both sides of every candidate match).
+var boundaryCharTable = func() [256]bool {
+	var t [256]bool
+	for _, c := range []byte{'-', '_', ' ', '\t', '\n', '\r', '\f'} {
+		t[c] = true
+	}
+	for c := '0'; c <= '9'; c++ {
+		t[c] = true
+	}
+	return t
+}()
+
 func isBoundaryChar(c byte) bool {
-	return c == '-' || c == '_' || c == ' ' || c == '\t' ||
-		(c >= '0' && c <= '9')
+	return boundaryCharTable[c]
 }
 
 // asciiSpaceAndNBSPBounds returns the [start,
@@ -150,6 +165,7 @@ func textNeedsNormalization(s string) bool {
 // so a remaining "&name;" sequence is visible page content (a page showing "&amp;lt;"),
 // not an escape to unwrap — decoding here stripped a second escape level the source never had.
 // This is more efficient than calling the individual functions sequentially.
+// '\r' is DROPPED here, while GetTextContent/textContentImpl maps it to a space — different passes, different policies; normalizedLength and TextContentLength mirror the GetTextContent side.
 func normalizeText(s string) string {
 	if len(s) == 0 {
 		return s
@@ -648,7 +664,7 @@ func TextContentLength(node *html.Node) int {
 }
 
 // normalizedLength returns the length GetTextContent would produce for the same text,
-// computed by byte scan: GetTextContent maps '\n' AND '\r' to a space (1→1 — normalizeText DROPS '\r', which is why this twin must follow GetTextContent's rules, not normalizeText's) and folds the NBSP pair (2→1); every other byte passes through unchanged. textNeedsNormalization tests the newline and NBSP triggers only, so for trigger-free input this equals len(s).
+// computed by byte scan: GetTextContent maps '\n' AND '\r' to a space (1→1 — normalizeText DROPS '\r', the divergence documented on normalizeText) and folds the NBSP pair (2→1); every other byte passes through unchanged. textNeedsNormalization tests the newline and NBSP triggers only, so for trigger-free input this equals len(s).
 func normalizedLength(s string) int {
 	n := 0
 	for i := 0; i < len(s); i++ {
@@ -667,6 +683,22 @@ func normalizedLength(s string) int {
 		}
 	}
 	return n
+}
+
+// HasControlByte reports whether s contains a C0 control byte (< 0x20) or DEL (0x7F) —
+// the byte class IsValidURL rejects on every collected URL. Base-composition gates run it
+// so a detected or caller-supplied base must pass the same byte class as the URLs it steers:
+// HTML attribute values preserve embedded LF/CR/tab, those bytes survive both TrimSpace and
+// the scheme test (which strips them only for its own comparison), and they flow raw into
+// every URL resolved against the base — a raw LF inside a Markdown destination terminates
+// it, breaking the link for every conforming renderer.
+func HasControlByte(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7F {
+			return true
+		}
+	}
+	return false
 }
 
 // IsValidURL checks if a URL is valid and safe for processing.
@@ -884,10 +916,115 @@ func getListPrefix(paddingLeft int) string {
 	}
 }
 
-// listItemPrefix returns the Markdown marker for a <li> node derived from its DOM context rather than CSS padding: "- " for items inside <ul> and "N. " (1-based) for items inside <ol>, indented two spaces per enclosing list for nesting. Returns "" if node is not a <li> or has no list ancestor.
+// listOrdinalCache memoizes each <li>'s 1-based ordinal within its <ol> ancestor for the
+// lifetime of one text-extraction walk. The former per-item forward scan from the list's
+// first child made a k-item list cost k(k-1)/2 element visits — ~10-25s of CPU for the
+// ~100k items a 1MB hostile <ol> produces, hours at the 50MB input cap — because
+// extractTextWithStructure asks for the prefix of EVERY block element. ordinalOf walks a
+// list's subtree once and caches every <li> it contains, so each list pays one O(k) scan
+// and later items read the map.
+type listOrdinalCache struct {
+	ordinals map[*html.Node]int
+}
+
+func newListOrdinalCache() *listOrdinalCache {
+	return &listOrdinalCache{ordinals: make(map[*html.Node]int)}
+}
+
+// ordinalOf returns node's 1-based ordinal within its <ol> ancestor: the count of <li>
+// elements in that list's subtree that precede node in document order, plus one — the
+// number a browser's list-item counter shows (a <li> inside a wrapper element still
+// occupies its place in the list's sequence, which the former parent-local scan ignored).
+// A nil cache falls back to the uncached scan (standalone/test use).
+func (c *listOrdinalCache) ordinalOf(node, listParent *html.Node) int {
+	if c == nil {
+		return scanListOrdinal(node, listParent)
+	}
+	if ord, ok := c.ordinals[node]; ok {
+		return ord
+	}
+	if listParent == nil {
+		return 1
+	}
+	ord := 1
+	// Pre-order walk over the list's ENTIRE subtree — NO abort at node. An earlier
+	// revision aborted the walk once node was reached, which kept only the prefix cached
+	// and made every later request re-walk that prefix: k² map-lookup visits overall —
+	// the very quadratic this cache exists to remove (measured at 2-6× the pre-cache
+	// sibling scan, timing a 100k-item <ol> out past the default processing timeout).
+	// Walking the whole list once warms every ordinal in one O(k) pass; all later
+	// requests are map reads. NESTED lists are skipped entirely — a nested list's items
+	// belong to the nested list's own counter (the browser's "1. a / 1. b / 2. c"
+	// rendering); counting them into the outer sequence both inflated outer ordinals and
+	// cached the inner lis with foreign numbers.
+	var walk func(n *html.Node)
+	walk = func(n *html.Node) {
+		if n != listParent && n.Type == html.ElementNode && (n.Data == "ul" || n.Data == "ol") {
+			return
+		}
+		if n.Type == html.ElementNode && n.Data == "li" {
+			if _, done := c.ordinals[n]; !done {
+				c.ordinals[n] = ord
+			}
+			ord++
+		}
+		for child := n.FirstChild; child != nil; child = child.NextSibling {
+			walk(child)
+		}
+	}
+	walk(listParent)
+	if ord, ok := c.ordinals[node]; ok {
+		return ord
+	}
+	// Defensive: node was not reached under listParent (mismatched arguments —
+	// unreachable in production, where listParent is node's own nearest list ancestor).
+	return scanListOrdinal(node, listParent)
+}
+
+// scanListOrdinal is the uncached ordinal scan: node's 1-based prefix ordinal within
+// listParent's subtree (see ordinalOf for the semantics).
+func scanListOrdinal(node, listParent *html.Node) int {
+	if listParent == nil {
+		return 1
+	}
+	ord := 1
+	found := false
+	var walk func(n *html.Node) bool
+	walk = func(n *html.Node) bool {
+		if n != listParent && n.Type == html.ElementNode && (n.Data == "ul" || n.Data == "ol") {
+			return true // nested list: its items belong to its own counter (see ordinalOf)
+		}
+		if n.Type == html.ElementNode && n.Data == "li" && n != node {
+			ord++
+		}
+		if n == node {
+			found = true
+			return false
+		}
+		for child := n.FirstChild; child != nil; child = child.NextSibling {
+			if !walk(child) {
+				return false
+			}
+		}
+		return true
+	}
+	walk(listParent)
+	if !found {
+		return 1 // node not reached under listParent — defensive, mirrors the no-ancestor case
+	}
+	return ord
+}
+
+// listItemPrefixCached returns the Markdown marker for a <li> node derived from its DOM context rather than CSS padding: "- " for items inside <ul> and "N. " (1-based) for items inside <ol>, indented two spaces per enclosing list for nesting. Returns "" if node is not a <li> or has no list ancestor.
 //
 // HTML lists typically rely on the browser's default <ul>/<ol> styling and carry no inline padding-left, so getListPrefix alone emitted no marker and consecutive items collapsed into a single Markdown paragraph. Using the list structure fixes that.
-func listItemPrefix(node *html.Node) string {
+//
+// cache is an optional walk-scoped ordinal cache; nil falls back to per-item sibling counting.
+//
+// SECURITY: the <ol> ordinal is O(preceding siblings) per item; a walk calling this for
+// every <li> of a long list is quadratic without a cache. Production callers must thread
+// a walk-scoped *listOrdinalCache through blockListPrefix.
+func listItemPrefixCached(node *html.Node, cache *listOrdinalCache) string {
 	if node == nil || node.Type != html.ElementNode || node.Data != "li" {
 		return ""
 	}
@@ -909,17 +1046,8 @@ func listItemPrefix(node *html.Node) string {
 
 	indent := strings.Repeat("  ", depth-1)
 	if listParent.Data == "ol" {
-		// 1-based ordinal among preceding <li> siblings of the same list.
-		index := 1
-		for sib := listParent.FirstChild; sib != nil; sib = sib.NextSibling {
-			if sib == node {
-				break
-			}
-			if sib.Type == html.ElementNode && sib.Data == "li" {
-				index++
-			}
-		}
-		return indent + strconv.Itoa(index) + ". "
+		// 1-based prefix ordinal within the list (cached per walk).
+		return indent + strconv.Itoa(cache.ordinalOf(node, listParent)) + ". "
 	}
 	return indent + "- "
 }
@@ -952,13 +1080,16 @@ func definitionPrefix(node *html.Node) string {
 // heading levels silently collapse into plain paragraphs in the structured text output,
 // which already carries Markdown list markers and table syntax);
 // other indented blocks fall back to the padding-left heuristic. Returns "" when no prefix applies.
-func blockListPrefix(node *html.Node) string {
+// ordinals is the walk-scoped <li> ordinal cache (see listOrdinalCache): the extraction walk
+// calls this for every block element, so an uncached <ol> ordinal scan is quadratic on long lists.
+// A nil cache falls back to the uncached scan (standalone/test use).
+func blockListPrefix(node *html.Node, ordinals *listOrdinalCache) string {
 	if node == nil || node.Type != html.ElementNode {
 		return ""
 	}
 	switch node.Data {
 	case "li":
-		return listItemPrefix(node)
+		return listItemPrefixCached(node, ordinals)
 	case "dd":
 		return definitionPrefix(node)
 	}

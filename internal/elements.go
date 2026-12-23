@@ -2,6 +2,7 @@ package internal
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 )
@@ -179,7 +180,20 @@ var primaryContentClassTokens = [...]string{
 	"article", "post", "story", "entry", "body", "main",
 }
 
-// hasPrimaryContentClassToken reports whether node's class or id attribute contains any primaryContentClassToken as a word-bounded match. It backs the div-based extension of insidePrimaryContent.
+// primaryContentScanClass/primaryContentScanBuckets are the densified first-byte
+// dispatch tables for primaryContentClassTokens (all lowercase, all alphanumeric
+// first bytes), built once at package init in the same idiom as the scorer's
+// removeScanClass: hasPrimaryContentClassToken consults them per byte of a class/id
+// value instead of one strings.Index scan per token per attribute.
+var primaryContentScanClass, primaryContentScanBuckets = func() ([256]uint16, [][]string) {
+	var index [256][]string
+	for _, token := range primaryContentClassTokens {
+		index[token[0]] = append(index[token[0]], token)
+	}
+	return densifyFirstByteIndex(index)
+}()
+
+// hasPrimaryContentClassToken reports whether node's class or id attribute contains any primaryContentClassToken as a word-bounded match. It backs the div-based extension of insidePrimaryContent. The scan folds ASCII case at dispatch (foldscan.go — the byte-for-byte equivalent of lowering first); a non-ASCII byte met along the way restarts the exact scan on the Unicode-lowered value.
 func hasPrimaryContentClassToken(node *html.Node) bool {
 	if node == nil || node.Type != html.ElementNode {
 		return false
@@ -188,7 +202,28 @@ func hasPrimaryContentClassToken(node *html.Node) bool {
 		if attr.Key != "class" && attr.Key != "id" {
 			continue
 		}
-		lowerVal := strings.ToLower(attr.Val)
+		val := attr.Val
+		ascii := true
+		for i := 0; i < len(val); i++ {
+			b := val[i]
+			if b >= utf8.RuneSelf {
+				ascii = false
+				break
+			}
+			class := primaryContentScanClass[asciiFoldTable[b]]
+			if class == 0 {
+				continue
+			}
+			for _, token := range primaryContentScanBuckets[class-1] {
+				if matchesFoldedAt(val, i, token) {
+					return true
+				}
+			}
+		}
+		if ascii {
+			continue
+		}
+		lowerVal := strings.ToLower(val)
 		for _, token := range primaryContentClassTokens {
 			if hasWordBoundary(lowerVal, token) {
 				return true

@@ -10,6 +10,8 @@ package table
 //     cells expanded into tens of millions of CellData), and maxGridCells
 //     clamps the numRows x maxCols rendering grid that padTableColumns /
 //     applyRowspanGrid / per-column slices allocate;
+//   - the rendered-column cap maxTableColumns and the wide-table output bound,
+//     absorbed from the former hardening_test.go security-audit pins;
 //   - TrackedBuilder.SecureClear (pool secure-clear support) and the
 //     getRenderer format dispatch that replaced the unused registry.
 //
@@ -234,6 +236,56 @@ func TestCalculateMaxColumnsRowspanOffset(t *testing.T) {
 	}
 }
 
+// TestCalculateMaxColumnsColumnCap pins maxTableColumns (the rendered-column cap,
+// distinct from the maxGridCells area clamp the tests above pin): a hostile
+// colspan-inflated row must not drive the rendered grid width past the HTML spec's
+// own colspan ceiling (1000) — the padding of every short sibling row to that width
+// was the amplification (27KB input measured at 2.18MB of output and ~424MB of
+// allocation churn).
+func TestCalculateMaxColumnsColumnCap(t *testing.T) {
+	t.Parallel()
+
+	row := make([]CellData, 2000)
+	got := calculateMaxColumns([][]CellData{row, make([]CellData, 1)})
+	if got != maxTableColumns {
+		t.Errorf("calculateMaxColumns(2000-wide) = %d, want %d (column cap)", got, maxTableColumns)
+	}
+	if got < 1 {
+		t.Errorf("calculateMaxColumns = %d, want >= 1", got)
+	}
+}
+
+// TestWideTableMarkdownOutputBounded pins the end-to-end bound: rendering a wide row
+// plus short rows must produce bounded output (no per-row padding to the uncapped width).
+func TestWideTableMarkdownOutputBounded(t *testing.T) {
+	t.Parallel()
+
+	data := make([][]CellData, 200)
+	for i := range data {
+		if i == 0 {
+			data[i] = make([]CellData, 2000)
+			for j := range data[i] {
+				data[i][j] = CellData{Text: "c"}
+			}
+		} else {
+			data[i] = []CellData{{Text: "s"}}
+		}
+	}
+
+	tb := NewTrackedBuilder()
+	extractTableAsMarkdown(data, tb, calculateMaxColumns(data))
+	out := tb.String()
+
+	// 1000 capped columns x 200 rows, ~6 bytes per rendered cell plus separators.
+	const bound = 1000 * 200 * 12
+	if len(out) > bound {
+		t.Errorf("markdown output = %d bytes, want <= %d (render-width caps not applied)", len(out), bound)
+	}
+	if !strings.Contains(out, "c") || !strings.Contains(out, "s") {
+		t.Error("table content lost")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Escaped-cell column widths (from width_escape_regression_test.go)
 // ---------------------------------------------------------------------------
@@ -298,7 +350,95 @@ func TestSpannedFill(t *testing.T) {
 			if got.Align != AlignDefault || got.Colspan != 1 || got.Rowspan != 1 {
 				t.Errorf("spannedFill(%q) = %+v, want default alignment and 1x1 span", tt.in, got)
 			}
+			if !got.IsSpannedFill {
+				t.Errorf("spannedFill(%q) did not set IsSpannedFill — boundSpannedFills could not recognize it", tt.in)
+			}
 		})
+	}
+}
+
+// TestSpannedFillBounds pins the rowspan fill output bounds (see the bound
+// constants in render.go): fills larger than maxSpannedFillBytes, and fills
+// once the table's cumulative fill budget is spent, collapse to the "^"
+// continuation marker, while small fills keep the historical full-repetition
+// rendering byte-identically. The unbounded repetition of a large origin cell
+// was an output amplifier — a 58KB input with a 40KB origin over 999 spanned
+// rows rendered ~40MB (≈689×, scaling to the rowspan cap).
+func TestSpannedFillBounds(t *testing.T) {
+	t.Parallel()
+
+	// Oversized origin: every fill collapses to the marker.
+	origin := strings.Repeat("X", 500) // > maxSpannedFillBytes
+	big := [][]CellData{
+		{{Text: origin, Rowspan: 3, OriginalColspan: 1}},
+		{{Text: " "}},
+		{{Text: " "}},
+	}
+	tb := NewTrackedBuilder()
+	extractTableAsMarkdown(big, tb, calculateMaxColumns(big))
+	out := tb.String()
+	if n := strings.Count(out, origin); n != 1 {
+		t.Errorf("oversized origin repeated %d times in output, want exactly 1 (its own row)", n)
+	}
+	if !strings.Contains(out, "| "+spannedFillMarker+" |") {
+		t.Errorf("collapsed fills missing the %q marker, output:\n%s", spannedFillMarker, out)
+	}
+
+	// Small fills under both bounds repeat fully, byte-identical to the
+	// pre-bound convention.
+	small := [][]CellData{
+		{{Text: "cat", Rowspan: 3, OriginalColspan: 1}},
+		{{Text: " "}},
+		{{Text: " "}},
+	}
+	tb2 := NewTrackedBuilder()
+	extractTableAsMarkdown(small, tb2, calculateMaxColumns(small))
+	if n := strings.Count(tb2.String(), "cat"); n != 3 {
+		t.Errorf("small origin rendered %d times, want 3 (origin + 2 spans):\n%s", n, tb2.String())
+	}
+	if strings.Contains(tb2.String(), "| "+spannedFillMarker+" |") {
+		t.Errorf("small fills must not collapse to the marker, output:\n%s", tb2.String())
+	}
+
+	// Cumulative budget: many mid-size fills exhaust maxSpannedFillBudgetBytes
+	// and later fills collapse even though each is under the per-fill cap.
+	var rows [][]CellData
+	rows = append(rows, []CellData{{Text: strings.Repeat("y", 100), Rowspan: 1000, OriginalColspan: 1}}) // 100B × 700 fills > 64KB
+	for i := 0; i < 999; i++ {
+		rows = append(rows, []CellData{{Text: " "}})
+	}
+	tb3 := NewTrackedBuilder()
+	extractTableAsMarkdown(rows, tb3, calculateMaxColumns(rows))
+	out3 := tb3.String()
+	full := strings.Count(out3, strings.Repeat("y", 100))
+	marked := strings.Count(out3, "| "+spannedFillMarker+" |")
+	if full+marked != 1000 {
+		t.Errorf("rowspan rows rendered %d full + %d marked fills, want 1000 total", full, marked)
+	}
+	if marked == 0 || full >= 1000 {
+		t.Errorf("cumulative budget did not bite: %d full fills, %d markers (want some of each)", full, marked)
+	}
+}
+
+// TestRowspanGridAbShapesDegradConsistently pins the absurd-shape gate shared
+// by applyRowspanGrid and calculateMaxColumns: above maxGridCells rows both
+// skip the rowspan replay — the grid rebuild is skipped and the width estimate
+// falls back to the raw max-row-count — so the renderer's width can never
+// disagree with a rebuild that did not run.
+func TestRowspanGridAbShapesDegradConsistently(t *testing.T) {
+	t.Parallel()
+
+	numRows := maxGridCells + 1
+	src := make([][]CellData, numRows)
+	for r := range src {
+		src[r] = []CellData{{Text: "a", Rowspan: 1000, OriginalColspan: 1}}
+	}
+
+	if got := applyRowspanGrid(src, 1); !sameGrid(got, src) {
+		t.Fatal("applyRowspanGrid rebuilt the grid above maxGridCells rows, want identity (skipped rebuild)")
+	}
+	if got := calculateMaxColumns(src); got != 1 {
+		t.Errorf("calculateMaxColumns above maxGridCells rows = %d, want the raw row width 1", got)
 	}
 }
 
@@ -499,14 +639,6 @@ func TestWriteMarkdownCellTextControlChars(t *testing.T) {
 // input, width sanitization edges, and the TrackedBuilder Grow contract.
 func TestRendererDirectGuards(t *testing.T) {
 	t.Parallel()
-
-	t.Run("spannedFill pads short fill with spaces", func(t *testing.T) {
-		t.Parallel()
-		cell := spannedFill("")
-		if cell.Text != " " {
-			t.Errorf("spannedFill(empty) = %q, want a single-space cell", cell.Text)
-		}
-	})
 
 	t.Run("calculateMaxColumns clamps to the grid budget", func(t *testing.T) {
 		t.Parallel()

@@ -6,6 +6,7 @@
 package html
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -56,6 +57,8 @@ type PageSection struct {
 	// Text is the region's extracted text with inline hyperlinks preserved — Config.InlineLinkFormat selects the style ("markdown" → [text](URL), the default; "html" → <a href="...">text</a>; "none" is treated as "markdown" in reader mode) — and images formatted per Config.InlineImageFormat.
 	Text string `json:"text"`
 	// PlainText is the region's text WITHOUT inline links and images — the same words (link labels included) minus the [text](URL)/<a> constructs and image placeholders.
+	// With Config.EscapeMarkdownHTMLChars enabled, literal '<'/'>' page text is
+	// backslash-escaped here exactly as in Text (see the field's doc).
 	// It backs ReadResult.RenderText and the ReadPageToMarkdownText family;
 	// Text backs Render and the ReadPageToMarkdown family.
 	PlainText string `json:"plain_text,omitempty"`
@@ -99,6 +102,15 @@ type ReadResult struct {
 	// ProcessingTime is the wall-clock time spent on this extraction.
 	// It is omitted from JSON.
 	ProcessingTime time.Duration `json:"-"`
+	// renderTitle is the Markdown-ready form of Title the processor composed at
+	// read time: embedded newlines collapsed (the title is emitted as ONE
+	// top-level heading — a page-controlled og:title/JSON-LD headline carrying
+	// newlines forged additional "# " headings above every real section), and,
+	// when Config.EscapeMarkdownHTMLChars is enabled, the literal-HTML and
+	// bracket characters escaped exactly like PlainText. Render and RenderText
+	// emit this form; a hand-built ReadResult (the field is empty) falls back
+	// to Title with the newline collapse applied.
+	renderTitle string `json:"-"`
 }
 
 // Render flattens the sections into a single document WITH inline hyperlinks: the title (when known) as a top-level heading,
@@ -120,6 +132,17 @@ func (r *ReadResult) RenderText() string {
 	return r.render(func(sec *PageSection) string { return sec.PlainText }, false)
 }
 
+// collapseTitleLine replaces the line-structure bytes of a title with spaces.
+// The title renders as ONE top-level "# " heading; a page-controlled
+// og:title/JSON-LD headline carrying newlines would otherwise forge additional
+// headings above every real section.
+func collapseTitleLine(s string) string {
+	if !strings.ContainsAny(s, "\n\r") {
+		return s
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\n", " "), "\r", " ")
+}
+
 // render is the shared flattener behind Render and RenderText: title as a top-level heading (when known),
 // then each section under a "# <Kind>" heading with the text returned by pick. withLinks also treats a links-only section (text empty but links present) as renderable.
 func (r *ReadResult) render(pick func(*PageSection) string, withLinks bool) string {
@@ -127,7 +150,14 @@ func (r *ReadResult) render(pick func(*PageSection) string, withLinks bool) stri
 		return ""
 	}
 	var b strings.Builder
-	if t := strings.TrimSpace(r.Title); t != "" {
+	title := r.renderTitle
+	if title == "" {
+		// Hand-built ReadResult: collapse newlines in the page-controlled title —
+		// the heading is ONE line, and embedded newlines forged additional
+		// "# <heading>" sections above every real section.
+		title = collapseTitleLine(r.Title)
+	}
+	if t := strings.TrimSpace(title); t != "" {
 		b.WriteString("# ")
 		b.WriteString(t)
 		b.WriteString("\n\n")
@@ -443,7 +473,17 @@ func (p *Processor) readFromDocument(ctx context.Context, doc *stdxhtml.Node, me
 
 	// Resolve the base once: sections' link/image URLs are resolved against it before inline formatting,
 	// so the rendered [text](URL)/<a href> forms carry absolute URLs — what a text-only consumer needs to act on a link.
-	baseURL := p.config.BaseURL
+	// Trimmed and scheme-gated like the links path (see usableDetectedBase): padding garbled every
+	// resolved URL, a whitespace-only value silently disabled base detection, and a dangerous-scheme
+	// caller base ("javascript:…") resolved into every rendered link — one scheme policy for the
+	// caller path and the detected path.
+	baseURL := strings.TrimSpace(p.config.BaseURL)
+	// Control-byte gate mirrors the links path (see the caller-base comment in links.go):
+	// an interior LF survives the trim and scheme test and lands raw in every rendered
+	// Markdown destination — the base is the one URL component IsValidURL never sees.
+	if internal.ContainsDangerousScheme(baseURL) || internal.HasControlByte(baseURL) {
+		baseURL = ""
+	}
 	if p.config.ResolveRelativeURLs && baseURL == "" {
 		baseURL = p.detectBaseURL(ctx, doc)
 	}
@@ -501,6 +541,16 @@ func (p *Processor) readFromDocument(ctx context.Context, doc *stdxhtml.Node, me
 	// Link tokens are always emitted: "none" became "markdown" above,
 	// so unlike images there is no format knob that turns them off.
 	wantLinks := true
+
+	// Markdown-ready title form for Render/RenderText (see
+	// ReadResult.renderTitle): newlines collapsed so the page-controlled title
+	// stays one heading, and — under the opt-in EscapeMarkdownHTMLChars flag —
+	// the same plain-text de-fang the section text gets. Without it, a literal
+	// "<img src=x onerror=…>" or a bracket-forged markdown link inside
+	// og:title/JSON-LD reached the renderings raw, above every real section,
+	// and defeated the very escape the sections carry. The raw page title
+	// stays in Title.
+	result.renderTitle = p.applyMarkdownPlainTextEscaping(collapseTitleLine(result.Title), linkFormat, imageFormat)
 
 	sections := make([]PageSection, 0, len(specs))
 	for i := range specs {
@@ -560,9 +610,19 @@ func (p *Processor) readFromDocument(ctx context.Context, doc *stdxhtml.Node, me
 		// Re-normalize after the substitution: a placeholder that collapses to nothing (an empty-label anchor with no usable href) leaves its two flanking spaces adjacent,
 		// and the plain path below re-cleans — the linked form must not disagree with it.
 		// (Safe since the table renderer stopped emitting column-width padding.)
-		text := internal.CleanTextBytes([]byte(
-			p.formatInlineImages(p.formatInlineLinks(raw, links, images, linkFormat), images, imageFormat)))
-		plain := internal.CleanTextBytes([]byte(stripImageTokens(stripLinkTokens(raw))))
+		text := p.applyMarkdownHTMLEscaping(internal.CleanTextBytes([]byte(
+			p.formatInlineImages(p.formatInlineLinks(raw, links, images, linkFormat, imageFormat), images, imageFormat))), linkFormat, imageFormat)
+		// The plain form gets the same opt-in EscapeMarkdownHTMLChars pass as the
+		// linked form: RenderText output is Markdown too ("# " headings), so its
+		// entity-decoded literal-HTML text must be de-fanged identically when the
+		// flag is on. The plain variant escapes the bracket pair as well: this
+		// text carries no library-generated constructs, so page text shaped like
+		// "[label](javascript:…)" — a live link with an attacker-chosen
+		// destination that the library's own URL policy would never emit — is
+		// de-fanged like the HTML delimiters. linkFormat was forced off "none"
+		// above and imageFormat is checked inside, so an intentional raw-HTML
+		// construct still survives the gate.
+		plain := p.applyMarkdownPlainTextEscaping(internal.CleanTextBytes([]byte(stripImageTokens(stripLinkTokens(raw)))), linkFormat, imageFormat)
 
 		if strings.TrimSpace(text) == "" && strings.TrimSpace(plain) == "" && len(links) == 0 && len(images) == 0 {
 			continue
@@ -649,6 +709,10 @@ func writeSpaceStripped(sb *strings.Builder, text string) {
 // non-heuristic source of PageSection.PlainText (no markdown re-parsing of the linked form, which would misfire on link-shaped text inside code blocks).
 // An opening marker with no matching [/LINK] is emitted literally,
 // mirroring formatInlineLinks' resilience to page text that merely looks like a token.
+// Both consumers share linkTokenScanner, so the token grammar and the failed-scan floor
+// (the quadratic-rescan guard, measured at ~31s per MB for the sibling pass) exist once.
+// A well-formed opener whose ordinal does not fit an int64 is page text for BOTH consumers:
+// formatInlineLinks leaves it verbatim via its Atoi error path, so the plain form keeps it verbatim too.
 func stripLinkTokens(text string) string {
 	if !strings.Contains(text, "[LINK:") {
 		return text
@@ -656,28 +720,20 @@ func stripLinkTokens(text string) string {
 	tb := internal.GetTrackedBuilder()
 	defer internal.PutTrackedBuilder(tb)
 	tb.Grow(len(text))
-	const (
-		open  = "[LINK:"
-		close = "[/LINK]"
-	)
+	sc := newLinkTokenScanner(text)
 	i, n := 0, len(text)
 	for i < n {
-		if text[i] == '[' && i+len(open) <= n && text[i:i+len(open)] == open {
-			j := i + len(open)
-			for j < n && text[j] >= '0' && text[j] <= '9' {
-				j++
-			}
-			if j > i+len(open) && j < n && text[j] == ']' {
-				if k := strings.Index(text[j+1:], close); k >= 0 {
-					_, _ = tb.WriteString(text[j+1 : j+1+k])
-					i = j + 1 + k + len(close)
+		if text[i] == '[' {
+			if _, labelStart, ok := sc.openerAt(i); ok {
+				if k := sc.closeFrom(labelStart); k >= 0 {
+					_, _ = tb.WriteString(text[labelStart:k])
+					i = k + len(linkCloseTag)
 					continue
 				}
+				// No closing marker (or the floor already proved this tail marker-free):
+				// fall through and emit the '[' — the digits, ']' and label below are
+				// preserved as ordinary text, byte-identical to the literal-marker path.
 			}
-			// Not a well-formed token: emit the marker literally and resume after it so trailing content is preserved.
-			_, _ = tb.WriteString(open)
-			i += len(open)
-			continue
 		}
 		_ = tb.WriteByte(text[i])
 		i++
@@ -701,12 +757,21 @@ func stripImageTokens(text string) string {
 	}
 	var b strings.Builder
 	b.Grow(len(text))
+	// One pooled scratch serves every token-bearing line: the previous shape did a
+	// TrackedBuilder pool Get/Put per line, so token-dense text paid a pool
+	// round-trip per line instead of one per call.
+	bp := internal.GetByteBuf()
+	defer internal.PutByteBuf(bp)
 	for line := range strings.SplitSeq(text, "\n") {
 		if strings.Contains(line, "[IMAGE:") {
-			line = removeImageTokenSpans(line)
-			if strings.TrimSpace(line) == "" {
+			*bp = (*bp)[:0]
+			*bp = removeImageTokenSpans(*bp, line)
+			if len(bytes.TrimSpace(*bp)) == 0 {
 				continue
 			}
+			b.Write(*bp)
+			b.WriteByte('\n')
+			continue
 		}
 		b.WriteString(line)
 		b.WriteByte('\n')
@@ -715,11 +780,9 @@ func stripImageTokens(text string) string {
 }
 
 // removeImageTokenSpans strips well-formed [IMAGE:<digits>] spans from s,
-// emitting a malformed marker literally so trailing content is preserved.
-func removeImageTokenSpans(s string) string {
-	tb := internal.GetTrackedBuilder()
-	defer internal.PutTrackedBuilder(tb)
-	tb.Grow(len(s))
+// appending the remaining bytes to dst and returning it. A malformed marker is
+// emitted literally so trailing content is preserved.
+func removeImageTokenSpans(dst []byte, s string) []byte {
 	const open = "[IMAGE:"
 	i, n := 0, len(s)
 	for i < n {
@@ -728,14 +791,14 @@ func removeImageTokenSpans(s string) string {
 				i = end
 				continue
 			}
-			_, _ = tb.WriteString(open)
+			dst = append(dst, open...)
 			i += len(open)
 			continue
 		}
-		_ = tb.WriteByte(s[i])
+		dst = append(dst, s[i])
 		i++
 	}
-	return tb.String()
+	return dst
 }
 
 // sectionText extracts spec's text through the mode-appropriate walker.
@@ -757,30 +820,93 @@ func (p *Processor) sectionText(ctx context.Context, spec *internal.PageSectionS
 // keeping document order.
 // Multiple header or navigation regions are common (top bar + sidebar menu);
 // one labeled block per kind run reads cleaner for text-only consumers.
+//
+// Text is accumulated through a pre-sized builder per run rather than `prev.Text += s.Text`:
+// the += form re-copied the accumulated text on every merge, making K adjacent same-kind
+// sections of total size T cost O(T·K) — a page with thousands of sibling main/nav blocks
+// turned section assembly into a memcpy amplifier on hostile input.
 func mergeAdjacentSections(sections []PageSection) []PageSection {
 	if len(sections) == 0 {
 		return sections
 	}
-	merged := sections[:0]
-	for _, s := range sections {
-		if n := len(merged); n > 0 && merged[n-1].Kind == s.Kind {
-			prev := &merged[n-1]
-			if prev.Text != "" && s.Text != "" {
-				prev.Text += "\n\n"
-			}
-			prev.Text += s.Text
-			if prev.PlainText != "" && s.PlainText != "" {
-				prev.PlainText += "\n\n"
-			}
-			prev.PlainText += s.PlainText
-			prev.WordCount += s.WordCount
-			prev.Links = append(prev.Links, s.Links...)
-			// Images concatenate exactly like Links,
-			// so a merged-away section's images survive the merge.
-			prev.Images = append(prev.Images, s.Images...)
+
+	// Pass 1: count runs so the merged slice is sized once.
+	runs := 1
+	for i := 1; i < len(sections); i++ {
+		if sections[i].Kind != sections[i-1].Kind {
+			runs++
+		}
+	}
+
+	merged := make([]PageSection, 0, runs)
+	var textParts, plainParts []string
+	for i := 0; i < len(sections); {
+		j := i + 1
+		for j < len(sections) && sections[j].Kind == sections[i].Kind {
+			j++
+		}
+		if j-i == 1 {
+			merged = append(merged, sections[i])
+			i = j
 			continue
 		}
-		merged = append(merged, s)
+
+		// Run of two or more: join the non-empty texts with blank lines,
+		// preserving the previous += semantics (empty members add nothing, not even a separator).
+		run := sections[i:j]
+		textParts = textParts[:0]
+		plainParts = plainParts[:0]
+		var totalText, totalPlain int
+		for _, s := range run {
+			if s.Text != "" {
+				textParts = append(textParts, s.Text)
+				totalText += len(s.Text) + 2
+			}
+			if s.PlainText != "" {
+				plainParts = append(plainParts, s.PlainText)
+				totalPlain += len(s.PlainText) + 2
+			}
+		}
+		var text, plain string
+		if len(textParts) == 1 {
+			text = textParts[0]
+		} else {
+			var b strings.Builder
+			b.Grow(totalText)
+			for p, part := range textParts {
+				if p > 0 {
+					b.WriteString("\n\n")
+				}
+				b.WriteString(part)
+			}
+			text = b.String()
+		}
+		if len(plainParts) == 1 {
+			plain = plainParts[0]
+		} else {
+			var b strings.Builder
+			b.Grow(totalPlain)
+			for p, part := range plainParts {
+				if p > 0 {
+					b.WriteString("\n\n")
+				}
+				b.WriteString(part)
+			}
+			plain = b.String()
+		}
+
+		first := run[0]
+		first.Text = text
+		first.PlainText = plain
+		for _, s := range run[1:] {
+			first.WordCount += s.WordCount
+			first.Links = append(first.Links, s.Links...)
+			// Images concatenate exactly like Links,
+			// so a merged-away section's images survive the merge.
+			first.Images = append(first.Images, s.Images...)
+		}
+		merged = append(merged, first)
+		i = j
 	}
 	return merged
 }

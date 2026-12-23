@@ -22,6 +22,18 @@ const (
 	// the cap exists to keep a burst of timed operations from spawning them without limit.
 	// When exceeded,
 	// new operations return an error wrapping ErrProcessingTimeout immediately rather than queuing another goroutine.
+	//
+	// Memory envelope: a straggler holds its decoded document (a private copy
+	// when a timeout is configured — up to MaxInputSize) plus its in-flight
+	// parse DOM (typically several times the input), until it reaches the next
+	// cooperative cancellation checkpoint; inside stdxhtml.Parse there is no
+	// checkpoint, so a parse-straggler runs to completion. The worst-case
+	// transient envelope is therefore bounded by the CAP × (MaxInputSize + DOM),
+	// not by the cap alone — deployments sizing memory against many concurrent
+	// timed extractions should weight MaxInputSize, not just this cap. The cap
+	// is process-global (one counter across every Processor), so one busy
+	// tenant's stragglers also throttle other Processors in the same process —
+	// the cost of a single admission gate that no goroutine can escape.
 	maxTimeoutGoroutines = 1000
 )
 
@@ -631,6 +643,16 @@ type depthStackEntry struct {
 	depth int
 }
 
+// maxPooledDepthStackCap bounds the depth-validation stack retained in depthStackPool.
+// The DFS frontier of a FLAT document (millions of sibling elements under one
+// parent — legal up to MaxInputSize) peaks at O(N) entries (16 B each, ~2× more
+// from append doubling), so a 50MB hostile input can leave a ~100-200MB backing
+// array; retaining it in the sync.Pool would pin that memory until GC and tax
+// every later extraction on that P with a full-capacity clear per call. Above
+// the cap the stack is dropped instead of pooled — the same policy as the node
+// and byte pools (pool.go) — and the next extraction grows a fresh one.
+const maxPooledDepthStackCap = 8192
+
 // depthStackPool reuses the traversal stack across Extract calls so each extraction does not allocate (and repeatedly grow) a fresh slice.
 // The profiler attributed ~3.9% of allocations to this stack's growth.
 var depthStackPool = sync.Pool{
@@ -650,6 +672,11 @@ func (p *Processor) validateDepthTraversal(ctx context.Context, root *stdxhtml.N
 	stackPtr := depthStackPool.Get().(*[]depthStackEntry)
 	stack := (*stackPtr)[:0]
 	defer func() {
+		if cap(stack) > maxPooledDepthStackCap {
+			// Oversized (a flat hostile document's frontier): drop instead of
+			// pooling — see maxPooledDepthStackCap. No clear: the array is dead.
+			return
+		}
 		// Clear the whole capacity: entries hold *stdxhtml.Node pointers,
 		// and stale ones in the capacity-retained region pin entire parsed DOM documents for as long as the stack sits in the pool.
 		clear(stack[:cap(stack)])
@@ -801,10 +828,21 @@ func (p *Processor) extractFromDocument(ctx context.Context, doc *stdxhtml.Node,
 		// a "none" formatter returns its input unchanged.
 		// The substitution can collapse a placeholder to nothing (an empty-label anchor with no usable href),
 		// leaving the two spaces that flanked the token adjacent — re-normalize so Text carries the same single-space form the plain path produces (safe now that the table renderer emits no column-width padding for it to fold).
-		result.Text = internal.CleanTextBytes([]byte(
-			p.formatInlineImages(p.formatInlineLinks(text, links, images, linkFormat), images, imageFormat)))
+		result.Text = p.applyMarkdownHTMLEscaping(internal.CleanTextBytes([]byte(
+			p.formatInlineImages(p.formatInlineLinks(text, links, images, linkFormat, imageFormat), images, imageFormat))), linkFormat, imageFormat)
 	} else {
-		result.Text = p.extractTextContent(ctx, contentNode, p.config.TableFormat)
+		// The plain path carries the same raw-text HTML delimiters the token path
+		// escapes, so the opt-in EscapeMarkdownHTMLChars pass must apply here too —
+		// with the default "none" formats (HighSecurityConfig included) the token
+		// branch above is skipped entirely, and skipping the escape here silently
+		// disabled the flag on the most common call shape. Both formats are "none"
+		// (neither is HTML), so the guard never skips an intentional raw-HTML
+		// construct. The plain variant additionally escapes the bracket pair:
+		// this text carries no library-generated [label](URL) constructs, so page
+		// text shaped like a markdown link with an attacker-chosen destination
+		// must be de-fanged like the HTML delimiters are.
+		result.Text = p.applyMarkdownPlainTextEscaping(
+			p.extractTextContent(ctx, contentNode, p.config.TableFormat), linkFormat, imageFormat)
 	}
 
 	var cjkChars int
@@ -820,7 +858,7 @@ func (p *Processor) extractFromDocument(ctx context.Context, doc *stdxhtml.Node,
 	// so it is computed once here rather than per extractor.
 	if p.config.PreserveVideos || p.config.PreserveAudios {
 		canContainMedia := len(htmlContent) > 0 &&
-			len(htmlContent) <= maxHTMLForRegex &&
+			len(htmlContent) <= maxHTMLForMediaScan &&
 			internal.HasMediaReference(htmlContent)
 		// One call handles all three preserve combinations;
 		// the want flags keep a disabled kind from costing a walk branch or a raw-HTML scan.
@@ -876,32 +914,47 @@ func cloneResult(r *Result) *Result {
 	return &clone
 }
 
-// perEntryOverhead approximates the per-slice-element cost of string headers, struct padding, and
-// slice backing arrays that estimateResultSize does not count byte-for-byte.
-const perEntryOverhead = 64
+// Per-slice-element overhead estimates for the media/link types, covering string
+// headers, scalar fields, struct padding, and a share of the slice backing array
+// that estimateResultSize does not count byte-for-byte. The values follow the
+// 64-bit struct layouts (5 string headers in ImageInfo ≈ 80 B + scalars ≈ 96 B;
+// LinkInfo's 3 headers ≈ 72 B; the flat 64 the estimate used before visibly
+// undershot image/link-dense results and let MaxCacheMemoryBytes drift upward
+// by a real fraction of tight budgets between evictions).
+const (
+	perImageEntryOverhead = 96
+	perLinkEntryOverhead  = 72
+	perVideoEntryOverhead = 104
+	perAudioEntryOverhead = 88
+	// resultShellOverhead covers the Result struct itself (six string headers,
+	// four slice headers, two durations, a time.Time) and the slices' headers —
+	// the fixed cost every cached entry carries regardless of string content.
+	resultShellOverhead = 256
+)
 
 // estimateResultSize approximates a Result's heap footprint for the cache byte budget:
-// the byte length of every string it holds plus perEntryOverhead per media/link slice element.
+// the byte length of every string it holds plus a per-type overhead per media/link
+// slice element (see the overhead constants above).
 // It is an eviction-accounting estimate, not an exact size.
 func estimateResultSize(r *Result) int {
 	if r == nil {
 		return 0
 	}
-	size := len(r.Text) + len(r.Title) + len(r.Author) +
+	size := resultShellOverhead + len(r.Text) + len(r.Title) + len(r.Author) +
 		len(r.Description) + len(r.SiteName) + len(r.CanonicalURL) + len(r.ExtractionMethod)
 	for i := range r.Images {
 		size += len(r.Images[i].URL) + len(r.Images[i].Alt) + len(r.Images[i].Title) +
-			len(r.Images[i].Width) + len(r.Images[i].Height) + perEntryOverhead
+			len(r.Images[i].Width) + len(r.Images[i].Height) + perImageEntryOverhead
 	}
 	for i := range r.Links {
-		size += len(r.Links[i].URL) + len(r.Links[i].Text) + len(r.Links[i].Title) + perEntryOverhead
+		size += len(r.Links[i].URL) + len(r.Links[i].Text) + len(r.Links[i].Title) + perLinkEntryOverhead
 	}
 	for i := range r.Videos {
 		size += len(r.Videos[i].URL) + len(r.Videos[i].Type) + len(r.Videos[i].Poster) +
-			len(r.Videos[i].Width) + len(r.Videos[i].Height) + len(r.Videos[i].Duration) + perEntryOverhead
+			len(r.Videos[i].Width) + len(r.Videos[i].Height) + len(r.Videos[i].Duration) + perVideoEntryOverhead
 	}
 	for i := range r.Audios {
-		size += len(r.Audios[i].URL) + len(r.Audios[i].Type) + len(r.Audios[i].Duration) + perEntryOverhead
+		size += len(r.Audios[i].URL) + len(r.Audios[i].Type) + len(r.Audios[i].Duration) + perAudioEntryOverhead
 	}
 	return size
 }

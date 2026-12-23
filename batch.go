@@ -172,11 +172,13 @@ func (p *Processor) runBatch(extractors []extractFunc) *BatchResult {
 // runBatchWithContext executes a batch of extractions concurrently with context support.
 func (p *Processor) runBatchWithContext(ctx context.Context, extractors []extractFunc) (br *BatchResult) {
 	// The batch API returns *BatchResult, not (value, error),
-	// so a panic on this caller-side preamble — e.g. a hand-built zero-value Processor whose config is nil (make(chan…, p.config.WorkerPoolSize) below),
+	// so a panic on this caller-side preamble — e.g. a hand-built zero-value Processor whose config is nil (the WorkerPoolSize read before the clamp below),
 	// or a nil ctx in the Done() selects — would escape the public API unrecovered.
 	// Report it uniformly like the Extract family does: as ErrInternalPanic per item.
 	// Panics inside spawned workers are recovered separately in each worker's defer;
-	// this backstop only covers the caller goroutine.
+	// this backstop only covers the caller goroutine. A NIL config panics and is recovered;
+	// a ZERO WorkerPoolSize would deadlock (an unbuffered acquire channel never gains a
+	// receiver), so the clamp below turns it into a working pool instead of relying on panic recovery.
 	defer func() {
 		if r := recover(); r != nil {
 			br = uniformErrorBatch(len(extractors), fmt.Errorf("%w: %v", ErrInternalPanic, r))
@@ -190,7 +192,15 @@ func (p *Processor) runBatchWithContext(ctx context.Context, extractors []extrac
 
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	sem := make(chan struct{}, p.config.WorkerPoolSize)
+	// Clamp a non-positive pool size to 1: Validate() rejects it through New, but the recover
+	// backstop above claims to cover every hand-built config, and with 0 the acquire select
+	// below blocks FOREVER (make(chan struct{}, 0) is unbuffered and workers spawn only after
+	// acquire) instead of panicking into that backstop — a silent deadlock, not a recovered panic.
+	poolSize := p.config.WorkerPoolSize
+	if poolSize <= 0 {
+		poolSize = 1
+	}
+	sem := make(chan struct{}, poolSize)
 
 	for i, extractor := range extractors {
 		// Check context before starting each job

@@ -13,6 +13,7 @@ import "context"
 //
 // Every method is implemented by [Processor];
 // see those methods for full semantics and the errors they can return.
+// The reader-mode (ReadPage family) counterpart is [ReadPager].
 type Extractor interface {
 	// Core extraction
 
@@ -93,8 +94,51 @@ type StatsProvider interface {
 	ResetStatistics()
 }
 
+// ReadPager defines the reader-mode (ReadPage family) counterpart of [Extractor]:
+// full-page extraction as labeled sections, plus its Markdown renderings,
+// for dependency injection and testing alongside Extractor.
+// Package-level convenience functions mirror every method of this interface
+// (accepting the same optional Config variadic parameter);
+// resource cleanup and statistics stay on Extractor/StatsProvider —
+// the reader family runs on the same Processor lifecycle.
+//
+// Every method is implemented by [Processor];
+// see those methods for full semantics and the errors they can return.
+type ReadPager interface {
+	// Full-page reading view
+
+	// ReadPage extracts a full-page reading view from HTML bytes.
+	ReadPage(htmlBytes []byte) (*ReadResult, error)
+	// ReadPageWithContext is like ReadPage but honors context cancellation.
+	ReadPageWithContext(ctx context.Context, htmlBytes []byte) (*ReadResult, error)
+	// ReadPageFromFile extracts a full-page reading view from an HTML file.
+	ReadPageFromFile(filePath string) (*ReadResult, error)
+	// ReadPageFromFileWithContext is like ReadPageFromFile but honors context cancellation.
+	ReadPageFromFileWithContext(ctx context.Context, filePath string) (*ReadResult, error)
+
+	// Markdown renderings
+
+	// ReadPageToMarkdown renders the reading view as one Markdown document with inline links.
+	ReadPageToMarkdown(htmlBytes []byte) (string, error)
+	// ReadPageToMarkdownWithContext is like ReadPageToMarkdown but honors context cancellation.
+	ReadPageToMarkdownWithContext(ctx context.Context, htmlBytes []byte) (string, error)
+	// ReadPageToMarkdownText renders the reading view as Markdown without links or images.
+	ReadPageToMarkdownText(htmlBytes []byte) (string, error)
+	// ReadPageToMarkdownTextWithContext is like ReadPageToMarkdownText but honors context cancellation.
+	ReadPageToMarkdownTextWithContext(ctx context.Context, htmlBytes []byte) (string, error)
+	// ReadPageFromFileToMarkdown renders an HTML file's reading view as Markdown with links.
+	ReadPageFromFileToMarkdown(filePath string) (string, error)
+	// ReadPageFromFileToMarkdownWithContext is like ReadPageFromFileToMarkdown but honors context cancellation.
+	ReadPageFromFileToMarkdownWithContext(ctx context.Context, filePath string) (string, error)
+	// ReadPageFromFileToMarkdownText renders an HTML file's reading view as Markdown without links.
+	ReadPageFromFileToMarkdownText(filePath string) (string, error)
+	// ReadPageFromFileToMarkdownTextWithContext is like ReadPageFromFileToMarkdownText but honors context cancellation.
+	ReadPageFromFileToMarkdownTextWithContext(ctx context.Context, filePath string) (string, error)
+}
+
 // Compile-time assertions to ensure Processor implements all interfaces.
 var (
 	_ Extractor     = (*Processor)(nil)
+	_ ReadPager     = (*Processor)(nil)
 	_ StatsProvider = (*Processor)(nil)
 )

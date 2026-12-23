@@ -429,7 +429,7 @@ type ImageInfo struct {
     Width        string // Width attribute
     Height       string // Height attribute
     IsDecorative bool   // True if alt text is empty or whitespace-only
-    Position     int    // Position in text (for inline formatting)
+    Position     int    // 1-based ordinal within the extracted content (0 if unplaced)
 }
 ```
 
@@ -442,7 +442,7 @@ type LinkInfo struct {
     Title      string // Title attribute
     IsExternal bool   // True if the URL is absolute (http/https or protocol-relative), regardless of domain — same-domain absolute links also report true; relative URLs report false
     IsNoFollow bool   // True if rel="nofollow"
-    Position   int    // Position in text (for inline formatting)
+    Position   int    // 1-based ordinal within the extracted content (0 if unplaced)
 }
 ```
 
@@ -499,16 +499,18 @@ The library provides interfaces for mocking and testing:
 // Full interface (all extraction, batch, link, and output methods)
 var e html.Extractor = processor
 
+// Reader mode (ReadPage* family)
+var rp html.ReadPager = processor
+
 // Statistics and cache management
 var sp html.StatsProvider = processor
 ```
 
-`Extractor` includes all content extraction, text extraction, formatted output (Markdown/JSON), batch processing, and link extraction methods, plus `Close` (which has no package-level counterpart). `StatsProvider` covers statistics retrieval, cache clearing, and statistics reset.
+`Extractor` includes all content extraction, text extraction, formatted output (Markdown/JSON), batch processing, and link extraction methods, plus `Close` (which has no package-level counterpart). `StatsProvider` covers statistics retrieval, cache clearing, and statistics reset. `ReadPager` mirrors the reader-mode family: all twelve `ReadPage*` methods, including their Markdown renderings (`Render`/`RenderText` are `ReadResult` methods, not interface methods).
 
-Two method families are `Processor` methods outside these interfaces: the reader-mode
-family (`ReadPage*`) and the audit accessors (`GetAuditLog`/`ClearAuditLog`). Code that
-needs to mock those should define its own narrow interface over the concrete
-`*Processor` usage it relies on.
+The audit accessors (`GetAuditLog`/`ClearAuditLog`) are the one `Processor` method
+family outside these interfaces. Code that needs to mock those should define its own
+narrow interface over the concrete `*Processor` usage it relies on.
 
 ## Error Handling
 

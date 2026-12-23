@@ -9,49 +9,93 @@ import (
 	"time"
 )
 
-func TestCacheBasic(t *testing.T) {
+// TestCacheBasicOps table-drives the basic Set/Get/Clear contracts the former
+// standalone tests each pinned separately: storage and lookup, empty-key and
+// nil-value rejection, in-place updates, Clear, and the disabled-cache gate.
+func TestCacheBasicOps(t *testing.T) {
 	t.Parallel()
 
-	cache := NewCache[string](10, time.Hour)
-
-	// Test Set and Get
-	cache.Set("key1", "value1")
-	val := cache.Get("key1")
-	if val == nil {
-		t.Fatal("Get() returned nil for existing key")
-	}
-	if val.(string) != "value1" {
-		t.Errorf("Get() = %v, want %v", val, "value1")
-	}
-
-	// Test non-existent key
-	val = cache.Get("nonexistent")
-	if val != nil {
-		t.Errorf("Get() = %v, want nil for non-existent key", val)
-	}
-}
-
-func TestCacheEmptyKey(t *testing.T) {
-	t.Parallel()
-
-	cache := NewCache[string](10, time.Hour)
-
-	cache.Set("", "value")
-	val := cache.Get("")
-	if val != nil {
-		t.Error("Empty key should not be stored")
-	}
-}
-
-func TestCacheNilValue(t *testing.T) {
-	t.Parallel()
-
-	cache := NewCache[string](10, time.Hour)
-
-	cache.Set("key", nil)
-	val := cache.Get("key")
-	if val != nil {
-		t.Error("Nil value should not be stored")
+	for _, tt := range []struct {
+		name       string
+		maxEntries int
+		run        func(t *testing.T, c *Cache[string])
+	}{
+		{
+			name:       "set and get",
+			maxEntries: 10,
+			run: func(t *testing.T, c *Cache[string]) {
+				c.Set("key1", "value1")
+				if val := c.Get("key1"); val == nil {
+					t.Fatal("Get() returned nil for existing key")
+				} else if val.(string) != "value1" {
+					t.Errorf("Get() = %v, want %v", val, "value1")
+				}
+				if val := c.Get("nonexistent"); val != nil {
+					t.Errorf("Get() = %v, want nil for non-existent key", val)
+				}
+			},
+		},
+		{
+			name:       "empty key rejected",
+			maxEntries: 10,
+			run: func(t *testing.T, c *Cache[string]) {
+				c.Set("", "value")
+				if val := c.Get(""); val != nil {
+					t.Errorf(`Get("") = %v, want nil (empty key must not be stored)`, val)
+				}
+			},
+		},
+		{
+			name:       "nil value rejected",
+			maxEntries: 10,
+			run: func(t *testing.T, c *Cache[string]) {
+				c.Set("key", nil)
+				if val := c.Get("key"); val != nil {
+					t.Errorf("Get(key) = %v, want nil (nil value must not be stored)", val)
+				}
+			},
+		},
+		{
+			name:       "update existing key",
+			maxEntries: 3,
+			run: func(t *testing.T, c *Cache[string]) {
+				c.Set("key", "value1")
+				c.Set("key", "value2")
+				if val := c.Get("key"); val == nil {
+					t.Fatal("Get() returned nil after update")
+				} else if val.(string) != "value2" {
+					t.Errorf("Get() = %v, want %v", val, "value2")
+				}
+			},
+		},
+		{
+			name:       "clear removes all entries",
+			maxEntries: 10,
+			run: func(t *testing.T, c *Cache[string]) {
+				c.Set("key1", "value1")
+				c.Set("key2", "value2")
+				c.Clear()
+				if c.Get("key1") != nil || c.Get("key2") != nil {
+					t.Error("Clear() should remove all entries")
+				}
+			},
+		},
+		{
+			name:       "disabled cache stores nothing",
+			maxEntries: 0,
+			run: func(t *testing.T, c *Cache[string]) {
+				c.Set("key", "value")
+				if val := c.Get("key"); val != nil {
+					t.Errorf("Get(key) = %v, want nil (disabled cache must not store)", val)
+				}
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c := NewCache[string](tt.maxEntries, time.Hour)
+			tt.run(t, c)
+		})
 	}
 }
 
@@ -77,64 +121,6 @@ func TestCacheTTL(t *testing.T) {
 	val = cache.Get("key")
 	if val != nil {
 		t.Error("Get() should return nil after TTL expiration")
-	}
-}
-
-func TestCacheNoTTL(t *testing.T) {
-	t.Parallel()
-
-	cache := NewCache[string](10, 0) // No TTL
-
-	cache.Set("key", "value")
-
-	val := cache.Get("key")
-	if val == nil {
-		t.Fatal("Get() returned nil for key with no TTL")
-	}
-}
-
-func TestCacheUpdateExisting(t *testing.T) {
-	t.Parallel()
-
-	cache := NewCache[string](3, time.Hour)
-
-	cache.Set("key", "value1")
-	cache.Set("key", "value2")
-
-	val := cache.Get("key")
-	if val == nil {
-		t.Fatal("Get() returned nil")
-	}
-	if val.(string) != "value2" {
-		t.Errorf("Get() = %v, want %v", val, "value2")
-	}
-}
-
-func TestCacheClear(t *testing.T) {
-	t.Parallel()
-
-	cache := NewCache[string](10, time.Hour)
-
-	cache.Set("key1", "value1")
-	cache.Set("key2", "value2")
-
-	cache.Clear()
-
-	if cache.Get("key1") != nil || cache.Get("key2") != nil {
-		t.Error("Clear() should remove all entries")
-	}
-}
-
-func TestCacheDisabled(t *testing.T) {
-	t.Parallel()
-
-	cache := NewCache[string](0, time.Hour) // Disabled cache
-
-	cache.Set("key", "value")
-
-	val := cache.Get("key")
-	if val != nil {
-		t.Error("Disabled cache should not store values")
 	}
 }
 
@@ -246,7 +232,8 @@ func TestCacheStartCleanup(t *testing.T) {
 
 	cache := NewCache[string](100, 50*time.Millisecond)
 
-	// Start cleanup with 20ms interval
+	// Start cleanup at the minimum interval (StartCleanup floors smaller values —
+	// see minCacheCleanupInterval — so requesting 20ms yields the 100ms floor).
 	cancel := cache.StartCleanup(20 * time.Millisecond)
 	if cancel == nil {
 		t.Fatal("StartCleanup should return a cancel function")
@@ -262,8 +249,8 @@ func TestCacheStartCleanup(t *testing.T) {
 		t.Errorf("Expected 2 entries, got %d", cache.Len())
 	}
 
-	// Wait for TTL expiration and cleanup
-	time.Sleep(100 * time.Millisecond)
+	// Wait for TTL expiration and cleanup: several sweeps at the floored interval.
+	time.Sleep(5 * minCacheCleanupInterval)
 
 	// Entries should be cleaned up
 	if cache.Len() != 0 {
@@ -326,17 +313,6 @@ func TestCacheLen(t *testing.T) {
 	if cache.Len() != 0 {
 		t.Errorf("Cleared cache should have 0 entries, got %d", cache.Len())
 	}
-}
-
-func TestCacheCleanupDefaultInterval(t *testing.T) {
-	cache := NewCache[string](100, time.Hour)
-
-	// Start cleanup with 0 interval - should use default
-	cancel := cache.StartCleanup(0)
-	if cancel == nil {
-		t.Fatal("StartCleanup(0) should use default interval and return cancel function")
-	}
-	cancel()
 }
 
 func BenchmarkCacheWithCleanup(b *testing.B) {
@@ -407,8 +383,11 @@ func TestCacheMultipleStartCleanup(t *testing.T) {
 
 	cache := NewCache[string](100, time.Minute)
 
-	// Call StartCleanup multiple times
-	cache.StartCleanup(10 * time.Millisecond)
+	// Call StartCleanup multiple times, including the 0-interval form: 0 maps
+	// to the default sweep interval and must still start the single idempotent
+	// goroutine (the branch the deleted TestCacheCleanupDefaultInterval pinned
+	// only via a non-nil cancel).
+	cache.StartCleanup(0)
 	cache.StartCleanup(10 * time.Millisecond)
 	cache.StartCleanup(10 * time.Millisecond)
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 )
@@ -133,15 +134,34 @@ type DefaultScorer struct {
 	// removeSubstrPatterns lists SubstringRemovePatterns flat.
 	// Both replace per-attribute map iteration in ShouldRemove with deterministic,
 	// prefix-filtered scans.
-	removeScanClass      [256]uint8
+	removeScanClass      [256]uint16
 	removeScanBuckets    [][]string
 	removeSubstrPatterns []string
+	// patternScanClass/patternScanBuckets are the scoring-pattern counterpart of
+	// removeScanClass/removeScanBuckets: densified from patternIndex and restricted
+	// to ASCII-alphanumeric first bytes (the reachability constraint documented on
+	// calculatePatternScore). patternSlotCount is the total pattern count across
+	// those buckets; a count above maxPatternScanSlots exceeds the dedup bitset and
+	// routes calculatePatternScore to its legacy path.
+	patternScanClass   [256]uint8
+	patternScanBuckets [][]patternScore
+	patternSlotCount   int
 }
 
+// maxPatternScanSlots bounds the pattern slots addressable by calculatePatternScore's
+// fixed-size dedup bitset ([4]uint64 = 256 patterns). The built-in configuration
+// registers far fewer; a custom ScoringConfig beyond this count falls back to the
+// legacy per-pattern scan.
+const maxPatternScanSlots = 256
+
 // patternScore holds a pattern and its score for prefix-based filtering.
+// slot is the pattern's index within the densified scan tables (patternScanBuckets):
+// calculatePatternScore's dedup bitset addresses patterns by it, so a pattern
+// occurring several times in one value still adds its score only once.
 type patternScore struct {
 	pattern string
 	score   int
+	slot    int
 }
 
 // NewDefaultScorer creates a new DefaultScorer with the default configuration.
@@ -164,7 +184,13 @@ func SharedDefaultScorer() *DefaultScorer {
 // a pattern appearing in several categories of a custom config would have been matched once per category by the old per-category passes, each adding its own score,
 // so the merged entry carries the categories' pre-summed score and a single match adds the same total.
 func buildPatternPrefixIndex(config *ScoringConfig) [256][]patternScore {
-	// Sum scores across the categories first.
+	// Sum scores across the categories first, folding each pattern to its
+	// lowercase form at the same time: lookups run against lowercased attribute
+	// values, so two case-variant spellings of one pattern ("Content" and
+	// "content") must merge into a single bucket entry with the pre-summed
+	// score — as separate entries they would both fire on the same occurrences,
+	// doubling the per-position pattern checks in the densified scan for the
+	// same total score.
 	sums := make(map[string]int, 64)
 	for _, patterns := range []map[string]int{
 		config.PositiveStrongPatterns,
@@ -175,16 +201,17 @@ func buildPatternPrefixIndex(config *ScoringConfig) [256][]patternScore {
 	} {
 		for pattern, score := range patterns {
 			if len(pattern) > 0 {
-				sums[pattern] += score
+				sums[strings.ToLower(pattern)] += score
 			}
 		}
 	}
 
 	var index [256][]patternScore
 	for pattern, score := range sums {
-		// Lookups run against lowercased attribute values, so patterns are stored lowercased too:
-		// an uppercase-spelled custom pattern used to bucket under its folded first byte yet never match (hasWordBoundary compares exactly). DefaultScoringConfig is all-lowercase, so this only affects calibration configs.
-		pattern = strings.ToLower(pattern)
+		// Keys are already lowercase (folded at the summing loop above), so the
+		// lowercased pattern matches the lowercased attribute values hasWordBoundary
+		// compares against. DefaultScoringConfig is all-lowercase, so this only
+		// affects calibration configs.
 		index[pattern[0]] = append(index[pattern[0]], patternScore{
 			pattern: pattern,
 			score:   score,
@@ -208,11 +235,16 @@ func buildRemoveWordIndex(config *ScoringConfig) [256][]string {
 }
 
 // buildRemoveSubstrPatterns flattens SubstringRemovePatterns into a slice for deterministic iteration without map overhead (the set is tiny by contract).
+// Patterns are stored lowercased: both consumers match against case-folded or
+// Unicode-lowered values (containsASCIIFolded in the folded scan,
+// strings.Contains in the lowered one), so an uppercase custom entry could
+// otherwise never match in EITHER path — the same treatment buildRemoveWordIndex
+// and buildPatternPrefixIndex give their patterns.
 func buildRemoveSubstrPatterns(config *ScoringConfig) []string {
 	patterns := make([]string, 0, len(config.SubstringRemovePatterns))
 	for pattern := range config.SubstringRemovePatterns {
 		if len(pattern) > 0 {
-			patterns = append(patterns, pattern)
+			patterns = append(patterns, strings.ToLower(pattern))
 		}
 	}
 	return patterns
@@ -235,26 +267,65 @@ func NewDefaultScorerWithConfig(config *ScoringConfig) *DefaultScorer {
 func newDefaultScorerWithConfig(config *ScoringConfig) *DefaultScorer {
 	removeWordIndex := buildRemoveWordIndex(config)
 	removeScanClass, removeScanBuckets := densifyFirstByteIndex(removeWordIndex)
+	patternIndex := buildPatternPrefixIndex(config)
+	patternScanClass, patternScanBuckets, patternSlotCount := densifyPatternIndex(patternIndex)
 	return &DefaultScorer{
 		config:               config,
-		patternIndex:         buildPatternPrefixIndex(config),
+		patternIndex:         patternIndex,
 		removeScanClass:      removeScanClass,
 		removeScanBuckets:    removeScanBuckets,
 		removeSubstrPatterns: buildRemoveSubstrPatterns(config),
+		patternScanClass:     patternScanClass,
+		patternScanBuckets:   patternScanBuckets,
+		patternSlotCount:     patternSlotCount,
 	}
 }
 
-// densifyFirstByteIndex converts a sparse [256][]string first-byte index into a one-byte class table plus a dense bucket slice, mirroring mediaScanClass / mediaScanBuckets in media.go: the scanning hot path pays one table load per input byte instead of iterating all 256 (mostly empty) buckets per call.
-func densifyFirstByteIndex(index [256][]string) (cls [256]uint8, buckets [][]string) {
+// densifyFirstByteIndex converts a sparse [256][]string first-byte index into a
+// two-byte class table plus a dense bucket slice, mirroring mediaScanClass /
+// mediaScanBuckets in media.go: the scanning hot path pays one table load per
+// input byte instead of iterating all 256 (mostly empty) buckets per call.
+// The class values are uint16 so every non-empty bucket is representable — a
+// uint8 table silently wrapped at the 256th distinct first byte, demoting that
+// bucket's patterns to class 0 (never matched) for a custom ScoringConfig with
+// that many distinct pattern initials. 256 buckets is the structural maximum of
+// the [256] input, so uint16 cannot overflow.
+func densifyFirstByteIndex(index [256][]string) (cls [256]uint16, buckets [][]string) {
 	for b, bucket := range &index {
 		if len(bucket) > 0 {
-			// Overflow needs >254 distinct first bytes among the indexed words;
-			// the built-in tables are far below that and only the internal calibration surface could approach it.
-			cls[b] = uint8(len(buckets) + 1) //nolint:gosec // G115: bound documented above
+			// At most 256 buckets exist (one per first byte), so the class id is
+			// <= 257 — far below uint16's range; gosec cannot see the input bound.
+			cls[b] = uint16(len(buckets) + 1) //nolint:gosec // G115: structural bound above
 			buckets = append(buckets, bucket)
 		}
 	}
 	return cls, buckets
+}
+
+// densifyPatternIndex converts the sparse [256][]patternScore first-byte index into
+// the dense dispatch tables calculatePatternScore scans with, assigning each pattern
+// a unique slot for the dedup bitset. Buckets whose first byte is not an ASCII
+// letter or digit are dropped: calculatePatternScore only ever reached patterns
+// whose first byte was alphanumeric (its present-character collection only
+// accepted [a-z0-9]), and dropping the rest preserves that reachability constraint
+// byte-for-byte (see the constraint note on calculatePatternScore).
+// The returned count can exceed maxPatternScanSlots only for a custom ScoringConfig
+// with an enormous pattern table; the caller routes that case to the legacy scan.
+func densifyPatternIndex(index [256][]patternScore) (cls [256]uint8, buckets [][]patternScore, count int) {
+	slot := 0
+	for b, bucket := range &index {
+		if len(bucket) == 0 || !isAlphaNumericByte(byte(b)) {
+			continue
+		}
+		// Overflow needs >254 distinct alphanumeric first bytes; only [a-z0-9] exist (36), so uint8 is always safe here.
+		cls[b] = uint8(len(buckets) + 1) //nolint:gosec // G115: bound documented above
+		for k := range bucket {
+			bucket[k].slot = slot
+			slot++
+		}
+		buckets = append(buckets, bucket)
+	}
+	return cls, buckets, slot
 }
 
 // Score calculates a relevance score for a content node.
@@ -293,9 +364,12 @@ func (s *DefaultScorer) applyScoringRules(node *html.Node, metrics contentMetric
 
 	score := s.getTagScore(node.Data) + s.scoreAttributes(node)
 
-	// Score based on paragraph count
+	// Score based on paragraph count.
+	// The bonus is capped at maxCountedParagraphs: an uncapped additive reward let a hollow
+	// wrapper stuffed with millions of auto-closed <p> elements outscore any real article
+	// and hijack node selection (see the constant's comment).
 	if metrics.paragraphCount >= minParagraphsForBonus {
-		score += metrics.paragraphCount * manyParagraphsMultiplier
+		score += min(metrics.paragraphCount, maxCountedParagraphs) * manyParagraphsMultiplier
 	} else if metrics.paragraphCount > 0 {
 		score += metrics.paragraphCount * fewParagraphsMultiplier
 	}
@@ -514,20 +588,27 @@ func (s *DefaultScorer) foldAndScore(ctx context.Context, node *html.Node, insid
 	isSkip := node.Type == html.ElementNode && (isSkipElement(node) || metricsSkipTags(node.Data) || s.ShouldRemove(node))
 
 	var m contentMetrics
+	isParagraph := false
+	// An anchor marks its subtree inside-link regardless of whether the anchor
+	// itself is skip-marked (class-matched nav, hidden, …): the Score() reference
+	// (collectContentMetrics) derives initialInsideLink from the ancestor chain, so
+	// a non-skip descendant under a removal-marked <a> must still count its text as
+	// link text. Skip nodes contribute no metrics of their own, so only the flag
+	// inherited by scored descendants changes (TestScoreArticleCandidatesMatchesNaiveLoop).
+	if node.Type == html.ElementNode && node.Data == "a" {
+		insideLink = true
+	}
 	if node.Type == html.ElementNode && !isSkip {
 		if isBlockElementForScoring(node.Data) {
 			m.blockCount++
 		}
 		switch node.Data {
 		case "p":
-			m.paragraphCount++
+			isParagraph = true
 		case "h1", "h2", "h3", "h4", "h5", "h6":
 			m.headingCount++
 		case "a":
 			m.linkCount++
-		}
-		if node.Data == "a" {
-			insideLink = true
 		}
 	}
 
@@ -568,6 +649,16 @@ func (s *DefaultScorer) foldAndScore(ctx context.Context, node *html.Node, insid
 		}
 	}
 
+	// Paragraph gate: an <p> counts toward the paragraph bonus only when its subtree
+	// carries text. The HTML parser auto-closes <p> elements, so ~4 input bytes buy one;
+	// counting empty ones let millions of them drive the bonus past 10⁹ and hijack node
+	// selection (the gate pairs with the maxCountedParagraphs cap in applyScoringRules).
+	// Both the fold here and collectContentMetrics apply it identically (the consistency
+	// test pins the two paths together).
+	if isParagraph && m.textLength > 0 {
+		m.paragraphCount++
+	}
+
 	// m now holds node's complete subtree metrics; score it if it is a candidate.
 	// The "p" guard mirrors scoreWithMetrics' (a <p> always scores 0);
 	// calling applyScoringRules instead skips the redundant ShouldRemove pass that isSkip has already evaluated for this node.
@@ -595,23 +686,61 @@ var contentAreaSignalList = [...]string{
 	"article",
 }
 
-// hasContentAreaSignal reports whether value (a lowercased class or id attribute) contains any contentAreaSignalList pattern as a word-bounded match. ShouldRemove uses this to exempt layout wrappers from the class/id-based removal heuristic so the main content nested inside them is not discarded.
+// hasContentAreaSignal reports whether value (a class or id attribute; case-insensitive) contains any contentAreaSignalList pattern as a word-bounded match. ShouldRemove uses this to exempt layout wrappers from the class/id-based removal heuristic so the main content nested inside them is not discarded. The scan folds ASCII case during the pass (foldscan.go); a non-ASCII byte met along the way restarts on the Unicode-lowered string.
 func hasContentAreaSignal(value string) bool {
-	for _, pattern := range &contentAreaSignalList {
-		if hasWordBoundary(value, pattern) {
+	for i := 0; i < len(value); i++ {
+		if value[i] >= utf8.RuneSelf {
+			lowerVal := strings.ToLower(value)
+			for _, pattern := range &contentAreaSignalList {
+				if hasWordBoundary(lowerVal, pattern) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, pattern := range &contentAreaSignalList {
+			if asciiFoldTable[value[i]] == pattern[0] && matchesFoldedAt(value, i, pattern) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// matchesRemovalPatterns reports whether val matches any configured removal pattern: word-bounded RemovePatterns via the first-byte scan tables, and SubstringRemovePatterns via plain substring scans. val need not be lowercase: the scan applies ASCII case folding at dispatch (foldscan.go — the byte-for-byte equivalent of lowering first), and a non-ASCII byte met along the way restarts the whole check on the Unicode-lowered string, because Unicode ToLower can change byte counts and only the lowered string's own positions are trustworthy there.
+//
+// The word-bounded check is a single forward pass over the value: at each byte,
+// the class table dispatches to the (few) patterns whose first byte matches,
+// and matchesFoldedAt checks whether one occurs at exactly that position with valid boundary characters. An occurrence can only start where the pattern's first byte equals the value's folded byte, so this visits the same (position,
+// pattern) occurrence pairs the previous implementation — one strings.Index scan per pattern across the whole value, plus a 256-bucket presence loop per attribute — tested, and returns the same boolean. The profiler attributed ~10% of class-heavy-document CPU to those per-pattern scans.
+func (s *DefaultScorer) matchesRemovalPatterns(val string) bool {
+	for i := 0; i < len(val); i++ {
+		b := val[i]
+		if b >= utf8.RuneSelf {
+			// Only the Unicode-lowered string's own byte positions are trustworthy
+			// when ToLower can change byte counts; restart the exact scan on it.
+			return s.matchesRemovalPatternsLowered(strings.ToLower(val))
+		}
+		class := s.removeScanClass[asciiFoldTable[b]]
+		if class == 0 {
+			continue
+		}
+		for _, pattern := range s.removeScanBuckets[class-1] {
+			if matchesFoldedAt(val, i, pattern) {
+				return true
+			}
+		}
+	}
+	for _, pattern := range s.removeSubstrPatterns {
+		if containsASCIIFolded(val, pattern) {
 			return true
 		}
 	}
 	return false
 }
 
-// matchesRemovalPatterns reports whether lowerVal (a lowercased class or id attribute value) matches any configured removal pattern: word-bounded RemovePatterns via the first-byte scan tables, and SubstringRemovePatterns via plain substring scans.
-//
-// The word-bounded check is a single forward pass over lowerVal: at each byte,
-// the class table dispatches to the (few) patterns whose first byte matches,
-// and hasWordBoundaryAt checks whether one occurs at exactly that position with valid boundary characters. An occurrence can only start where the pattern's first byte equals the value's byte, so this visits the same (position,
-// pattern) occurrence pairs the previous implementation — one strings.Index scan per pattern across the whole value, plus a 256-bucket presence loop per attribute — tested, and returns the same boolean. The profiler attributed ~10% of class-heavy-document CPU to those per-pattern scans.
-func (s *DefaultScorer) matchesRemovalPatterns(lowerVal string) bool {
+// matchesRemovalPatternsLowered is the exact Unicode-lowered scan behind matchesRemovalPatterns' non-ASCII fallback: one exact pass over the lowered value, byte-for-byte the scan matchesRemovalPatterns performed before the fold path existed.
+func (s *DefaultScorer) matchesRemovalPatternsLowered(lowerVal string) bool {
 	for i := 0; i < len(lowerVal); i++ {
 		class := s.removeScanClass[lowerVal[i]]
 		if class == 0 {
@@ -665,20 +794,23 @@ func (s *DefaultScorer) ShouldRemove(node *html.Node) bool {
 			if primaryContent {
 				continue
 			}
-			// One fold feeds the scans. The removal check runs before the content-area signal check:
+			// The raw attribute value feeds all three scans: each one folds ASCII
+			// case during its pass and falls back to the Unicode-lowered path for
+			// non-ASCII values, so no lowercased copy is materialized per attribute
+			// (the former ToLower here ran once per class/id per element per walk).
+			// The removal check runs before the content-area signal check:
 			// the signal's only role is to exempt an attribute that removal would otherwise strike (see the comment below), so on the many class/id values with no removal match the two signal scans never run. Boolean-algebra equivalent to the previous signal-first order: the outcome is hidden || (removal && !signal) either way.
-			lowerVal := strings.ToLower(attr.Val)
-			if matchesHiddenClassToken(lowerVal) {
+			if matchesHiddenClassToken(attr.Val) {
 				return true
 			}
-			if !s.matchesRemovalPatterns(lowerVal) {
+			if !s.matchesRemovalPatterns(attr.Val) {
 				continue
 			}
 			// A non-semantic element (div, section,
 			// ...) whose class/id contains both a content-area signal ("content",
 			// "article") and a removal pattern ("sidebar", "nav",
 			// ...) describes a CSS layout wrapper that encloses the main content AND a non-content region — e.g. foolcom-grid-content-sidebar on The Motley Fool wraps #article-body and a sidebar column. Removing it would discard the article body along with the sidebar, yielding empty output. Skip removal-pattern matching for this attribute so the content subtree survives. The heuristic for truly non-content elements still applies via their own class/id (e.g. a child <div class="sidebar"> is still stripped).
-			if hasContentAreaSignal(lowerVal) {
+			if hasContentAreaSignal(attr.Val) {
 				continue
 			}
 			return true
@@ -748,8 +880,10 @@ func (s *DefaultScorer) scoreAttributes(n *html.Node) int {
 	for _, attr := range n.Attr {
 		switch attr.Key {
 		case "class", "id":
-			lowerVal := strings.ToLower(attr.Val)
-			attributeScore := s.calculatePatternScore(lowerVal)
+			// calculatePatternScoreFolded folds the raw value during its scan — the
+			// former ToLower + calculatePatternScore pair without the lowered copy
+			// (identical score either way).
+			attributeScore := s.calculatePatternScoreFolded(attr.Val)
 			if attr.Key == "id" {
 				// An id is page-unique and names the element's role;
 				// a class is one of many styling hooks on the element.
@@ -772,17 +906,104 @@ func (s *DefaultScorer) scoreAttributes(n *html.Node) int {
 }
 
 // calculatePatternScore calculates score based on pattern matching against the merged,
-// prefix-bucketed pattern index. One pass over the value's distinct (alphanumeric,
-// case-folded) characters replaces the five per-category passes this function used to make:
-// every pattern's score is pre-summed across the categories at scorer construction,
-// so a single match adds the same total the per-category matches would have added together.
-// Uses fixed-size arrays to avoid heap allocation.
+// densified pattern scan tables. One forward pass over the value dispatches on every
+// byte to the (few) patterns whose first byte matches there, testing each with the
+// word-bounded hasWordBoundaryAt — the same (position, pattern) occurrence pairs the
+// former per-present-character loop reached via one strings.Index scan per pattern
+// (Rabin-Karp setup for multi-byte patterns), so the summed score is identical
+// without the per-pattern scans. Matching stays case-sensitive byte matching, and
+// matched slots are deduplicated so a pattern adds its score once per value no
+// matter how many of its occurrences are word-bounded (hasWordBoundary counted a
+// pattern once; hasWordBoundaryAt fires per occurrence).
 //
-// CONSTRAINT: only patterns whose first byte is an ASCII letter or digit are reachable — buckets are consulted solely for the alphanumeric characters present in value. Scoring patterns in a custom ScoringConfig must therefore start with an ASCII alphanumeric byte (the default configuration's all do);
-// a pattern starting with any other byte — "-", "…",
+// CONSTRAINT: only patterns whose first byte is an ASCII letter or digit are
+// reachable — densifyPatternIndex drops every other bucket, exactly mirroring the
+// former present-character collection. Scoring patterns in a custom ScoringConfig
+// must therefore start with an ASCII alphanumeric byte (the default configuration's
+// all do); a pattern starting with any other byte — "-", "…",
 // or a CJK lead byte such as the "导" of "导航" — is silently never matched.
 // The removal-pattern path (matchesRemovalPatterns) dispatches on every byte and has no such limit.
 func (s *DefaultScorer) calculatePatternScore(value string) int {
+	if len(value) == 0 {
+		return 0
+	}
+	if s.patternSlotCount > maxPatternScanSlots {
+		return s.calculatePatternScoreLegacy(value)
+	}
+	score, _ := s.accumulatePatternScore(value, false)
+	return score
+}
+
+// calculatePatternScoreFolded is scoreAttributes' class/id entry point. It returns
+// exactly calculatePatternScore(strings.ToLower(value)) without materializing the
+// lowered copy: the scan folds ASCII case at dispatch, and a non-ASCII byte met
+// along the way restarts the exact scan on the Unicode-lowered string — only the
+// lowered string's own byte positions are trustworthy when ToLower can change byte
+// counts.
+func (s *DefaultScorer) calculatePatternScoreFolded(value string) int {
+	if len(value) == 0 {
+		return 0
+	}
+	if s.patternSlotCount > maxPatternScanSlots {
+		return s.calculatePatternScoreLegacy(strings.ToLower(value))
+	}
+	score, ascii := s.accumulatePatternScore(value, true)
+	if !ascii {
+		score, _ = s.accumulatePatternScore(strings.ToLower(value), false)
+	}
+	return score
+}
+
+// accumulatePatternScore is the shared single-pass scan core behind
+// calculatePatternScore (folded=false: case-sensitive byte matching) and
+// calculatePatternScoreFolded (folded=true: ASCII case folding at dispatch). With
+// folding, meeting a non-ASCII byte aborts the scan with ascii=false — Unicode
+// ToLower can change byte counts, so only the lowered string's own byte positions
+// are trustworthy, and the caller restarts the exact scan on it.
+func (s *DefaultScorer) accumulatePatternScore(value string, folded bool) (score int, ascii bool) {
+	// Matched slots dedup per-pattern contribution: the legacy scan counted a
+	// pattern once regardless of how many of its occurrences were word-bounded,
+	// so a token repeated in one value ("menu menu-item") still adds its score once.
+	var matched [maxPatternScanSlots / 64]uint64
+
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if folded {
+			if b >= utf8.RuneSelf {
+				return 0, false
+			}
+			b = asciiFoldTable[b]
+		}
+		bucketID := s.patternScanClass[b]
+		if bucketID == 0 {
+			continue
+		}
+		for _, ps := range s.patternScanBuckets[bucketID-1] {
+			// Branch before matching: the folded path (class/id hot path) must not
+			// compute hasWordBoundaryAt first only to discard it.
+			var hit bool
+			if folded {
+				hit = matchesFoldedAt(value, i, ps.pattern)
+			} else {
+				hit = hasWordBoundaryAt(value, i, ps.pattern)
+			}
+			if hit {
+				bit := uint64(1) << uint(ps.slot&63)
+				if matched[ps.slot>>6]&bit == 0 {
+					matched[ps.slot>>6] |= bit
+					score += ps.score
+				}
+			}
+		}
+	}
+	return score, true
+}
+
+// calculatePatternScoreLegacy is the per-present-character scan calculatePatternScore
+// replaced. It remains the exact-semantics path for custom ScoringConfigs whose
+// pattern table exceeds the densified scan's dedup-bitset capacity (see
+// maxPatternScanSlots); production configurations never route here.
+func (s *DefaultScorer) calculatePatternScoreLegacy(value string) int {
 	if len(value) == 0 {
 		return 0
 	}

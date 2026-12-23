@@ -57,6 +57,13 @@ func (p *Processor) extractTitle(ctx context.Context, doc, contentNode *stdxhtml
 	_ = internal.WalkNodesCtx(ctx, doc, func(n *stdxhtml.Node) bool {
 		if n.Type == stdxhtml.ElementNode {
 			switch n.Data {
+			case "template", "svg", "math":
+				// Foreign/inert subtrees never render: <svg><title> is an icon tooltip, an <h1>
+				// inside <svg>/<math> is a foreign-content element, and <template> content is inert.
+				// The content passes skip all three (ExtractionSkipTag), so the ladder must not lift
+				// an SVG tooltip or template fragment into Result.Title that no content pass would
+				// ever emit. <head> is deliberately NOT pruned — the real <title> lives there.
+				return false
 			case "title":
 				if titleNode == nil {
 					titleNode = n

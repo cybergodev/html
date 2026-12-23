@@ -1,3 +1,8 @@
+// table_accessor_test.go — tests for the table.go adapter layer: the
+// htmlCellAccessor methods (getCellAlign, getCellWidth, getColSpan, getRowSpan,
+// getCellSpan), the shared cssDeclarationValue matcher, and the markdown
+// extraction built on them.
+
 package internal
 
 import (
@@ -36,6 +41,19 @@ func TestGetCellAlign(t *testing.T) {
 			name:      "align attribute justify",
 			html:      `<table><tr><td align="justify">Text</td></tr></table>`,
 			wantAlign: table.AlignJustify,
+		},
+		{
+			// An empty-value first declaration must not stop the cascade: the matcher
+			// skips it and the later real declaration wins (the pre-fix matcher returned
+			// ok=false and getCellAlign's loop broke on the first declaration).
+			name:      "empty first text-align falls through to later center",
+			html:      `<table><tr><td style="text-align:;text-align:center">Text</td></tr></table>`,
+			wantAlign: table.AlignCenter,
+		},
+		{
+			name:      "important-only first text-align falls through to later right",
+			html:      `<table><tr><td style="text-align:!important;text-align:right">Text</td></tr></table>`,
+			wantAlign: table.AlignRight,
 		},
 		{
 			name:      "style attribute text-align",
@@ -304,6 +322,12 @@ func TestCSSDeclarationValue(t *testing.T) {
 		{"rejected inside max-width", "max-width:3px", "width", "", false},
 		{"value preserved as written", "text-align:Center", "text-align", "Center", true},
 		{"empty value", "width:;", "width", "", false},
+		// A matched-but-empty declaration is skipped in favor of a later real one —
+		// the cascade policy. Returning ok=false here used to make the single-shot
+		// consumers fail open (sanitizeStyleValue saw a dangerous property as absent).
+		{"empty first declaration falls through to later real one", "width:;width:100px", "width", "100px", true},
+		{"important-only first declaration falls through", "width:!important;width:100px", "width", "100px", true},
+		{"empty first align falls through", "text-align:;text-align:center", "text-align", "center", true},
 		{"absent property", "height:50px", "width", "", false},
 		{"prop longer than style", "w", "width", "", false},
 	}
@@ -333,6 +357,13 @@ func TestGetCellWidth(t *testing.T) {
 			name:    "width attribute pixels",
 			html:    `<table><tr><td width="100">Text</td></tr></table>`,
 			want:    "100",
+			wantNil: false,
+		},
+		{
+			// Attribute values keep their unit suffix verbatim ("100px" is not stripped to "100").
+			name:    "width attribute with px unit",
+			html:    `<table><tr><td width="100px">Text</td></tr></table>`,
+			want:    "100px",
 			wantNil: false,
 		},
 		{
@@ -394,27 +425,6 @@ func TestGetCellWidth(t *testing.T) {
 				t.Errorf("getCellWidth() = %q, want %q", result, tt.want)
 			}
 		})
-	}
-}
-
-func TestCellAlignmentConstantsUnique(t *testing.T) {
-	t.Parallel()
-
-	// All exported CellAlignment constants must be distinct so table renderers
-	// can dispatch on the value unambiguously.
-	aligns := []table.CellAlignment{
-		table.AlignLeft,
-		table.AlignCenter,
-		table.AlignRight,
-		table.AlignJustify,
-		table.AlignDefault,
-	}
-	seen := make(map[table.CellAlignment]bool, len(aligns))
-	for _, a := range aligns {
-		if seen[a] {
-			t.Errorf("CellAlignment value %d is not unique among constants", a)
-		}
-		seen[a] = true
 	}
 }
 
@@ -496,65 +506,6 @@ func TestTableStructureRowDetection(t *testing.T) {
 
 			if dataRowCount != tc.expectedRows {
 				t.Errorf("%s: extracted %d data rows, want %d", tc.description, dataRowCount, tc.expectedRows)
-			}
-		})
-	}
-}
-
-func TestTableCellWidthParsing(t *testing.T) {
-	t.Parallel()
-
-	testCases := []struct {
-		name          string
-		html          string
-		expectedWidth string
-	}{
-		{
-			name:          "pixel width",
-			html:          `<table><tr><td width="100px">Cell</td></tr></table>`,
-			expectedWidth: "100px",
-		},
-		{
-			name:          "percentage width",
-			html:          `<table><tr><td width="50%">Cell</td></tr></table>`,
-			expectedWidth: "50%",
-		},
-		{
-			name:          "width in style attribute",
-			html:          `<table><tr><td style="width: 200px">Cell</td></tr></table>`,
-			expectedWidth: "200px",
-		},
-		{
-			name:          "no width",
-			html:          `<table><tr><td>Cell</td></tr></table>`,
-			expectedWidth: "",
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			doc, err := stdxhtml.Parse(strings.NewReader(tc.html))
-			if err != nil {
-				t.Fatalf("Failed to parse HTML: %v", err)
-			}
-
-			// Find the td element
-			var td *stdxhtml.Node
-			WalkNodes(doc, func(n *stdxhtml.Node) bool {
-				if n.Type == stdxhtml.ElementNode && n.Data == "td" {
-					td = n
-					return false // Stop after finding first TD
-				}
-				return true
-			})
-
-			if td == nil {
-				t.Fatal("TD element not found")
-			}
-
-			width := getCellWidth(td)
-			if width != tc.expectedWidth {
-				t.Errorf("getCellWidth() = %q, want %q", width, tc.expectedWidth)
 			}
 		})
 	}

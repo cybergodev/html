@@ -93,12 +93,18 @@ const (
 	// 8 KiB leaves ample room over the 200 default and 500 high-security values for forensic use.
 	maxConfigAuditRawValueLength = 8192
 
-	// Processing limits maxHTMLForRegex limits HTML size for regex-based media URL detection.
-	// Above 1MB, regex operations become slow and could cause ReDoS.
-	maxHTMLForRegex = 1000000
+	// maxHTMLForMediaScan limits HTML size for the raw-HTML media URL scan.
+	// Above 1MB the scan becomes slow on hostile input and could amplify cost.
+	maxHTMLForMediaScan = 1000000
 
-	// maxRegexMatches limits the number of regex matches to prevent excessive memory allocation on HTML with many media URLs.
-	maxRegexMatches = 1000
+	// maxMediaMatches caps how many entries one extraction may report per media kind.
+	// Every media source shares the cap — the raw-HTML URL scan, the raw
+	// iframe/embed/object attribute scan, and the parsed-DOM media walk — so a
+	// document dense in media elements or media-shaped URLs cannot grow
+	// Result.Videos/Result.Audios without bound. The raw scan enforced it before;
+	// the other two sources ran uncapped and could amplify a hostile input's
+	// memory several-fold within a single result.
+	maxMediaMatches = 1000
 
 	// Buffer size estimates for pre-allocation
 	initialSliceCap = 16 // Initial capacity for result slices
@@ -189,6 +195,28 @@ type Config struct {
 	// Extracted results are ordinary Go strings and are not affected; buffers larger than 64 KiB are dropped instead of cleared.
 	// Adds a small overhead to pool operations. Default: false.
 	SecurePoolClear bool
+	// EscapeMarkdownHTMLChars backslash-escapes the characters that make raw page
+	// text dangerous in composed Markdown output. Body text is emitted verbatim by
+	// design, so entity-decoded page text — e.g. a literal "<img src=x
+	// onerror=alert(1)>" the sanitizer correctly stripped as an element but that
+	// survives as TEXT — reaches the output raw: inert to the library, live HTML to
+	// any downstream renderer with raw-HTML enabled (GFM, markdown-it html:true,
+	// chat/LLM UIs). CommonMark renders every backslash escape as the literal
+	// character, so the escape preserves the text exactly while de-fanging
+	// downstream renderers.
+	//
+	// On the construct-free plain surfaces — Result.Text with the "none" inline
+	// formats, PageSection.PlainText, RenderText, and the reader title heading —
+	// the escape additionally covers '[' and ']', because page text shaped like
+	// "[label](javascript:…)" composes a live link with an attacker-chosen
+	// destination where no label escaper runs. On surfaces carrying the library's
+	// own inline constructs (the markdown/html inline formats and Render), only
+	// '<'/'>' are escaped so those constructs survive; their labels and
+	// destinations have their own escapers. The whole-text pass is skipped when
+	// any format emits intentional raw HTML (an inline format set to HTML, or
+	// TableFormat=html). Default: false (byte-identical output for existing
+	// consumers); HighSecurityConfig enables it.
+	EscapeMarkdownHTMLChars bool
 
 	// === Content Extraction ===
 
@@ -208,9 +236,10 @@ type Config struct {
 	// Default: true.
 	// Note: URLs that appear only in raw HTML outside media elements (inside script JSON, comments, etc.) are additionally scanned only for documents up to 1MB;
 	// larger documents extract media from the parsed DOM only.
+	// Result.Videos carries at most 1000 entries per extraction, whichever source they come from; further finds are dropped.
 	PreserveVideos bool
 	// PreserveAudios controls whether audio elements are extracted,
-	// with the same 1MB raw-HTML scan limit as PreserveVideos.
+	// with the same 1MB raw-HTML scan limit and the same 1000-entry result cap as PreserveVideos.
 	// Default: true.
 	PreserveAudios bool
 
@@ -238,9 +267,15 @@ type Config struct {
 	// ExtractAllLinks infers a base from the document (<base>, og:url, rel=canonical,
 	// or the first absolute href/src as a last resort).
 	// Protocol-relative references ("//host/path") are passed through unchanged rather than inheriting the base's scheme.
+	// Scope: the Extract family reports RAW attribute values in Result.Links and Result.Images — resolution applies to ExtractAllLinks and the ReadPage family only.
 	ResolveRelativeURLs bool
 	// BaseURL is the base URL for resolving relative URLs.
 	// Example: "https://example.com".
+	// It is trimmed of surrounding whitespace and scheme-gated like the document-detected
+	// candidates: a padded value resolves sanely instead of garbling every resolved URL,
+	// and a dangerous-scheme value (javascript:, //javascript:, …) is treated as unset so
+	// detection runs — one scheme policy for the caller path and the detected path.
+	// Relative values remain legal and are used verbatim.
 	BaseURL string
 	// IncludeImages controls whether image URLs are included in link extraction. Default: true.
 	IncludeImages bool
@@ -393,6 +428,7 @@ func HighSecurityConfig() Config {
 	cfg.MaxDepth = 100
 	cfg.Audit = HighSecurityAuditConfig()
 	cfg.SecurePoolClear = true
+	cfg.EscapeMarkdownHTMLChars = true
 
 	return cfg
 }
@@ -514,7 +550,9 @@ type ImageInfo struct {
 // Links with a scheme the validator rejects (javascript:, vbscript:, file:, unsafe data: URLs) are excluded for the same reason,
 // and their position number is still consumed so the [LINK:n] placeholders stay aligned with Result.Text.
 type LinkInfo struct {
-	// URL is the link destination (the href attribute).
+	// URL is the link destination (the href attribute), verbatim — the Extract
+	// family does not resolve it against BaseURL (see ResolveRelativeURLs for
+	// which pipelines do).
 	URL string `json:"url"`
 	// Text is the link's visible text content.
 	Text string `json:"text"`

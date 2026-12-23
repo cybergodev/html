@@ -5,8 +5,9 @@ package html_test
 // across processor methods, package functions, batch operations, and
 // concurrent extraction) and panic_audit_test.go (the panic-audit gap-fill:
 // the ExtractAllLinks family's nil/closed/hostile-input coverage and the
-// ReadPage custom-Scorer panic recovery). The white-box API-surface
-// counterpart lives in regressions_internal_test.go (package html).
+// ReadPage custom-Scorer panic recovery). Every test carries the
+// TestPanicRecovery_ prefix. The white-box API-surface counterpart lives in
+// regressions_internal_test.go (package html).
 
 import (
 	"context"
@@ -169,79 +170,58 @@ func TestPanicRecovery_PackageFunctions(t *testing.T) {
 	}
 }
 
-// TestPanicRecovery_BatchOperations verifies batch methods recover from panics.
+// TestPanicRecovery_BatchOperations verifies the batch dispatchers recover
+// internal panics per item: the success count stays zero, every item fails,
+// and each failure carries ErrInternalPanic.
 func TestPanicRecovery_BatchOperations(t *testing.T) {
 	t.Parallel()
 
-	t.Run("ExtractBatch recovers per-item", func(t *testing.T) {
-		p, err := html.New(newPanicScorerConfig())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = p.Close() }()
+	tmpDir := t.TempDir()
+	fileA := createTestHTMLFile(t, tmpDir, "a.html", testHTML)
+	fileB := createTestHTMLFile(t, tmpDir, "b.html", testHTML)
 
-		br := p.ExtractBatch([][]byte{[]byte(testHTML), []byte(testHTML), []byte(testHTML)})
-		if br.Success != 0 {
-			t.Fatalf("expected 0 successes, got %d", br.Success)
-		}
-		if br.Failed != 3 {
-			t.Fatalf("expected 3 failures, got %d", br.Failed)
-		}
-		for i, e := range br.Errors {
-			if !errors.Is(e, html.ErrInternalPanic) {
-				t.Errorf("item %d: expected ErrInternalPanic, got: %v", i, e)
+	tests := []struct {
+		name       string
+		run        func(p *html.Processor) *html.BatchResult
+		wantFailed int
+	}{
+		{"ExtractBatch", func(p *html.Processor) *html.BatchResult {
+			return p.ExtractBatch([][]byte{[]byte(testHTML), []byte(testHTML), []byte(testHTML)})
+		}, 3},
+		{"ExtractBatchWithContext", func(p *html.Processor) *html.BatchResult {
+			return p.ExtractBatchWithContext(context.Background(), [][]byte{[]byte(testHTML), []byte(testHTML)})
+		}, 2},
+		{"ExtractBatchFiles", func(p *html.Processor) *html.BatchResult {
+			return p.ExtractBatchFiles([]string{fileA, fileB})
+		}, 2},
+		{"package ExtractBatch", func(*html.Processor) *html.BatchResult {
+			return html.ExtractBatch([][]byte{[]byte(testHTML)}, newPanicScorerConfig())
+		}, 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p, err := html.New(newPanicScorerConfig())
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-	})
+			defer func() { _ = p.Close() }()
 
-	t.Run("ExtractBatchWithContext recovers", func(t *testing.T) {
-		p, err := html.New(newPanicScorerConfig())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = p.Close() }()
-
-		br := p.ExtractBatchWithContext(context.Background(), [][]byte{[]byte(testHTML), []byte(testHTML)})
-		if br.Failed != 2 {
-			t.Fatalf("expected 2 failures, got %d", br.Failed)
-		}
-	})
-
-	t.Run("ExtractBatchFiles recovers", func(t *testing.T) {
-		p, err := html.New(newPanicScorerConfig())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = p.Close() }()
-
-		tmpDir := t.TempDir()
-		paths := []string{
-			createTestHTMLFile(t, tmpDir, "a.html", testHTML),
-			createTestHTMLFile(t, tmpDir, "b.html", testHTML),
-		}
-
-		br := p.ExtractBatchFiles(paths)
-		if br.Failed != 2 {
-			t.Fatalf("expected 2 failures, got %d", br.Failed)
-		}
-		for i, e := range br.Errors {
-			if !errors.Is(e, html.ErrInternalPanic) {
-				t.Errorf("file %d: expected ErrInternalPanic, got: %v", i, e)
+			br := tt.run(p)
+			if br.Success != 0 {
+				t.Errorf("Success = %d, want 0", br.Success)
 			}
-		}
-	})
-
-	t.Run("package ExtractBatch recovers", func(t *testing.T) {
-		cfg := newPanicScorerConfig()
-		br := html.ExtractBatch([][]byte{[]byte(testHTML)}, cfg)
-		if br.Failed != 1 {
-			t.Fatalf("expected 1 failure, got %d", br.Failed)
-		}
-		if !errors.Is(br.Errors[0], html.ErrInternalPanic) {
-			t.Fatalf("expected ErrInternalPanic, got: %v", br.Errors[0])
-		}
-	})
-
+			if br.Failed != tt.wantFailed {
+				t.Fatalf("Failed = %d, want %d", br.Failed, tt.wantFailed)
+			}
+			for i, e := range br.Errors {
+				if !errors.Is(e, html.ErrInternalPanic) {
+					t.Errorf("item %d: expected ErrInternalPanic, got: %v", i, e)
+				}
+			}
+		})
+	}
 }
 
 // TestPanicRecovery_NilAndClosedProcessor verifies nil/closed processor safety
@@ -266,6 +246,19 @@ func TestPanicRecovery_NilAndClosedProcessor(t *testing.T) {
 		{"ExtractFromFile", func(p *html.Processor) error { _, err := p.ExtractFromFile("test.html"); return err }},
 		{"ExtractToMarkdown", func(p *html.Processor) error { _, err := p.ExtractToMarkdown([]byte(testHTML)); return err }},
 		{"ExtractToJSON", func(p *html.Processor) error { _, err := p.ExtractToJSON([]byte(testHTML)); return err }},
+		{"ExtractAllLinks", func(p *html.Processor) error { _, err := p.ExtractAllLinks([]byte(linksDoc)); return err }},
+		{"ExtractAllLinksWithContext", func(p *html.Processor) error {
+			_, err := p.ExtractAllLinksWithContext(context.Background(), []byte(linksDoc))
+			return err
+		}},
+		{"ExtractAllLinksFromFile", func(p *html.Processor) error {
+			_, err := p.ExtractAllLinksFromFile("no-such.html")
+			return err
+		}},
+		{"ExtractAllLinksFromFileWithContext", func(p *html.Processor) error {
+			_, err := p.ExtractAllLinksFromFileWithContext(context.Background(), "no-such.html")
+			return err
+		}},
 	}
 
 	t.Run("nil processor", func(t *testing.T) {
@@ -530,71 +523,11 @@ const linksDoc = `<html><head>
 <img src="/img/pic.png" alt="pic">.</p>
 </body></html>`
 
-// TestSEC003ExtractAllLinksNilAndClosedProcessor verifies the nil/closed
-// receiver contract on the four ExtractAllLinks methods — the family was
-// absent from TestPanicRecovery_NilAndClosedProcessor's method table.
-func TestSEC003ExtractAllLinksNilAndClosedProcessor(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	calls := []struct {
-		name string
-		call func(p *html.Processor) error
-	}{
-		{"ExtractAllLinks", func(p *html.Processor) error {
-			_, err := p.ExtractAllLinks([]byte(linksDoc))
-			return err
-		}},
-		{"ExtractAllLinksWithContext", func(p *html.Processor) error {
-			_, err := p.ExtractAllLinksWithContext(ctx, []byte(linksDoc))
-			return err
-		}},
-		{"ExtractAllLinksFromFile", func(p *html.Processor) error {
-			_, err := p.ExtractAllLinksFromFile("no-such.html")
-			return err
-		}},
-		{"ExtractAllLinksFromFileWithContext", func(p *html.Processor) error {
-			_, err := p.ExtractAllLinksFromFileWithContext(ctx, "no-such.html")
-			return err
-		}},
-	}
-
-	t.Run("nil processor", func(t *testing.T) {
-		t.Parallel()
-		var p *html.Processor
-		for _, c := range calls {
-			mustNotPanic(t, "(*Processor)(nil)."+c.name, func() {
-				if err := c.call(p); !errors.Is(err, html.ErrProcessorClosed) {
-					t.Errorf("%s on nil processor = %v, want ErrProcessorClosed", c.name, err)
-				}
-			})
-		}
-	})
-
-	t.Run("closed processor", func(t *testing.T) {
-		t.Parallel()
-		p, err := html.New()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := p.Close(); err != nil {
-			t.Fatal(err)
-		}
-		for _, c := range calls {
-			mustNotPanic(t, "closed processor "+c.name, func() {
-				if err := c.call(p); !errors.Is(err, html.ErrProcessorClosed) {
-					t.Errorf("%s on closed processor = %v, want ErrProcessorClosed", c.name, err)
-				}
-			})
-		}
-	})
-}
-
-// TestSEC003ExtractAllLinksHostileInputsNoPanic drives the package-level
+// TestPanicRecovery_LinksHostileInputsNoPanic drives the package-level
 // link extractors with the same hostile input classes the ReadPage surface
 // regression covers: nil, empty, blank, binary junk, and oversize input
 // (rejected by the MaxInputSize guard), plus an already-cancelled context.
-func TestSEC003ExtractAllLinksHostileInputsNoPanic(t *testing.T) {
+func TestPanicRecovery_LinksHostileInputsNoPanic(t *testing.T) {
 	t.Parallel()
 
 	inputs := map[string][]byte{
@@ -624,12 +557,12 @@ func TestSEC003ExtractAllLinksHostileInputsNoPanic(t *testing.T) {
 	})
 }
 
-// TestSEC003ExtractAllLinksIndependentOfScorer pins that the link-enumeration
+// TestPanicRecovery_LinksIndependentOfScorer pins that the link-enumeration
 // path never invokes the configured Scorer: a processor whose scorer panics on
 // every Score call still enumerates links successfully. If a future change
 // routes ExtractAllLinks through article selection, this test fails and the
 // recover contract (rather than success) must be re-established deliberately.
-func TestSEC003ExtractAllLinksIndependentOfScorer(t *testing.T) {
+func TestPanicRecovery_LinksIndependentOfScorer(t *testing.T) {
 	t.Parallel()
 
 	cfg := newPanicScorerConfig()
@@ -648,13 +581,13 @@ func TestSEC003ExtractAllLinksIndependentOfScorer(t *testing.T) {
 	}
 }
 
-// TestSEC003ReadPageScorerPanicRecovered exercises the ReadPage family's
+// TestPanicRecovery_ReadPageScorerRecovered exercises the ReadPage family's
 // recoverable-panic contract with a panicking custom Scorer. The article-node
 // fallback runs the scorer only when no <main>-carrying region is recognized,
 // so the div-soup document must come back as ErrInternalPanic (recovered,
 // never a crash) while the landmark document succeeds without ever consulting
 // the scorer.
-func TestSEC003ReadPageScorerPanicRecovered(t *testing.T) {
+func TestPanicRecovery_ReadPageScorerRecovered(t *testing.T) {
 	t.Parallel()
 
 	const divSoup = `<html><body>` +
@@ -724,38 +657,5 @@ func TestSEC003ReadPageScorerPanicRecovered(t *testing.T) {
 				t.Error("ReadPage(landmark) returned no sections")
 			}
 		})
-	})
-}
-
-// ---------------------------------------------------------------------------
-// Processor method nil-safety (from the dissolved boundary_test.go)
-// ---------------------------------------------------------------------------
-
-// TestProcessorMethodsNilSafety checks GetAuditLog/ClearAuditLog/ClearCache/
-// ResetStatistics on a no-audit processor (from boundary_test.go; the nil
-// receiver guards are pinned white-box in extract_test.go's
-// TestProcessorNilGuardMethods and processor_internal_test.go).
-func TestProcessorMethodsNilSafety(t *testing.T) {
-	t.Parallel()
-
-	t.Run("GetAuditLog on no-audit processor", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		entries := p.GetAuditLog()
-		if len(entries) != 0 {
-			t.Errorf("expected empty entries without audit, got %d", len(entries))
-		}
-	})
-
-	t.Run("ResetStatistics on valid processor", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		p.ResetStatistics()
-		stats := p.GetStatistics()
-		if stats.TotalProcessed != 0 {
-			t.Error("expected 0 after reset")
-		}
 	})
 }

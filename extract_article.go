@@ -53,6 +53,13 @@ func (p *Processor) extractArticleNode(ctx context.Context, doc *stdxhtml.Node) 
 			if cn := af.FindArticleNode(contentNodeAdapter{doc}); cn != nil {
 				if wrapped, ok := cn.(contentNodeAdapter); ok && wrapped.Node != nil {
 					bestNode = wrapped.Node
+				} else {
+					// A foreign ContentNode implementation (or a nil-inner adapter) cannot be
+					// adopted — the library has no *html.Node to extract from. The ArticleFinder
+					// contract ("a node of any other implementation is ignored and the default
+					// enumeration runs instead") treats this as an unusable pick, not a verdict:
+					// re-enable the enumeration fallback instead of silently landing on <body>.
+					hookTried = false
 				}
 			}
 		}

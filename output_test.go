@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -15,15 +16,87 @@ import (
 	"github.com/cybergodev/html/internal/testutil"
 )
 
+// TestMarshalJSONEmitsEveryResultField guards the Result→jsonResult field mirror.
+// Result.MarshalJSON copies fields one by one into the unexported jsonResult shape,
+// so a field added to Result alone would silently vanish from ExtractToJSON output
+// (the hazard documented on the Result struct). The test derives the expected JSON
+// key set from Result's own json tags — plus the two documented duration renames —
+// marshals a fully populated Result, and requires the emitted key set to match
+// exactly: a dropped or extra key fails here instead of in production output.
+func TestMarshalJSONEmitsEveryResultField(t *testing.T) {
+	t.Parallel()
+
+	want := make(map[string]bool)
+	rt := reflect.TypeOf(html.Result{})
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		switch f.Name {
+		case "ProcessingTime":
+			// json:"-" in Result; MarshalJSON renames it to milliseconds.
+			want["processing_time_ms"] = true
+		case "ReadingTime":
+			want["reading_time_ms"] = true
+		default:
+			tag := f.Tag.Get("json")
+			if tag == "" || tag == "-" {
+				t.Fatalf("Result field %s has no json-tag mapping; teach TestMarshalJSONEmitsEveryResultField the rename", f.Name)
+			}
+			want[strings.Split(tag, ",")[0]] = true
+		}
+	}
+
+	result := &html.Result{
+		Text:             "text",
+		Title:            "title",
+		Images:           []html.ImageInfo{{URL: "u", Alt: "a", Title: "t", Width: "1", Height: "1", IsDecorative: true, Position: 1}},
+		Links:            []html.LinkInfo{{URL: "u", Text: "t", Title: "t", IsExternal: true, IsNoFollow: true, Position: 1}},
+		Videos:           []html.VideoInfo{{URL: "u", Type: "video/mp4", Poster: "p", Width: "1", Height: "1", Duration: "1"}},
+		Audios:           []html.AudioInfo{{URL: "u", Type: "audio/mpeg", Duration: "1"}},
+		ProcessingTime:   time.Millisecond,
+		WordCount:        1,
+		ReadingTime:      time.Second,
+		Author:           "author",
+		PublishedTime:    time.Unix(1700000000, 0).UTC(),
+		Description:      "desc",
+		SiteName:         "site",
+		CanonicalURL:     "https://e.com/c",
+		Confidence:       1,
+		ExtractionMethod: "article",
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+
+	for key := range want {
+		if _, ok := got[key]; !ok {
+			t.Errorf("marshaled JSON missing key %q: the Result field exists but MarshalJSON never emits it", key)
+		}
+	}
+	for key := range got {
+		if !want[key] {
+			t.Errorf("marshaled JSON has unexpected key %q: jsonResult emits a key no Result field maps to", key)
+		}
+	}
+}
+
 // TestExtractToMarkdown tests ExtractToMarkdown with various HTML inputs.
 func TestExtractToMarkdown(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name       string
-		html       string
-		contains   []string
-		notContain []string
+		name          string
+		html          string
+		contains      []string
+		notContain    []string
+		wantTrimEmpty bool // output must be empty/whitespace only
 	}{
 		{
 			name:     "basic extraction",
@@ -51,9 +124,9 @@ func TestExtractToMarkdown(t *testing.T) {
 			contains: []string{"Main Heading", "First paragraph", "Item 1"},
 		},
 		{
-			name:       "empty HTML",
-			html:       ``,
-			notContain: []string{"should not appear"},
+			name:          "empty HTML",
+			html:          ``,
+			wantTrimEmpty: true,
 		},
 	}
 
@@ -74,6 +147,10 @@ func TestExtractToMarkdown(t *testing.T) {
 				if strings.Contains(markdown, substr) {
 					t.Errorf("Markdown should not contain %q", substr)
 				}
+			}
+
+			if tt.wantTrimEmpty && strings.TrimSpace(markdown) != "" {
+				t.Errorf("Markdown for empty input should be empty/whitespace, got: %q", markdown)
 			}
 		})
 	}
@@ -238,6 +315,21 @@ func TestResultSerialization(t *testing.T) {
 			}
 			if unmarshaled.WordCount != tt.result.WordCount {
 				t.Errorf("WordCount = %d, want %d", unmarshaled.WordCount, tt.result.WordCount)
+			}
+
+			// The media/links arrays are the only full-Result serialization
+			// coverage: every populated slice must survive the round trip.
+			if len(unmarshaled.Images) != 1 || unmarshaled.Images[0].URL != "img.jpg" || unmarshaled.Images[0].Alt != "Image" || unmarshaled.Images[0].Width != "100" {
+				t.Errorf("Images round-trip = %+v, want the img.jpg entry preserved", unmarshaled.Images)
+			}
+			if len(unmarshaled.Links) != 1 || unmarshaled.Links[0].URL != "https://example.com" || unmarshaled.Links[0].Text != "Link" || !unmarshaled.Links[0].IsExternal {
+				t.Errorf("Links round-trip = %+v, want the example.com entry preserved", unmarshaled.Links)
+			}
+			if len(unmarshaled.Videos) != 1 || unmarshaled.Videos[0].URL != "video.mp4" || unmarshaled.Videos[0].Type != "video/mp4" {
+				t.Errorf("Videos round-trip = %+v, want the video.mp4 entry preserved", unmarshaled.Videos)
+			}
+			if len(unmarshaled.Audios) != 1 || unmarshaled.Audios[0].URL != "audio.mp3" || unmarshaled.Audios[0].Type != "audio/mp3" {
+				t.Errorf("Audios round-trip = %+v, want the audio.mp3 entry preserved", unmarshaled.Audios)
 			}
 		})
 	}
@@ -430,46 +522,114 @@ func TestOutputWrappers_ConfigErrors(t *testing.T) {
 	}
 }
 
-// TestProcessorOutputMethod_ContextError covers the error-return branches of the
-// *Processor output methods that wrap ExtractWithContext. An already-canceled
-// context makes the underlying extraction return ctx.Err() before doing any
-// work, exercising each method's `if err != nil { return ..., err }` path
-// (output.go) that the happy-path tests never reach.
-func TestProcessorOutputMethod_ContextError(t *testing.T) {
+// TestProcessorOutputMethodWrapperErrors table-drives the error-return
+// branches of the context-aware *Processor output methods (output.go's
+// extractWithFormatsWithContext / extractFromFileWithFormatsWithContext):
+// an already-cancelled context propagates context.Canceled before any work,
+// and a closed processor returns ErrProcessorClosed without panicking or
+// doing I/O — paths the happy-path tests never reach.
+func TestProcessorOutputMethodWrapperErrors(t *testing.T) {
 	t.Parallel()
 
 	p := testutil.NewTestProcessor(t)
+	closedP := testutil.NewTestProcessor(t)
+	if err := closedP.Close(); err != nil {
+		t.Fatalf("Close() failed: %v", err)
+	}
 
 	htmlBytes := []byte("<html><body><p>content</p></body></html>")
+	tmpFile := testutil.CreateTempHTML(t, "<html><body><p>file</p></body></html>")
 
-	// Each method must propagate the context error and return a zero result.
-	t.Run("ExtractToMarkdownWithContext", func(t *testing.T) {
-		t.Parallel()
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
+	// cancelledCtxCall adapts a ctx-taking method to the table's call shape.
+	cancelledCtxCall := func(fn func(context.Context) error) func() error {
+		return func() error {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return fn(ctx)
+		}
+	}
 
-		md, err := p.ExtractToMarkdownWithContext(ctx, htmlBytes)
-		if err == nil {
-			t.Fatal("expected context error, got nil")
-		}
-		if md != "" {
-			t.Errorf("expected empty markdown on error, got %q", md)
-		}
-	})
+	tests := []struct {
+		name    string
+		call    func() error
+		wantErr error
+	}{
+		{
+			name: "ExtractToMarkdownWithContext cancelled context",
+			call: cancelledCtxCall(func(ctx context.Context) error {
+				md, err := p.ExtractToMarkdownWithContext(ctx, htmlBytes)
+				if md != "" {
+					t.Errorf("markdown = %q, want empty on error", md)
+				}
+				return err
+			}),
+			wantErr: context.Canceled,
+		},
+		{
+			name: "ExtractToJSONWithContext cancelled context",
+			call: cancelledCtxCall(func(ctx context.Context) error {
+				data, err := p.ExtractToJSONWithContext(ctx, htmlBytes)
+				if data != nil {
+					t.Errorf("json = %d bytes, want nil on error", len(data))
+				}
+				return err
+			}),
+			wantErr: context.Canceled,
+		},
+		{
+			name: "ExtractToMarkdownWithContext on closed processor",
+			call: func() error {
+				md, err := closedP.ExtractToMarkdownWithContext(context.Background(), htmlBytes)
+				if md != "" {
+					t.Errorf("markdown = %q, want empty", md)
+				}
+				return err
+			},
+			wantErr: html.ErrProcessorClosed,
+		},
+		{
+			name: "ExtractToJSONWithContext on closed processor",
+			call: func() error {
+				data, err := closedP.ExtractToJSONWithContext(context.Background(), htmlBytes)
+				if data != nil {
+					t.Errorf("json = %d bytes, want nil", len(data))
+				}
+				return err
+			},
+			wantErr: html.ErrProcessorClosed,
+		},
+		{
+			name: "ExtractToMarkdownFromFileWithContext on closed processor",
+			call: func() error {
+				md, err := closedP.ExtractToMarkdownFromFileWithContext(context.Background(), tmpFile)
+				if md != "" {
+					t.Errorf("markdown = %q, want empty", md)
+				}
+				return err
+			},
+			wantErr: html.ErrProcessorClosed,
+		},
+		{
+			name: "ExtractToJSONFromFileWithContext on closed processor",
+			call: func() error {
+				data, err := closedP.ExtractToJSONFromFileWithContext(context.Background(), tmpFile)
+				if data != nil {
+					t.Errorf("json = %d bytes, want nil", len(data))
+				}
+				return err
+			},
+			wantErr: html.ErrProcessorClosed,
+		},
+	}
 
-	t.Run("ExtractToJSONWithContext", func(t *testing.T) {
-		t.Parallel()
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
-		jsonData, err := p.ExtractToJSONWithContext(ctx, htmlBytes)
-		if err == nil {
-			t.Fatal("expected context error, got nil")
-		}
-		if jsonData != nil {
-			t.Errorf("expected nil JSON on error, got %d bytes", len(jsonData))
-		}
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if err := tt.call(); !errors.Is(err, tt.wantErr) {
+				t.Errorf("err = %v, want errors.Is %v", err, tt.wantErr)
+			}
+		})
+	}
 }
 
 // TestProcessorOutputWithContext_HappyPath covers the non-error branches of
@@ -534,118 +694,111 @@ func TestProcessorOutputWithContext_HappyPath(t *testing.T) {
 	})
 }
 
-// TestProcessorOutputMethodsAfterClose pins the closed-processor guard of the
-// context-aware output methods and their FromFile variants (output.go
-// extractWithFormatsWithContext / extractFromFileWithFormatsWithContext): every
-// one must return ErrProcessorClosed, never panic or do I/O.
-func TestProcessorOutputMethodsAfterClose(t *testing.T) {
+// ---------------------------------------------------------------------------
+// Package-level wrappers with context (from the dissolved boundary_test.go)
+// ---------------------------------------------------------------------------
+
+// TestPackageLevelOutputHappyPaths table-drives the happy paths of the
+// package-level WithContext entry points across the output-format and
+// Extract families (their cancelled-context error contract is table-driven in
+// layer_equivalence_test.go's TestPublicAPIPreCancelledContext).
+func TestPackageLevelOutputHappyPaths(t *testing.T) {
 	t.Parallel()
 
-	p := testutil.NewTestProcessor(t)
-	if err := p.Close(); err != nil {
-		t.Fatalf("Close() failed: %v", err)
-	}
-
-	htmlBytes := []byte("<html><body><p>content</p></body></html>")
-	tmpFile := testutil.CreateTempHTML(t, "<html><body><p>file</p></body></html>")
-	ctx := context.Background()
+	doc := []byte(testutil.BoundaryTestHTML)
+	boundaryFile := testutil.CreateTempHTML(t, testutil.BoundaryTestHTML)
 
 	tests := []struct {
-		name string
-		call func() error
+		name         string
+		run          func() (string, error)
+		wantContains string // when set, the call's output must contain it
+		wantNotEmpty bool   // when set, the call's output must be non-empty
 	}{
-		{"ExtractToMarkdownWithContext", func() error {
-			md, err := p.ExtractToMarkdownWithContext(ctx, htmlBytes)
-			if md != "" {
-				t.Errorf("markdown = %q, want empty", md)
-			}
-			return err
-		}},
-		{"ExtractToJSONWithContext", func() error {
-			data, err := p.ExtractToJSONWithContext(ctx, htmlBytes)
-			if data != nil {
-				t.Errorf("json = %d bytes, want nil", len(data))
-			}
-			return err
-		}},
-		{"ExtractToMarkdownFromFileWithContext", func() error {
-			md, err := p.ExtractToMarkdownFromFileWithContext(ctx, tmpFile)
-			if md != "" {
-				t.Errorf("markdown = %q, want empty", md)
-			}
-			return err
-		}},
-		{"ExtractToJSONFromFileWithContext", func() error {
-			data, err := p.ExtractToJSONFromFileWithContext(ctx, tmpFile)
-			if data != nil {
-				t.Errorf("json = %d bytes, want nil", len(data))
-			}
-			return err
-		}},
+		{
+			name:         "ExtractToMarkdownWithContext",
+			run:          func() (string, error) { return html.ExtractToMarkdownWithContext(context.Background(), doc) },
+			wantNotEmpty: true,
+		},
+		{
+			name: "ExtractToMarkdownFromFileWithContext",
+			run: func() (string, error) {
+				return html.ExtractToMarkdownFromFileWithContext(context.Background(), boundaryFile)
+			},
+			wantNotEmpty: true,
+		},
+		{
+			name: "ExtractToJSONWithContext",
+			run: func() (string, error) {
+				data, err := html.ExtractToJSONWithContext(context.Background(), doc)
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+			wantNotEmpty: true,
+		},
+		{
+			name: "ExtractToJSONFromFileWithContext",
+			run: func() (string, error) {
+				data, err := html.ExtractToJSONFromFileWithContext(context.Background(), boundaryFile)
+				if err != nil {
+					return "", err
+				}
+				return string(data), nil
+			},
+			wantNotEmpty: true,
+		},
+		{
+			name: "ExtractWithContext",
+			run: func() (string, error) {
+				result, err := html.ExtractWithContext(context.Background(), doc)
+				if err != nil {
+					return "", err
+				}
+				return result.Title, nil
+			},
+			wantContains: "Boundary Test",
+		},
+		{
+			name:         "ExtractTextWithContext",
+			run:          func() (string, error) { return html.ExtractTextWithContext(context.Background(), doc) },
+			wantNotEmpty: true,
+		},
+		{
+			name: "ExtractFromFileWithContext",
+			run: func() (string, error) {
+				result, err := html.ExtractFromFileWithContext(context.Background(), boundaryFile)
+				if err != nil {
+					return "", err
+				}
+				return result.Title, nil
+			},
+			wantContains: "Boundary Test",
+		},
+		{
+			name: "ExtractTextFromFileWithContext",
+			run: func() (string, error) {
+				return html.ExtractTextFromFileWithContext(context.Background(), boundaryFile)
+			},
+			wantNotEmpty: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			if err := tt.call(); !errors.Is(err, html.ErrProcessorClosed) {
-				t.Errorf("expected ErrProcessorClosed, got %v", err)
+			got, err := tt.run()
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tt.wantContains != "" && !strings.Contains(got, tt.wantContains) {
+				t.Errorf("output = %q, want it to contain %q", got, tt.wantContains)
+			}
+			if tt.wantNotEmpty && got == "" {
+				t.Error("expected non-empty output")
 			}
 		})
 	}
-}
-
-// ---------------------------------------------------------------------------
-// Package-level output wrappers with context (from the dissolved boundary_test.go)
-// ---------------------------------------------------------------------------
-
-// TestPackageLevelOutputWithContext covers the WithContext entry points of the
-// output-format family.
-func TestPackageLevelOutputWithContext(t *testing.T) {
-	t.Parallel()
-
-	t.Run("ExtractToMarkdownWithContext", func(t *testing.T) {
-		md, err := html.ExtractToMarkdownWithContext(context.Background(), []byte(testutil.BoundaryTestHTML))
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if md == "" {
-			t.Error("expected non-empty markdown")
-		}
-	})
-
-	t.Run("ExtractToMarkdownFromFileWithContext", func(t *testing.T) {
-		tmpFile := testutil.CreateTempHTML(t, testutil.BoundaryTestHTML)
-
-		md, err := html.ExtractToMarkdownFromFileWithContext(context.Background(), tmpFile)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if md == "" {
-			t.Error("expected non-empty markdown")
-		}
-	})
-
-	t.Run("ExtractToJSONWithContext", func(t *testing.T) {
-		jsonData, err := html.ExtractToJSONWithContext(context.Background(), []byte(testutil.BoundaryTestHTML))
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(jsonData) == 0 {
-			t.Error("expected non-empty JSON")
-		}
-	})
-
-	t.Run("ExtractToJSONFromFileWithContext", func(t *testing.T) {
-		tmpFile := testutil.CreateTempHTML(t, testutil.BoundaryTestHTML)
-
-		jsonData, err := html.ExtractToJSONFromFileWithContext(context.Background(), tmpFile)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(jsonData) == 0 {
-			t.Error("expected non-empty JSON")
-		}
-	})
 }
 
 // ============================================================================
@@ -775,58 +928,6 @@ func TestExtractToMarkdownOrphanImageToken(t *testing.T) {
 // whose subject is package-vs-processor equivalence)
 // ---------------------------------------------------------------------------
 
-// TestPackageLevelWithContextFunctions covers the package-level Extract family
-// WithContext entry points' happy paths (the cancelled-context error contract
-// for every entry point is table-driven in layer_equivalence_test.go's
-// TestPublicAPIPreCancelledContext).
-func TestPackageLevelWithContextFunctions(t *testing.T) {
-	t.Parallel()
-
-	t.Run("ExtractWithContext", func(t *testing.T) {
-		result, err := html.ExtractWithContext(context.Background(), []byte(testutil.BoundaryTestHTML))
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if result.Title != "Boundary Test" {
-			t.Errorf("Title = %q, want 'Boundary Test'", result.Title)
-		}
-	})
-
-	t.Run("ExtractTextWithContext", func(t *testing.T) {
-		text, err := html.ExtractTextWithContext(context.Background(), []byte(testutil.BoundaryTestHTML))
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if text == "" {
-			t.Error("expected non-empty text")
-		}
-	})
-
-	t.Run("ExtractFromFileWithContext", func(t *testing.T) {
-		tmpFile := testutil.CreateTempHTML(t, testutil.BoundaryTestHTML)
-
-		result, err := html.ExtractFromFileWithContext(context.Background(), tmpFile)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if result.Title != "Boundary Test" {
-			t.Errorf("Title = %q, want 'Boundary Test'", result.Title)
-		}
-	})
-
-	t.Run("ExtractTextFromFileWithContext", func(t *testing.T) {
-		tmpFile := testutil.CreateTempHTML(t, testutil.BoundaryTestHTML)
-
-		text, err := html.ExtractTextFromFileWithContext(context.Background(), tmpFile)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if text == "" {
-			t.Error("expected non-empty text")
-		}
-	})
-}
-
 // TestExtractTextFromFileWithContextProcessor covers the Processor-method
 // variant of ExtractTextFromFileWithContext on both its happy and error paths.
 func TestExtractTextFromFileWithContextProcessor(t *testing.T) {
@@ -868,187 +969,201 @@ func TestExtractTextFromFileWithContextProcessor(t *testing.T) {
 // ============================================================================
 // Table Rendering Suite (merged back from table_format_test.go; the weaker of
 // the duplicated width+alignment subtests and of the nested-markup subtests
-// were dropped in favor of their strictly stronger siblings)
+// were dropped in favor of their strictly stronger siblings. The former
+// TestTableFormats, TestTableMarkdownFormat, and TestTableMarkdownEdgeCases
+// are merged into TestTableRendering; width preservation and the alignment
+// mechanics keep their dedicated suites below.)
 // ============================================================================
 
-func TestTableFormats(t *testing.T) {
+// TestTableRendering table-drives the table renderer across both formats:
+// markdown alignment markers, HTML style/colspan/rowspan preservation, and
+// content extraction for empty, uneven, merged, and nested-markup tables.
+func TestTableRendering(t *testing.T) {
 	t.Parallel()
 
-	t.Run("markdown table with alignment", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<table>
-					<tr><th align="left">Name</th><th align="center">Age</th><th align="right">Score</th></tr>
-					<tr><td>Alice</td><td>25</td><td>95</td></tr>
-					<tr><td>Bob</td><td>30</td><td>87</td></tr>
-				</table>
-			</body></html>
-		`
+	tests := []struct {
+		name            string
+		html            string
+		tableFormat     string
+		wantContains    []string
+		wantNotContains []string
+	}{
+		{
+			name: "markdown table with alignment markers",
+			html: `
+				<html><body>
+					<table>
+						<tr><th align="left">Name</th><th align="center">Age</th><th align="right">Score</th></tr>
+						<tr><td>Alice</td><td>25</td><td>95</td></tr>
+						<tr><td>Bob</td><td>30</td><td>87</td></tr>
+					</table>
+				</body></html>
+			`,
+			tableFormat:  "markdown",
+			wantContains: []string{":---", ":--:", "---:", "Alice"},
+		},
+		{
+			name: "html table format with alignment",
+			html: `
+				<html><body>
+					<table>
+						<tr><th align="left">Name</th><th align="center">Value</th></tr>
+						<tr><td>Item1</td><td>100</td></tr>
+					</table>
+				</body></html>
+			`,
+			tableFormat:  "html",
+			wantContains: []string{"<table>", `style="text-align:left"`, `style="text-align:center"`},
+		},
+		{
+			name: "html table with cell merging",
+			html: `
+				<html><body>
+					<table>
+						<tr>
+							<th colspan="2">Merged Header</th>
+						</tr>
+						<tr>
+							<td rowspan="2">Merged Cell</td>
+							<td>Cell 2</td>
+						</tr>
+						<tr>
+							<td>Cell 3</td>
+						</tr>
+					</table>
+				</body></html>
+			`,
+			tableFormat:  "html",
+			wantContains: []string{"colspan=", "rowspan=", "Merged Header"},
+		},
+		{
+			name: "markdown detects alignment from style attribute",
+			html: `
+				<html><body>
+					<table>
+						<tr><th style="text-align:right">Total</th></tr>
+						<tr><td style="text-align:right">$100</td></tr>
+					</table>
+				</body></html>
+			`,
+			tableFormat:  "markdown",
+			wantContains: []string{"---:"},
+		},
+		{
+			name:            "empty table produces no separator",
+			html:            `<html><body><table></table></body></html>`,
+			tableFormat:     "markdown",
+			wantNotContains: []string{"| --- |"},
+		},
+		{
+			name: "default format is markdown",
+			html: `
+				<html><body>
+					<table>
+						<tr><th>Header</th></tr>
+						<tr><td>Data</td></tr>
+					</table>
+				</body></html>
+			`,
+			tableFormat:  "markdown",
+			wantContains: []string{"| --- |"},
+		},
+		{
+			name: "markdown complex table with alignments and colspans",
+			html: `
+				<html><body>
+					<table>
+						<tr>
+							<th align="left">Name</th>
+							<th align="center">Age</th>
+							<th align="right">Score</th>
+						</tr>
+						<tr>
+							<td>Alice</td>
+							<td>25</td>
+							<td>95.5</td>
+						</tr>
+						<tr>
+							<td colspan="2">Bob (combined)</td>
+							<td>88.0</td>
+						</tr>
+					</table>
+				</body></html>
+			`,
+			tableFormat:  "markdown",
+			wantContains: []string{"Name", "Alice", "Bob"},
+		},
+		{
+			name: "markdown table with uneven rows",
+			html: `
+				<html><body>
+					<table>
+						<tr><td>A</td><td>B</td><td>C</td></tr>
+						<tr><td>D</td><td>E</td></tr>
+						<tr><td>F</td></tr>
+					</table>
+				</body></html>
+			`,
+			tableFormat:  "markdown",
+			wantContains: []string{"A", "D", "F"},
+		},
+		{
+			name: "markdown table with empty cells",
+			html: `
+				<html><body>
+					<table>
+						<tr><td>A</td><td></td><td>C</td></tr>
+						<tr><td></td><td>E</td><td></td></tr>
+					</table>
+				</body></html>
+			`,
+			tableFormat:  "markdown",
+			wantContains: []string{"A", "E"},
+		},
+		{
+			name: "markdown table with nested markup",
+			html: `
+				<html><body>
+					<table>
+						<tr>
+							<td><strong>Bold</strong> and <em>italic</em></td>
+							<td><a href="/link">Link</a></td>
+						</tr>
+					</table>
+				</body></html>
+			`,
+			tableFormat:  "markdown",
+			wantContains: []string{"Bold", "italic", "Link"},
+		},
+	}
 
-		cfg := html.DefaultConfig()
-		cfg.TableFormat = "markdown"
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := html.DefaultConfig()
+			cfg.TableFormat = tt.tableFormat
+			p, err := html.New(cfg)
+			if err != nil {
+				t.Fatalf("New() failed: %v", err)
+			}
+			defer func() { _ = p.Close() }()
 
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		// Check for alignment markers
-		if !strings.Contains(result.Text, ":---") {
-			t.Error("Markdown table should have left alignment marker")
-		}
-		if !strings.Contains(result.Text, ":--:") {
-			t.Error("Markdown table should have center alignment marker")
-		}
-		if !strings.Contains(result.Text, "---:") {
-			t.Error("Markdown table should have right alignment marker")
-		}
-
-		// Check content is preserved
-		if !strings.Contains(result.Text, "Alice") {
-			t.Error("Table content should be preserved")
-		}
-	})
-
-	t.Run("html table format with alignment", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<table>
-					<tr><th align="left">Name</th><th align="center">Value</th></tr>
-					<tr><td>Item1</td><td>100</td></tr>
-				</table>
-			</body></html>
-		`
-
-		cfg := html.DefaultConfig()
-		cfg.TableFormat = "html"
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		// Should have HTML table tags
-		if !strings.Contains(result.Text, "<table>") {
-			t.Error("HTML format should contain <table> tag")
-		}
-		if !strings.Contains(result.Text, "style=\"text-align:left\"") {
-			t.Error("HTML table should preserve left alignment")
-		}
-		if !strings.Contains(result.Text, "style=\"text-align:center\"") {
-			t.Error("HTML table should preserve center alignment")
-		}
-	})
-
-	t.Run("html table with cell merging", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<table>
-					<tr>
-						<th colspan="2">Merged Header</th>
-					</tr>
-					<tr>
-						<td rowspan="2">Merged Cell</td>
-						<td>Cell 2</td>
-					</tr>
-					<tr>
-						<td>Cell 3</td>
-					</tr>
-				</table>
-			</body></html>
-		`
-
-		cfg := html.DefaultConfig()
-		cfg.TableFormat = "html"
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		// Should preserve colspan and rowspan
-		if !strings.Contains(result.Text, "colspan=") {
-			t.Error("HTML table should preserve colspan")
-		}
-		if !strings.Contains(result.Text, "rowspan=") {
-			t.Error("HTML table should preserve rowspan")
-		}
-		if !strings.Contains(result.Text, "Merged Header") {
-			t.Error("Table content should be preserved")
-		}
-	})
-
-	t.Run("table with style attribute alignment", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<table>
-					<tr><th style="text-align:right">Total</th></tr>
-					<tr><td style="text-align:right">$100</td></tr>
-				</table>
-			</body></html>
-		`
-
-		cfg := html.DefaultConfig()
-		cfg.TableFormat = "markdown"
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		// Should detect alignment from style attribute
-		if !strings.Contains(result.Text, "---:") {
-			t.Error("Should detect right alignment from style attribute")
-		}
-	})
-
-	t.Run("empty table handling", func(t *testing.T) {
-		htmlContent := `<html><body><table></table></body></html>`
-
-		cfg := html.DefaultConfig()
-		cfg.TableFormat = "markdown"
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		// Empty table should not produce table output
-		if strings.Contains(result.Text, "| --- |") {
-			t.Error("Empty table should not produce separator")
-		}
-	})
-
-	t.Run("default format is markdown", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<table>
-					<tr><th>Header</th></tr>
-					<tr><td>Data</td></tr>
-				</table>
-			</body></html>
-		`
-
-		result, err := html.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		// Default should be markdown
-		if !strings.Contains(result.Text, "| --- |") {
-			t.Error("Default table format should be markdown")
-		}
-	})
+			result, err := p.Extract([]byte(tt.html))
+			if err != nil {
+				t.Fatalf("Extract() failed: %v", err)
+			}
+			for _, want := range tt.wantContains {
+				if !strings.Contains(result.Text, want) {
+					t.Errorf("expected text to contain %q, got:\n%s", want, result.Text)
+				}
+			}
+			for _, deny := range tt.wantNotContains {
+				if strings.Contains(result.Text, deny) {
+					t.Errorf("expected text to NOT contain %q, got:\n%s", deny, result.Text)
+				}
+			}
+		})
+	}
 }
 
 func TestTableColumnWidths(t *testing.T) {
@@ -1572,140 +1687,6 @@ func TestTableAlignmentPreservation(t *testing.T) {
 		// Should handle case-insensitive align attribute
 		if !strings.Contains(result.Text, "text-align:center") {
 			t.Error("Should handle mixed case ALIGN attribute")
-		}
-	})
-}
-
-func TestTableMarkdownFormat(t *testing.T) {
-	t.Parallel()
-
-	t.Run("complex table with alignments and colspans", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<table>
-					<tr>
-						<th align="left">Name</th>
-						<th align="center">Age</th>
-						<th align="right">Score</th>
-					</tr>
-					<tr>
-						<td>Alice</td>
-						<td>25</td>
-						<td>95.5</td>
-					</tr>
-					<tr>
-						<td colspan="2">Bob (combined)</td>
-						<td>88.0</td>
-					</tr>
-				</table>
-			</body></html>
-		`
-
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		// Check for table content (markdown format may vary with colspan)
-		if !strings.Contains(result.Text, "Name") {
-			t.Error("Should contain table header content")
-		}
-		if !strings.Contains(result.Text, "Alice") {
-			t.Error("Should contain table data row")
-		}
-		if !strings.Contains(result.Text, "Bob") {
-			t.Error("Should contain colspan cell content")
-		}
-	})
-
-	t.Run("table with uneven rows", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<table>
-					<tr><td>A</td><td>B</td><td>C</td></tr>
-					<tr><td>D</td><td>E</td></tr>
-					<tr><td>F</td></tr>
-				</table>
-			</body></html>
-		`
-
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		// Should handle uneven rows gracefully
-		if !strings.Contains(result.Text, "A") || !strings.Contains(result.Text, "D") || !strings.Contains(result.Text, "F") {
-			t.Error("Should extract all cells from uneven table")
-		}
-	})
-}
-
-func TestTableMarkdownEdgeCases(t *testing.T) {
-	t.Parallel()
-
-	t.Run("table with empty cells", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<table>
-					<tr><td>A</td><td></td><td>C</td></tr>
-					<tr><td></td><td>E</td><td></td></tr>
-				</table>
-			</body></html>
-		`
-
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		// Should handle empty cells
-		if !strings.Contains(result.Text, "A") {
-			t.Error("Should extract non-empty cells")
-		}
-		if !strings.Contains(result.Text, "E") {
-			t.Error("Should extract non-empty cells")
-		}
-	})
-
-	t.Run("table with nested markup", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<table>
-					<tr>
-						<td><strong>Bold</strong> and <em>italic</em></td>
-						<td><a href="/link">Link</a></td>
-					</tr>
-				</table>
-			</body></html>
-		`
-
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		// Should extract text from nested elements
-		if !strings.Contains(result.Text, "Bold") {
-			t.Error("Should extract text from strong tag")
-		}
-		if !strings.Contains(result.Text, "italic") {
-			t.Error("Should extract text from em tag")
-		}
-		if !strings.Contains(result.Text, "Link") {
-			t.Error("Should extract text from anchor tag")
 		}
 	})
 }

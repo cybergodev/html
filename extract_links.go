@@ -173,7 +173,12 @@ func (p *Processor) parseLinkNode(n *stdxhtml.Node) LinkInfo {
 		return LinkInfo{}
 	}
 
-	link.Text = internal.GetTextContent(n)
+	// GetVisibleTextContent, not GetTextContent: the rendered [LINK:n] label path skips
+	// template/svg/math/head/title subtrees (writeTokenText), so LinkInfo.Text must skip
+	// them too — an anchor holding inert template markup would otherwise carry text
+	// ("<template>invisible</template>visible") that no rendered label ever shows,
+	// the exact divergence GetVisibleTextContent was introduced to fix for table cells.
+	link.Text = internal.GetVisibleTextContent(n)
 	link.IsExternal = internal.IsExternalURL(link.URL)
 	return link
 }
