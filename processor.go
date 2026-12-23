@@ -3,6 +3,7 @@ package html
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -170,9 +171,13 @@ type Processor struct {
 	closed atomic.Bool
 	stats  *processorStats
 
-	// Pre-computed format strings to avoid repeated strings.ToLower in hot path
+	// Pre-computed format strings to avoid repeated strings.ToLower in hot path.
+	// tableFormat is the lowercased/trimmed Config.TableFormat with no default
+	// applied (the table processor owns the "" → markdown mapping); it gates the
+	// EscapeMarkdownHTMLChars pass alongside the two inline formats.
 	imageFormat string
 	linkFormat  string
+	tableFormat string
 }
 
 // processorStats holds thread-safe statistics counters.
@@ -230,6 +235,7 @@ func New(cfg ...Config) (*Processor, error) {
 	// Pre-compute normalized format strings to avoid repeated strings.ToLower in hot path
 	p.imageFormat = normalizeInlineFormat(c.InlineImageFormat)
 	p.linkFormat = normalizeInlineFormat(c.InlineLinkFormat)
+	p.tableFormat = strings.ToLower(strings.TrimSpace(c.TableFormat))
 
 	// Set up scorer from config.
 	// Note: the Scorer interface uses ContentNode abstraction;
@@ -377,7 +383,14 @@ func (p *Processor) errFileTooLarge(regular bool, size int64, op string) error {
 	if !regular || size <= int64(p.config.MaxInputSize) {
 		return nil
 	}
-	return p.inputTooLargeError(op, int(size))
+	// InputError.Size is an int; on 32-bit builds a >2 GiB file wraps int(size) negative,
+	// turning the rejection record (and the audit entry) into a bogus negative size.
+	// The file is still rejected either way — clamp only the REPORTED size where the conversion is lossy.
+	reported := size
+	if int64(int(reported)) != reported {
+		reported = math.MaxInt32
+	}
+	return p.inputTooLargeError(op, int(reported))
 }
 
 // detectEncoding detects the character encoding and converts HTML bytes to UTF-8.
@@ -418,7 +431,7 @@ func (p *Processor) detectEncoding(htmlBytes []byte) (string, error) {
 func (p *Processor) validateAndReadFile(filePath, op string) ([]byte, error) {
 	// Validate file path
 	if filePath == "" {
-		return nil, newFileError("ReadFile", filePath, ErrInvalidFilePath)
+		return nil, newFileError(op, filePath, ErrInvalidFilePath)
 	}
 
 	// Clean the file path to resolve any "." or ".." components
@@ -436,7 +449,7 @@ func (p *Processor) validateAndReadFile(filePath, op string) ([]byte, error) {
 		// Wrapping ErrInvalidFilePath makes the rejection match errors.Is — FileError's own doc promises ErrFileNotFound/ErrInvalidFilePath checking,
 		// and before this the traversal case matched neither,
 		// leaving string-matching on Error() as the only detection.
-		return nil, newFileError("ReadFile", filePath, fmt.Errorf("path traversal detected: %s: %w", cleanPath, ErrInvalidFilePath))
+		return nil, newFileError(op, filePath, fmt.Errorf("path traversal detected: %s: %w", cleanPath, ErrInvalidFilePath))
 	}
 
 	// Enforce AllowedBaseDir restriction when configured.
@@ -454,9 +467,9 @@ func (p *Processor) validateAndReadFile(filePath, op string) ([]byte, error) {
 	info, err := os.Stat(cleanPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, newFileError("ReadFile", cleanPath, ErrFileNotFound)
+			return nil, newFileError(op, cleanPath, ErrFileNotFound)
 		}
-		return nil, newFileError("ReadFile", cleanPath, err)
+		return nil, newFileError(op, cleanPath, err)
 	}
 
 	// Type-gate before open: a FIFO blocks in open(2) until a writer appears, and devices/sockets never yield usable HTML.
@@ -466,7 +479,7 @@ func (p *Processor) validateAndReadFile(filePath, op string) ([]byte, error) {
 	// blocks in open(2) — no portable Go primitive aborts an in-progress open, so the window
 	// is narrowed (not closed); readContained's same-handle re-check closes the read side.
 	if mode := info.Mode(); !mode.IsRegular() && !mode.IsDir() {
-		return nil, newFileError("ReadFile", cleanPath, ErrNotRegularFile)
+		return nil, newFileError(op, cleanPath, ErrNotRegularFile)
 	}
 
 	if err := p.errFileTooLarge(info.Mode().IsRegular(), info.Size(), op); err != nil {
@@ -478,9 +491,9 @@ func (p *Processor) validateAndReadFile(filePath, op string) ([]byte, error) {
 	f, err := os.Open(cleanPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, newFileError("ReadFile", cleanPath, ErrFileNotFound)
+			return nil, newFileError(op, cleanPath, ErrFileNotFound)
 		}
-		return nil, newFileError("ReadFile", cleanPath, err)
+		return nil, newFileError(op, cleanPath, err)
 	}
 	defer func() { _ = f.Close() }() // best-effort close of a read-only handle
 
@@ -504,7 +517,7 @@ func hasParentComponent(cleanPath string) bool {
 func (p *Processor) readBounded(r io.Reader, path, op string) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, int64(p.config.MaxInputSize)+1))
 	if err != nil {
-		return nil, newFileError("ReadFile", path, err)
+		return nil, newFileError(op, path, err)
 	}
 	if len(data) > p.config.MaxInputSize {
 		return nil, p.inputTooLargeError(op, len(data))
@@ -529,7 +542,7 @@ func (p *Processor) readBounded(r io.Reader, path, op string) ([]byte, error) {
 func (p *Processor) readContained(cleanPath, op string) ([]byte, error) {
 	absBase, err := filepath.Abs(p.config.AllowedBaseDir)
 	if err != nil {
-		return nil, newFileError("ReadFile", cleanPath, fmt.Errorf("invalid AllowedBaseDir: %w", err))
+		return nil, newFileError(op, cleanPath, fmt.Errorf("invalid AllowedBaseDir: %w", err))
 	}
 
 	// Type-gate before open on the path; Stat errors are deliberately ignored so a missing or
@@ -537,41 +550,41 @@ func (p *Processor) readContained(cleanPath, op string) ([]byte, error) {
 	// Without this gate a FIFO inside the allowed tree would block in open(2) before any other check runs.
 	if info, err := os.Stat(cleanPath); err == nil {
 		if mode := info.Mode(); !mode.IsRegular() && !mode.IsDir() {
-			return nil, newFileError("ReadFile", cleanPath, ErrNotRegularFile)
+			return nil, newFileError(op, cleanPath, ErrNotRegularFile)
 		}
 	}
 
 	f, err := os.Open(cleanPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, newFileError("ReadFile", cleanPath, ErrFileNotFound)
+			return nil, newFileError(op, cleanPath, ErrFileNotFound)
 		}
-		return nil, newFileError("ReadFile", cleanPath, err)
+		return nil, newFileError(op, cleanPath, err)
 	}
 	defer func() { _ = f.Close() }() // best-effort close of a read-only handle
 
 	realTarget, err := realPath(f)
 	if err != nil {
-		return nil, newFileError("ReadFile", cleanPath, fmt.Errorf("failed to resolve path: %w", err))
+		return nil, newFileError(op, cleanPath, fmt.Errorf("failed to resolve path: %w", err))
 	}
 
 	realBase, err := resolveRealPath(absBase)
 	if err != nil {
-		return nil, newFileError("ReadFile", cleanPath, fmt.Errorf("invalid AllowedBaseDir: %w", err))
+		return nil, newFileError(op, cleanPath, fmt.Errorf("invalid AllowedBaseDir: %w", err))
 	}
 
 	if !pathWithin(realBase, realTarget) {
 		if p.audit != nil {
 			p.audit.RecordPathTraversal(cleanPath)
 		}
-		return nil, newFileError("ReadFile", cleanPath, fmt.Errorf("path outside allowed directory"))
+		return nil, newFileError(op, cleanPath, fmt.Errorf("path outside allowed directory"))
 	}
 
 	// Pre-check size against MaxInputSize on the same verified handle (no second path resolution, no TOCTOU window) so an oversized file inside the allowed tree is rejected before its contents are loaded into memory.
 	// The same handle stat re-checks the file type, closing the window where a path swapped to a FIFO between the pre-open Stat and open.
 	if info, err := f.Stat(); err == nil {
 		if mode := info.Mode(); !mode.IsRegular() && !mode.IsDir() {
-			return nil, newFileError("ReadFile", cleanPath, ErrNotRegularFile)
+			return nil, newFileError(op, cleanPath, ErrNotRegularFile)
 		}
 		if err := p.errFileTooLarge(info.Mode().IsRegular(), info.Size(), op); err != nil {
 			return nil, err
@@ -609,32 +622,10 @@ func pathWithin(realBase, target string) bool {
 	}
 	target = filepath.Clean(target) + string(filepath.Separator)
 	if runtime.GOOS == "windows" {
-		return asciiEqualFoldPrefix(target, base)
+		// internal.AsciiFoldHasPrefix is the shared ASCII-fold prefix comparison
+		// (also used by the media scanner and the sanitizer's scheme policy);
+		// the separator-aligned boundaries pathWithin feeds it need no extra setup.
+		return internal.AsciiFoldHasPrefix(target, base)
 	}
 	return strings.HasPrefix(target, base)
-}
-
-// asciiEqualFoldPrefix reports whether s begins with prefix,
-// comparing bytes case-insensitively for ASCII letters only.
-// Non-ASCII bytes (UTF-8 lead/continuation bytes) are compared exactly,
-// so no rune is split or spuriously folded;
-// the prefix boundaries used by pathWithin fall on separator bytes,
-// making the comparison well-defined.
-func asciiEqualFoldPrefix(s, prefix string) bool {
-	if len(s) < len(prefix) {
-		return false
-	}
-	for i := 0; i < len(prefix); i++ {
-		c, p := s[i], prefix[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 32
-		}
-		if p >= 'A' && p <= 'Z' {
-			p += 32
-		}
-		if c != p {
-			return false
-		}
-	}
-	return true
 }

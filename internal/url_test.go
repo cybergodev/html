@@ -1,5 +1,15 @@
-// Package internal provides tests for URL utility functions.
 package internal
+
+// url_test.go — table tests for the base-URL builders and resolver
+// (ExtractBaseFromURL, NormalizeBaseURL, ResolveURL, asDirectoryBase).
+//
+// The D-002 P1 authority-delimiter fixes (originally pinned by
+// url_authority_regression_test.go's TestAuthorityDelimiters) are absorbed as
+// named rows here: the base builders cut at the first '/', '?', or '#' after
+// the authority so a query/fragment-only tail can no longer end up inside the
+// base ("https://e.com?x=1/" corrupted every relative URL resolved against
+// it). (The ExtractDomain userinfo half of the original fix was deleted with
+// that production-dead helper.)
 
 import "testing"
 
@@ -80,6 +90,15 @@ func TestExtractBaseFromURL(t *testing.T) {
 			name: "path then query drops to root (from p2_regression_test.go)",
 			url:  "https://example.com/p?ref=x",
 			want: "https://example.com/",
+		},
+		{
+			// From the D-002 authority-delimiter regression set: the cut must
+			// land on the fragment delimiter, not keep it in the base. (The
+			// query-after-authority shape is already pinned by the
+			// "query only drops to root" row above.)
+			name: "fragment right after authority drops to root",
+			url:  "https://cdn.example.com#top",
+			want: "https://cdn.example.com/",
 		},
 	}
 
@@ -175,6 +194,61 @@ func TestNormalizeBaseURL(t *testing.T) {
 			name: "URL with fragment",
 			url:  "http://example.com/path#fragment",
 			want: "http://example.com/",
+		},
+		// Case-insensitive scheme recognition (RFC 3986 §3.1): an uppercase
+		// scheme is still recognized as HTTP and normalized rather than
+		// dropped as a non-HTTP URL, matching browser behavior.
+		{
+			name: "uppercase HTTP scheme recognized",
+			url:  "HTTP://example.com",
+			want: "HTTP://example.com/",
+		},
+		{
+			name: "uppercase HTTPS scheme with path recognized",
+			url:  "HTTPS://example.com/path",
+			want: "HTTPS://example.com/",
+		},
+		{
+			name: "mixed-case scheme recognized",
+			url:  "HtTp://example.com",
+			want: "HtTp://example.com/",
+		},
+		// hasSchemePrefix guard (D-002): a protocol-relative base with a port
+		// or userinfo contains ':' but has no scheme; the old
+		// strings.Contains(":") rejection disabled URL resolution for every
+		// link on such pages while the port-less form worked.
+		{
+			name: "protocol-relative with port preserved",
+			url:  "//static.example.com:8080/",
+			want: "//static.example.com:8080/",
+		},
+		{
+			name: "protocol-relative with port and path truncates",
+			url:  "//static.example.com:8080/assets/",
+			want: "//static.example.com:8080/",
+		},
+		{
+			name: "protocol-relative with userinfo preserved",
+			url:  "//user:pass@cdn.example.com/",
+			want: "//user:pass@cdn.example.com/",
+		},
+		{
+			name: "about scheme returns empty",
+			url:  "about:blank",
+			want: "",
+		},
+		// D-002 authority delimiters: the cut lands on the first '?'/#
+		// delimiter after the authority so a query/fragment-only tail cannot
+		// end up inside the base.
+		{
+			name: "query right after authority truncates",
+			url:  "https://e.com?x=1",
+			want: "https://e.com/",
+		},
+		{
+			name: "fragment right after authority truncates",
+			url:  "https://e.com#top",
+			want: "https://e.com/",
 		},
 	}
 
@@ -319,6 +393,121 @@ func TestResolveURL(t *testing.T) {
 			relativeURL: "/other/path",
 			want:        "/other/path",
 		},
+		// Scheme-bearing references are returned verbatim (they are absolute
+		// by definition), while the ':' scheme-detector only fires before any
+		// '/', '?', '#' — and digits cannot start a scheme (RFC 3986: scheme
+		// = ALPHA ...).
+		{
+			name:        "mailto scheme reference returned verbatim",
+			baseURL:     "https://site.com/page",
+			relativeURL: "mailto:user@example.com",
+			want:        "mailto:user@example.com",
+		},
+		{
+			name:        "tel scheme reference returned verbatim",
+			baseURL:     "https://site.com/page",
+			relativeURL: "tel:+1-555-0100",
+			want:        "tel:+1-555-0100",
+		},
+		{
+			name:        "ftp scheme reference returned verbatim",
+			baseURL:     "https://site.com/page",
+			relativeURL: "ftp://files.example.com/x",
+			want:        "ftp://files.example.com/x",
+		},
+		{
+			name:        "data scheme reference returned verbatim",
+			baseURL:     "https://site.com/page",
+			relativeURL: "data:image/png;base64,AAA",
+			want:        "data:image/png;base64,AAA",
+		},
+		{
+			name:        "colon after slash is not a scheme",
+			baseURL:     "https://site.com/page",
+			relativeURL: "path/to:file",
+			want:        "https://site.com/path/to:file",
+		},
+		{
+			name:        "colon after question mark is not a scheme",
+			baseURL:     "https://site.com/page",
+			relativeURL: "q?a:b",
+			want:        "https://site.com/q?a:b",
+		},
+		{
+			name:        "colon after fragment marker is not a scheme",
+			baseURL:     "https://site.com/page",
+			relativeURL: "#frag:x",
+			want:        "https://site.com/page#frag:x",
+		},
+		{
+			name:        "digits cannot start a scheme",
+			baseURL:     "https://site.com/dir/",
+			relativeURL: "2024:report.html",
+			want:        "https://site.com/dir/2024:report.html",
+		},
+		// The base's host must survive when resolving rooted references
+		// against a protocol-relative base.
+		{
+			name:        "rooted ref against protocol-relative base with path",
+			baseURL:     "//cdn.example.com/assets/",
+			relativeURL: "/clip.mp4",
+			want:        "//cdn.example.com/clip.mp4",
+		},
+		{
+			name:        "rooted ref against bare protocol-relative base",
+			baseURL:     "//cdn.example.com",
+			relativeURL: "/clip.mp4",
+			want:        "//cdn.example.com/clip.mp4",
+		},
+		// RFC 3986 §5.3 query-reference rule on a fragment-bearing base: the
+		// base's fragment is dropped even when a '?' appears inside it,
+		// instead of the new query being appended after the fragment.
+		{
+			name:        "query ref drops fragment containing a question mark",
+			baseURL:     "http://e.com/p#f?x",
+			relativeURL: "?q=1",
+			want:        "http://e.com/p?q=1",
+		},
+		{
+			name:        "query ref drops plain fragment",
+			baseURL:     "http://e.com/p#f",
+			relativeURL: "?q=1",
+			want:        "http://e.com/p?q=1",
+		},
+		{
+			name:        "query ref drops base query and fragment",
+			baseURL:     "http://e.com/p?f=1#frag",
+			relativeURL: "?q=2",
+			want:        "http://e.com/p?q=2",
+		},
+		// D-002 authority delimiters in ResolveURL's rooted-reference branch
+		// and asDirectoryBase: the base is cut at the first '/', '?', or '#'
+		// after the authority, so a query/fragment-only tail can no longer end
+		// up inside the base.
+		{
+			name:        "rooted ref cuts at base query",
+			baseURL:     "https://example.com?x=1",
+			relativeURL: "/img.png",
+			want:        "https://example.com/img.png",
+		},
+		{
+			name:        "rooted ref cuts at base fragment",
+			baseURL:     "https://example.com#top",
+			relativeURL: "/img.png",
+			want:        "https://example.com/img.png",
+		},
+		{
+			name:        "rooted ref cuts at base path",
+			baseURL:     "https://example.com/section/page.html",
+			relativeURL: "/img.png",
+			want:        "https://example.com/img.png",
+		},
+		{
+			name:        "relative ref into query-only base",
+			baseURL:     "https://host?q=1",
+			relativeURL: "a/b.html",
+			want:        "https://host/a/b.html",
+		},
 	}
 
 	for _, tt := range tests {
@@ -328,149 +517,6 @@ func TestResolveURL(t *testing.T) {
 				t.Errorf("ResolveURL(%q, %q) = %q, want %q", tt.baseURL, tt.relativeURL, got, tt.want)
 			}
 		})
-	}
-}
-
-// TestIsExternalURL_CaseInsensitiveScheme verifies scheme matching is
-// case-insensitive per RFC 3986 §3.1, matching browser behavior. A
-// case-sensitive test misclassifies uppercase-scheme URLs as relative/internal.
-// TestNormalizeBaseURL_CaseInsensitiveScheme verifies an uppercase scheme is
-// still recognized as HTTP and normalized rather than dropped as a non-HTTP URL.
-func TestNormalizeBaseURL_CaseInsensitiveScheme(t *testing.T) {
-	t.Parallel()
-	cases := map[string]string{
-		"HTTP://example.com":       "HTTP://example.com/",
-		"HTTPS://example.com/path": "HTTPS://example.com/",
-		"HtTp://example.com":       "HtTp://example.com/",
-	}
-	for in, want := range cases {
-		if got := NormalizeBaseURL(in); got != want {
-			t.Errorf("NormalizeBaseURL(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-func TestResolveURLSchemeReferencesAreAbsolute(t *testing.T) {
-	t.Parallel()
-	cases := []struct{ base, ref, want string }{
-		// Scheme-bearing references must be returned verbatim.
-		{"https://site.com/page", "mailto:user@example.com", "mailto:user@example.com"},
-		{"https://site.com/page", "tel:+1-555-0100", "tel:+1-555-0100"},
-		{"https://site.com/page", "ftp://files.example.com/x", "ftp://files.example.com/x"},
-		{"https://site.com/page", "data:image/png;base64,AAA", "data:image/png;base64,AAA"},
-		// ...while plain relative references keep resolving as before.
-		{"https://site.com/dir/page", "other.html", "https://site.com/dir/other.html"},
-		{"https://site.com/dir/page", "./x.js", "https://site.com/dir/./x.js"},
-		{"https://site.com/dir/", "y.css", "https://site.com/dir/y.css"},
-		{"https://site.com/page", "file7.html", "https://site.com/file7.html"},
-		// Not scheme references: ':' must appear before any '/', '?', '#'.
-		{"https://site.com/page", "path/to:file", "https://site.com/path/to:file"},
-		{"https://site.com/page", "q?a:b", "https://site.com/q?a:b"},
-		{"https://site.com/page", "#frag:x", "https://site.com/page#frag:x"},
-		// Digits cannot start a scheme (RFC 3986: scheme = ALPHA ...).
-		{"https://site.com/dir/", "2024:report.html", "https://site.com/dir/2024:report.html"},
-	}
-	for _, c := range cases {
-		if got := ResolveURL(c.base, c.ref); got != c.want {
-			t.Errorf("ResolveURL(%q, %q) = %q, want %q", c.base, c.ref, got, c.want)
-		}
-	}
-}
-
-func TestResolveURLProtocolRelativeBase(t *testing.T) {
-	t.Parallel()
-	cases := []struct{ base, ref, want string }{
-		// The base's host must survive when resolving /path references.
-		{"//cdn.example.com/assets/", "/clip.mp4", "//cdn.example.com/clip.mp4"},
-		{"//cdn.example.com", "/clip.mp4", "//cdn.example.com/clip.mp4"},
-		// http(s) bases keep their existing behavior.
-		{"https://site.com/dir/page", "/root.css", "https://site.com/root.css"},
-		{"https://site.com", "/root.css", "https://site.com/root.css"},
-		{"http://site.com/a/b", "/x", "http://site.com/x"},
-	}
-	for _, c := range cases {
-		if got := ResolveURL(c.base, c.ref); got != c.want {
-			t.Errorf("ResolveURL(%q, %q) = %q, want %q", c.base, c.ref, got, c.want)
-		}
-	}
-}
-
-// url_authority_regression_test.go — pins the D-002 P1 authority-handling
-// fixes for the base-URL builders (ExtractBaseFromURL, NormalizeBaseURL,
-// ResolveURL's rooted-reference branch, asDirectoryBase): they cut at the
-// first '/', '?', or '#' after the authority so a query/fragment-only tail
-// can no longer end up inside the base ("https://e.com?x=1/" corrupted every
-// relative URL resolved against it). (The ExtractDomain userinfo half of the
-// original fix was deleted with that production-dead helper.)
-
-func TestAuthorityDelimiters(t *testing.T) {
-	t.Parallel()
-
-	baseCases := []struct {
-		name string
-		got  string
-		want string
-	}{
-		{"ExtractBaseFromURL fragment", ExtractBaseFromURL("https://cdn.example.com#top"), "https://cdn.example.com/"},
-		{"ExtractBaseFromURL query", ExtractBaseFromURL("https://cdn.example.com?ref=x"), "https://cdn.example.com/"},
-		{"ExtractBaseFromURL path", ExtractBaseFromURL("https://cdn.example.com/p/page"), "https://cdn.example.com/"},
-		{"NormalizeBaseURL query", NormalizeBaseURL("https://e.com?x=1"), "https://e.com/"},
-		{"NormalizeBaseURL fragment", NormalizeBaseURL("https://e.com#top"), "https://e.com/"},
-		{"NormalizeBaseURL path", NormalizeBaseURL("https://e.com/a/b"), "https://e.com/"},
-		{"NormalizeBaseURL trailing slash", NormalizeBaseURL("https://e.com/"), "https://e.com/"},
-		{"ResolveURL rooted over query", ResolveURL("https://example.com?x=1", "/img.png"), "https://example.com/img.png"},
-		{"ResolveURL rooted over fragment", ResolveURL("https://example.com#top", "/img.png"), "https://example.com/img.png"},
-		{"ResolveURL rooted over path", ResolveURL("https://example.com/section/page.html", "/img.png"), "https://example.com/img.png"},
-		{"ResolveURL relative into query-only base", ResolveURL("https://host?q=1", "a/b.html"), "https://host/a/b.html"},
-		{"ResolveURL relative into plain base", ResolveURL("https://host/section/", "a/b.html"), "https://host/section/a/b.html"},
-	}
-	for _, c := range baseCases {
-		if c.got != c.want {
-			t.Errorf("%s: got %q, want %q", c.name, c.got, c.want)
-		}
-	}
-}
-
-// TestNormalizeBaseURLProtocolRelativeWithPort pins the hasSchemePrefix guard:
-// a protocol-relative base with a port (or userinfo) contains ':' but has no
-// scheme, and the old strings.Contains(":") rejection disabled URL resolution
-// for every link on such pages while the port-less form worked.
-func TestNormalizeBaseURLProtocolRelativeWithPort(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct{ in, want string }{
-		{"//static.example.com:8080/", "//static.example.com:8080/"},
-		{"//static.example.com:8080/assets/", "//static.example.com:8080/"},
-		{"//user:pass@cdn.example.com/", "//user:pass@cdn.example.com/"},
-		{"//plain.example.com/", "//plain.example.com/"},
-		{"javascript:x", ""},
-		{"about:blank", ""},
-		{"data:,x", ""},
-		{"https://e.com/x", "https://e.com/"},
-	}
-	for _, c := range cases {
-		if got := NormalizeBaseURL(c.in); got != c.want {
-			t.Errorf("NormalizeBaseURL(%q) = %q, want %q", c.in, got, c.want)
-		}
-	}
-}
-
-// TestResolveURLQueryOnlyOverFragmentBase pins the RFC 3986 §5.3
-// query-reference rule on a fragment-bearing base: the base's fragment is
-// dropped even when a '?' appears inside it, instead of the new query being
-// appended after the fragment.
-func TestResolveURLQueryOnlyOverFragmentBase(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct{ base, ref, want string }{
-		{"http://e.com/p#f?x", "?q=1", "http://e.com/p?q=1"},
-		{"http://e.com/p#f", "?q=1", "http://e.com/p?q=1"},
-		{"http://e.com/p?f=1#frag", "?q=2", "http://e.com/p?q=2"},
-		{"http://e.com/p", "?q=1", "http://e.com/p?q=1"},
-	}
-	for _, c := range cases {
-		if got := ResolveURL(c.base, c.ref); got != c.want {
-			t.Errorf("ResolveURL(%q, %q) = %q, want %q", c.base, c.ref, got, c.want)
-		}
 	}
 }
 
@@ -503,26 +549,40 @@ func TestAsDirectoryBase(t *testing.T) {
 	}
 }
 
-// ---- Boundary: base-URL normalization trailing edges ----
+// ---- Boundary notes ----
 
-// TestNormalizeBaseURLSlashEdges pins the two slash-placement branches of
-// NormalizeBaseURL the resolved-base test matrix does not hit: a bare
-// authority with no path gains a trailing slash, and an already-slash-
-// terminated base passes through unchanged.
-func TestNormalizeBaseURLSlashEdges(t *testing.T) {
+// The former TestNormalizeBaseURLSlashEdges ("authority only gains slash",
+// "trailing slash preserved", "path collapses to authority root") was fully
+// absorbed by the existing NormalizeBaseURL matrix rows above —
+// "HTTP URL without trailing slash", "HTTP URL with trailing slash", and
+// "HTTP URL with path" pin the identical input→output pairs — so no unique
+// rows remained to carry over.
+
+// TestHasControlByte pins the byte class the base-composition gates share with
+// IsValidURL's collected-URL scan: C0 controls (< 0x20) and DEL (0x7F) reject;
+// everything else — spaces, non-ASCII (incl. NBSP), valid URL bytes — passes.
+func TestHasControlByte(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name string
+
+	cases := []struct {
 		in   string
-		want string
+		want bool
 	}{
-		{"authority only gains slash", "http://x.example", "http://x.example/"},
-		{"trailing slash preserved", "http://x.example/", "http://x.example/"},
-		{"path collapses to authority root", "http://x.example/a/b.html", "http://x.example/"},
+		{"", false},
+		{"https://example.com/", false},
+		{"https://example.com/a b/", false},
+		{"https://example.com\nBAD/", true},
+		{"https://example.com\rBAD/", true},
+		{"https://example.com\tBAD/", true},
+		{"https://example.com\x0bBAD/", true},
+		{"\x00", true},
+		{"\x1f", true},
+		{"\x7f", true},
+		{"https://example.com/caf\u00e9\u00a0/", false},
 	}
-	for _, tt := range tests {
-		if got := NormalizeBaseURL(tt.in); got != tt.want {
-			t.Errorf("%s: NormalizeBaseURL(%q) = %q, want %q", tt.name, tt.in, got, tt.want)
+	for _, tc := range cases {
+		if got := HasControlByte(tc.in); got != tc.want {
+			t.Errorf("HasControlByte(%q) = %v, want %v", tc.in, got, tc.want)
 		}
 	}
 }

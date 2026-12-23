@@ -378,7 +378,7 @@ func hasMediaReferencePerByte(content string) bool {
 
 	for i := range len(content) {
 		for _, sig := range sigs {
-			if len(content)-i >= len(sig) && asciiFoldHasPrefix(content[i:], sig) {
+			if len(content)-i >= len(sig) && AsciiFoldHasPrefix(content[i:], sig) {
 				return true
 			}
 		}

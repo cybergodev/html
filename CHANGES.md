@@ -4,6 +4,59 @@ All notable changes to the cybergodev/html library will be documented in this fi
 
 ---
 
+## v1.5.3 - Audit hardening, code quality optimization (2026-12-23)
+
+### Fixed
+- Reader mode keeps bare text: text runs directly under `<body>` (e.g. `<body>Hello</body>`) are segmented into sections instead of silently dropped
+- Reader-mode titles collapse embedded newlines unconditionally — a page-controlled `og:title`/JSON-LD headline can no longer forge extra `#` headings; the raw title stays in `Title`
+- `*FileError` from file-entry APIs names the caller's operation (`ExtractFromFile`, `ReadPageFromFile`, …) instead of a hardcoded `"ReadFile"`
+- A well-formed `[LINK:n]` whose ordinal overflows stays literal text — linked and plain output forms of one document now agree
+- A declared `utf-16le`/`utf-16be` charset with no BOM and no NUL-interleave signature decodes as UTF-8 per the WHATWG prescan (was mojibake with a nil error)
+- Undeclared GBK/Shift_JIS/EUC-KR/Big5 documents arbitrate to a double-byte candidate instead of windows-1252 mojibake; WHATWG alias labels (`cp936`, `ms932`, `windows-874`, `ibm866`, …) are served
+- `<meta charset>` scanning is quote-aware and WHATWG-tolerant: `charset=` inside another attribute's value is no longer honored, and `charset = gbk` / `charset='gbk'` content forms resolve
+- An auto-detected UTF-8 verdict that fails full-document validation falls back to the legacy default instead of erroring (declared/forced strictness unchanged)
+- Markdown link labels escape backticks (code-span injection) and destinations percent-encode backslashes; `[`/`]` are escaped on plain surfaces so page text like `[label](javascript:…)` cannot compose a live link
+- `EscapeMarkdownHTMLChars` now covers the plain paths (`Result.Text`, `PlainText`, `RenderText`); `TableFormat=html` and HTML inline formats stay raw by design
+- Link labels drop `[IMAGE:n]` tokens when images are not substituted — linked and plain forms keep the same words
+- Base detection rejects relative, padded, and dangerous-scheme candidates (protocol-relative `//javascript:`, control-byte-bearing) fail-closed; caller `Config.BaseURL` is trimmed and gated the same way
+- With a detected base, external/internal classification follows the resolved form — a relative href can no longer pass `IncludeExternalLinks=false` as cross-origin
+- `Result.CanonicalURL` rejects non-HTTP(S) and dangerous schemes; `VideoInfo.Poster` passes the same scheme gate as `src`
+- Title fallback prunes `template`/`svg`/`math` subtrees; `LinkInfo.Text` uses the same visible-text policy as the rendered label
+- Ordered-list numbering matches browsers: nested lists own their counters and wrapper-contained `<li>` items keep their position
+- `WordCount`/`ReadingTime` count supplementary-plane CJK (U+20000+) per ideograph, matching the documented contract
+- Hidden-style matching normalizes like browsers: CSS comments, value escapes, `! important` spacing, and form-feed spellings no longer evade `display:none`, and a non-ASCII boundary byte no longer over-removes visible content
+- Table cells skip empty CSS declarations — `text-align:;text-align:center` renders centered, and a stripped `behavior:` no longer masks a later `behavior:url(…)`
+- A custom `ArticleFinder` returning a foreign node falls through to default enumeration; scoring restores link accounting under skip-marked anchors
+- Cache byte-budget estimates use per-type overheads so image/link-dense results no longer undershoot tight `MaxCacheMemoryBytes` budgets
+
+### Security
+- Quadratic CPU amplifiers bounded by one linear pass: reader-mode `[LINK:n]` stripping (~31s/MB → ms), `[IMAGE:n]` binary lookup, `<ol>` ordinal cache (100k-item list 103.8s → 183ms), listing-container metrics memo, merged-section text building
+- Article-scoring paragraph bonus capped at 100 — millions of auto-closed `<p>` elements can no longer drive the score past 10⁹ and hijack node selection
+- Table output amplification bounded: `maxTableColumns` (1000), tighter `maxGridCells` (2¹⁸), rowspan fills > 200 B or 64 KB per table render as `^` continuation markers
+- Media extraction is capped at 1000 entries per kind across all three scan sources (later finds dropped); the raw attribute scan stops collecting at the cap
+- The depth-validation traversal stack is no longer pooled above 8192 entries — one flat document can no longer pin ~100–200 MB in the `sync.Pool`
+- `sanitizeStyleValue` drops style values containing backslashes (CSS-escape evasion); fullwidth `ＤＡＴＡ:` URIs pass the same normalization fail-closed
+- Pool scratch buffers clear their used portion (stale strings not pinned); cache guards: 64-bit byte budget, TTL overflow clamp, 100ms cleanup floor; `WorkerPoolSize` clamped ≥ 1 (a 0-size config previously deadlocked); oversize file errors report positive sizes on 32-bit builds
+
+### Added
+- `ReadPager` interface (12 methods) — the reader-mode counterpart of `Extractor` for DI/mocking, with a compile-time assertion
+- `Config.EscapeMarkdownHTMLChars` (default false, enabled by `HighSecurityConfig`) — backslash-escapes raw `<`/`>` (and `[`/`]` on plain output) in composed Markdown
+- `EncodingMatch.Declared` — reports whether the charset verdict came from an explicit declaration
+- Examples: UTF-16LE demo in `11_encoding`, `MaxCacheMemoryBytes` tuning demo in `04_performance`; banners normalized and outputs made deterministic
+- `docs/SECURITY.md`: full audit outcome with a documented Known Limitations list
+
+### Performance
+- Scorer class/id scans single-pass ASCII-folded: `calculatePatternScore` −25%, `matchesHiddenClassToken` −43% in-process; ClassHeavy benchmark −3…−17% end-to-end
+- Charset detection runs one basic pass for both verdict and declared provenance (was two full passes per conversion)
+- Reader-mode `stripImageTokens` reuses a pooled buffer per token-bearing line
+
+### Changed
+- Internal consolidation, no behavior change: one shared `[LINK:n]` token scanner keeps linked/plain forms in lockstep; shared ASCII-fold prefix helper
+- Docs synced: READMEs (`ReadPager`), `docs/SECURITY.md` audit sections
+- Test suite: white-box files renamed to `*_internal_test.go`, ~20 suites table-driven, 35+ duplicate/vacuous tests removed; internal coverage 95.1% → 98.0%
+
+---
+
 ## v1.5.2 - Encoding Robustness, Bounded Cache & Full-Pipeline Cancellation (2026-12-10)
 
 ### Fixed

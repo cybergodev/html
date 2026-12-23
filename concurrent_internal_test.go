@@ -1,6 +1,6 @@
 package html
 
-// concurrent_test.go — concurrency stress tests for cache, audit, pool,
+// concurrent_internal_test.go — concurrency stress tests for cache, audit, pool,
 // links, and batch, now including the P-002 race-window hardening tests
 // merged from race_hardening_test.go (sections marked below).
 
@@ -73,7 +73,41 @@ func TestConcurrentProcessorExtraction(t *testing.T) {
 	}
 }
 
-// TestConcurrentCacheOperations tests concurrent cache access.
+// TestConcurrentExtractWithCacheClear recreates the concurrent-extraction +
+// ClearCache race from the black-box suite: goroutines extract unique content
+// while every fifth clears the processor cache mid-flight; no call may panic,
+// and every extraction must be accounted for in the statistics (ClearCache
+// preserves cumulative counters).
+func TestConcurrentExtractWithCacheClear(t *testing.T) {
+	p, err := New()
+	if err != nil {
+		t.Fatalf("Failed to create processor: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	const goroutines = 20
+	var wg sync.WaitGroup
+	for i := range goroutines {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			htmlContent := fmt.Sprintf(`<html><body><p>Content %d</p></body></html>`, id)
+			_, _ = p.Extract([]byte(htmlContent))
+			if id%5 == 0 {
+				p.ClearCache()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if stats := p.GetStatistics(); stats.TotalProcessed != goroutines {
+		t.Errorf("TotalProcessed = %d, want %d", stats.TotalProcessed, goroutines)
+	}
+}
+
+// TestConcurrentCacheOperations is a race-smoke test for concurrent cache
+// access, with a post-wait invariant: the cache still accepts and serves a
+// fresh Set/Get roundtrip and retains entries after the hammering.
 func TestConcurrentCacheOperations(t *testing.T) {
 	cache := internal.NewCache[string](1000, time.Minute)
 
@@ -107,9 +141,21 @@ func TestConcurrentCacheOperations(t *testing.T) {
 	}
 
 	wg.Wait()
+
+	// Invariant: the cache is still live — a probe key set after the racing
+	// writes must be retrievable, and the retention cap kept entries.
+	cache.Set("probe", "probe-value")
+	if got := cache.Get("probe"); got == nil {
+		t.Error("Get(probe) = nil after concurrent access, want the set value")
+	}
+	if got := cache.Len(); got == 0 {
+		t.Error("Len() = 0 after concurrent writes, want retained entries")
+	}
 }
 
-// TestConcurrentCacheSetGet tests concurrent Set and Get on same keys.
+// TestConcurrentCacheSetGet is a race-smoke test for concurrent Set/Get on the
+// same keys, with a post-wait invariant: every shared key written by the
+// racing writers is still retrievable (3 keys, no eviction pressure).
 func TestConcurrentCacheSetGet(t *testing.T) {
 	cache := internal.NewCache[string](100, time.Minute)
 
@@ -144,9 +190,19 @@ func TestConcurrentCacheSetGet(t *testing.T) {
 	}
 
 	wg.Wait()
+
+	// Invariant: the writers' last write to each shared key survived the
+	// interleaved reads.
+	for _, key := range keys {
+		if got := cache.Get(key); got == nil {
+			t.Errorf("Get(%q) = nil after concurrent Set/Get, want a retained value", key)
+		}
+	}
 }
 
-// TestConcurrentCacheClear tests concurrent Clear with Set/Get.
+// TestConcurrentCacheClear is a race-smoke test for concurrent Clear with
+// Set/Get, with a post-wait invariant: retention stays bounded by the distinct
+// writer keys (Clear never corrupts the map) and the cache remains usable.
 func TestConcurrentCacheClear(t *testing.T) {
 	cache := internal.NewCache[string](100, time.Minute)
 
@@ -189,6 +245,17 @@ func TestConcurrentCacheClear(t *testing.T) {
 	}
 
 	wg.Wait()
+
+	// Invariant: writers race the clearers, so whether a writer's Set landed
+	// after the LAST Clear is scheduling-dependent — the deterministic bound
+	// is the distinct writer-key count, not zero.
+	if got := cache.Len(); got > numGoroutines/3 {
+		t.Errorf("Len() = %d, want <= %d (distinct writer keys)", got, numGoroutines/3)
+	}
+	cache.Set("post-clear-probe", "v")
+	if got := cache.Get("post-clear-probe"); got == nil {
+		t.Error("Get(post-clear-probe) = nil after concurrent Clear, want the set value")
+	}
 }
 
 // TestConcurrentAuditCollector tests concurrent audit logging.
@@ -287,7 +354,10 @@ func TestConcurrentAuditCollectorClear(t *testing.T) {
 	}
 }
 
-// TestConcurrentProcessorStatistics tests concurrent statistics access.
+// TestConcurrentProcessorStatistics is a race-smoke test for concurrent
+// statistics access, with a mid-test invariant: after the extraction readers
+// phase completes, GetStatistics reports exactly the completed extraction
+// count (cache hits included).
 func TestConcurrentProcessorStatistics(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MaxCacheEntries = 100
@@ -330,6 +400,13 @@ func TestConcurrentProcessorStatistics(t *testing.T) {
 	}
 
 	wg.Wait()
+
+	// Invariant: after the racing extracts and stat reads settle, every
+	// completed extraction is counted.
+	expected := int64(numGoroutines/2) * int64(numOperations)
+	if stats := processor.GetStatistics(); stats.TotalProcessed != expected {
+		t.Errorf("TotalProcessed = %d, want %d", stats.TotalProcessed, expected)
+	}
 
 	// Reset statistics concurrently
 	for i := 0; i < numGoroutines; i++ {
@@ -465,7 +542,9 @@ func TestConcurrentProcessorClose(t *testing.T) {
 	}
 }
 
-// TestConcurrentPoolAccess tests concurrent sync.Pool usage.
+// TestConcurrentPoolAccess is a race-smoke test for concurrent sync.Pool
+// usage, with a post-wait invariant: a sequential Get/Put roundtrip on each
+// pool still succeeds after the hammering (the pools were not corrupted).
 func TestConcurrentPoolAccess(t *testing.T) {
 	numGoroutines := 100
 	numOperations := 500
@@ -501,6 +580,24 @@ func TestConcurrentPoolAccess(t *testing.T) {
 	}
 
 	wg.Wait()
+
+	// Invariant: both pools still hand out usable buffers.
+	bp := internal.GetByteBuf()
+	if bp == nil {
+		t.Error("GetByteBuf() = nil after concurrent access")
+	} else {
+		*bp = append((*bp)[:0], "roundtrip"...)
+		if string(*bp) != "roundtrip" {
+			t.Errorf("byte buffer roundtrip = %q, want %q", string(*bp), "roundtrip")
+		}
+		internal.PutByteBuf(bp)
+	}
+	stack := internal.GetNodeSlice()
+	if stack == nil {
+		t.Error("GetNodeSlice() = nil after concurrent access")
+	} else {
+		internal.PutNodeSlice(stack)
+	}
 }
 
 // TestConcurrentLinkExtraction tests concurrent link extraction.
@@ -1437,32 +1534,6 @@ func TestWithTimeoutGoroutineCleanup(t *testing.T) {
 			}
 		}
 	})
-}
-
-// TestProcessorDoubleClose tests that double Close() calls are safe.
-func TestProcessorDoubleClose(t *testing.T) {
-	processor, err := New()
-	if err != nil {
-		t.Fatalf("Failed to create processor: %v", err)
-	}
-
-	// First close
-	err = processor.Close()
-	if err != nil {
-		t.Errorf("First close failed: %v", err)
-	}
-
-	// Second close should be safe
-	err = processor.Close()
-	if err != nil {
-		t.Errorf("Second close failed: %v", err)
-	}
-
-	// Third close should also be safe
-	err = processor.Close()
-	if err != nil {
-		t.Errorf("Third close failed: %v", err)
-	}
 }
 
 // TestConcurrentCloseAndExtract tests safety of concurrent Close() and Extract() calls.

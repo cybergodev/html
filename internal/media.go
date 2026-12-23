@@ -61,8 +61,8 @@ var (
 	// so a match can only start at a '.' byte — the HasMediaReference scan jumps dot-to-dot instead of visiting every byte.
 	mediaExtSignatures []string
 
-	// mediaEmbedScanClass maps each byte to a dense bucket id (1+) for the embed-host signature buckets that begin with it, or 0 when no embed signature starts with that byte; mediaEmbedScanBuckets[id-1] is the bucket assigned class id. The embed scan in HasMediaReference consults this one-byte table per input byte (dual-case registered, so no per-byte case-fold branch).
-	mediaEmbedScanClass   [256]uint8
+	// mediaEmbedScanClass maps each byte to a dense bucket id (1+) for the embed-host signature buckets that begin with it, or 0 when no embed signature starts with that byte; mediaEmbedScanBuckets[id-1] is the bucket assigned class id. The embed scan in HasMediaReference consults this class table per input byte (dual-case registered, so no per-byte case-fold branch). uint16 like every densifyFirstByteIndex table: every bucket stays representable.
+	mediaEmbedScanClass   [256]uint16
 	mediaEmbedScanBuckets [][]string
 
 	// mediaEmbedGateCom reports whether every embed signature contains ".com/",
@@ -90,7 +90,7 @@ func init() {
 	mediaExtSignatures = slices.Compact(mediaExtSignatures)
 
 	// Embed signatures are indexed under BOTH ASCII cases of their first byte (e.g.
-	// under both 'y' and 'Y'), so the scan looks up its bucket directly without a per-byte case-fold branch; the match itself (asciiFoldHasPrefix) is still case-insensitive over the whole signature.
+	// under both 'y' and 'Y'), so the scan looks up its bucket directly without a per-byte case-fold branch; the match itself (AsciiFoldHasPrefix) is still case-insensitive over the whole signature.
 	var embedIndexed [256][]string
 	for _, pattern := range embedPatterns {
 		if pattern == "" {
@@ -254,11 +254,11 @@ func HasMediaReference(content string) bool {
 		}
 		i += j
 		for _, sig := range mediaExtSignatures {
-			if asciiFoldHasPrefix(content[i:], sig) {
+			if AsciiFoldHasPrefix(content[i:], sig) {
 				return true
 			}
 		}
-		if !foundEmbedHost && asciiFoldHasPrefix(content[i:], embedHostGateSig) {
+		if !foundEmbedHost && AsciiFoldHasPrefix(content[i:], embedHostGateSig) {
 			foundEmbedHost = true
 		}
 		i++
@@ -273,7 +273,7 @@ func HasMediaReference(content string) bool {
 	for i := range len(content) {
 		if class := mediaEmbedScanClass[content[i]]; class != 0 {
 			for _, sig := range mediaEmbedScanBuckets[class-1] {
-				if asciiFoldHasPrefix(content[i:], sig) {
+				if AsciiFoldHasPrefix(content[i:], sig) {
 					return true
 				}
 			}
@@ -282,9 +282,8 @@ func HasMediaReference(content string) bool {
 	return false
 }
 
-// asciiFoldHasPrefix reports whether s begins with prefix, ignoring ASCII case.
-// prefix is assumed lowercase (the media signature entries are, by construction).
-func asciiFoldHasPrefix(s, prefix string) bool {
+// AsciiFoldHasPrefix reports whether s begins with prefix, comparing ASCII bytes case-insensitively on BOTH sides so a prefix that is not pre-lowercased (e.g. a filesystem path) folds correctly. Non-ASCII bytes compare exactly, so no rune is split. The single spelling shared by the media scanner, the sanitizer's scheme policy, and the root package's path containment check.
+func AsciiFoldHasPrefix(s, prefix string) bool {
 	if len(s) < len(prefix) {
 		return false
 	}
@@ -293,7 +292,11 @@ func asciiFoldHasPrefix(s, prefix string) bool {
 		if c >= 'A' && c <= 'Z' {
 			c += 32
 		}
-		if c != prefix[i] {
+		p := prefix[i]
+		if p >= 'A' && p <= 'Z' {
+			p += 32
+		}
+		if c != p {
 			return false
 		}
 	}
@@ -386,14 +389,14 @@ func nextHTTPCandidate(s string, from int) (int, bool) {
 // then a greedy one-byte-at-a-time backoff to the rightmost '.' + extension that fits.
 func matchMediaURLAt(s string, p int, exts *[256][]string) string {
 	n := len(s)
-	if !asciiFoldHasPrefix(s[p:], "http") {
+	if !AsciiFoldHasPrefix(s[p:], "http") {
 		return ""
 	}
 	q := p + 4
 	if q < n && (s[q] == 's' || s[q] == 'S') {
 		q++
 	}
-	if !asciiFoldHasPrefix(s[q:], "://") {
+	if !AsciiFoldHasPrefix(s[q:], "://") {
 		return ""
 	}
 	q += 3
@@ -421,7 +424,7 @@ func matchMediaURLAt(s string, p int, exts *[256][]string) string {
 		}
 		for _, ext := range exts[s[e+1]] {
 			end := e + 1 + len(ext)
-			if end <= n && asciiFoldHasPrefix(s[e+1:end], ext) {
+			if end <= n && AsciiFoldHasPrefix(s[e+1:end], ext) {
 				return s[p:end]
 			}
 		}

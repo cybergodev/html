@@ -280,6 +280,7 @@ func (p *Processor) buildFormatProcessor(imageFormat, linkFormat string) *Proces
 		stats:       p.stats,
 		imageFormat: normalizeInlineFormat(imageFormat),
 		linkFormat:  normalizeInlineFormat(linkFormat),
+		tableFormat: p.tableFormat, // TableFormat is not overridden by the transient
 	}
 }
 

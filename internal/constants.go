@@ -19,9 +19,17 @@ const (
 	rolePrimaryContentScore = 500
 	roleChromeScore         = -400
 
-	minParagraphsForBonus       = 3
-	manyParagraphsMultiplier    = 150
-	fewParagraphsMultiplier     = 80
+	minParagraphsForBonus    = 3
+	manyParagraphsMultiplier = 150
+	fewParagraphsMultiplier  = 80
+	// maxCountedParagraphs caps the paragraph-count bonus: an additive per-paragraph reward
+	// is otherwise a selection-hijack primitive — ~4 bytes of input buy one auto-closed <p>,
+	// so a 50MB hostile document can carry millions of them and drive the bonus past 10⁹,
+	// letting a hollow wrapper outscore any real article (a 30-paragraph article earns ~4.5K
+	// from the same term). Text-bearing paragraphs beyond this cap still earn their text
+	// bonuses; only the unbounded magnitude is bounded. Real articles almost never exceed it
+	// (long-form pages run 60-150 <p>s).
+	maxCountedParagraphs        = 100
 	headingMultiplier           = 100
 	veryLongTextThreshold       = 500
 	longTextThreshold           = 200

@@ -6,23 +6,32 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/cybergodev/html"
 )
 
 // FuzzExtract tests that Extract handles arbitrary input without panicking.
+// It carries the seeds of the former FuzzEncodingDetection target (merged
+// here: same property — arbitrary byte sequences through charset detection
+// must never panic or surface ErrInternalPanic).
 func FuzzExtract(f *testing.F) {
 	// Seed corpus with valid and edge-case inputs
 	seeds := []string{
 		`<html><body><p>Valid HTML</p></body></html>`,
+		`<html><body>Simple content</body></html>`,
 		"",
 		"<>",
 		"<html><body>",
 		"<div>Unclosed",
 		"<script>alert(1)</script>",
-		strings.Repeat("x", 1024*1024),   // 1MB of data
-		"\x00\x01\x02\x03",               // Binary data
-		string([]byte{0xFF, 0xFE, 0xFD}), // Invalid UTF-8
+		`<meta charset="utf-8"><body>Test</body>`,
+		`<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">`,
+		string([]byte{0xEF, 0xBB, 0xBF, '<', 'h', 't', 'm', 'l', '>'}), // UTF-8 BOM
+		string([]byte{0xFF, 0xFE, '<', 0, 'h', 0}),                     // UTF-16 LE BOM
+		strings.Repeat("x", 1024*1024),                                 // 1MB of data
+		"\x00\x01\x02\x03",                                             // Binary data
+		string([]byte{0xFF, 0xFE, 0xFD}),                               // Invalid UTF-8
 	}
 
 	for _, seed := range seeds {
@@ -49,36 +58,6 @@ func FuzzExtract(f *testing.F) {
 		// If no error, result should be valid
 		if err == nil && result == nil {
 			t.Error("Nil result with no error")
-		}
-	})
-}
-
-// FuzzEncodingDetection tests encoding detection robustness.
-func FuzzEncodingDetection(f *testing.F) {
-	f.Add([]byte(nil)) // empty input: the detection entry guard
-	seeds := [][]byte{
-		[]byte(`<meta charset="utf-8"><body>Test</body>`),
-		[]byte(`<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">`),
-		{0xEF, 0xBB, 0xBF, '<', 'h', 't', 'm', 'l', '>'}, // UTF-8 BOM
-		{0xFF, 0xFE, '<', 0, 'h', 0},                     // UTF-16 LE BOM
-		[]byte(`<html><body>Simple content</body></html>`),
-	}
-
-	for _, seed := range seeds {
-		f.Add(seed)
-	}
-
-	f.Fuzz(func(t *testing.T, input []byte) {
-		p, err := html.New()
-		if err != nil {
-			t.Fatalf("Failed to create processor: %v", err)
-		}
-		defer func() { _ = p.Close() }()
-
-		// Should handle any byte sequence without panic; a recovered internal
-		// panic (ErrInternalPanic) fails the target like an escaping one would.
-		if _, err := p.Extract(input); errors.Is(err, html.ErrInternalPanic) {
-			t.Fatalf("internal panic recovered: %v", err)
 		}
 	})
 }
@@ -113,9 +92,15 @@ func FuzzTableParsing(f *testing.F) {
 			t.Fatalf("internal panic recovered: %v", err)
 		}
 
-		// Result text should not contain unescaped HTML tags if table was processed
-		if result != nil && strings.Contains(result.Text, "<table>") {
-			t.Errorf("Markdown output contains HTML tags")
+		// The output must stay valid UTF-8 for arbitrary (non-UTF-8) input.
+		// Note: the former assertion "markdown output contains no <table> literal" was
+		// unsatisfiable and removed: visible text can legitimately be "<table>" (e.g. the
+		// body text &lt;table&gt; — any HTML-table tutorial page), and a NUL between the
+		// brackets (<\x00table>) reaches the same text via the HTML5-specified in-body NUL
+		// drop. An end-to-end harness cannot distinguish renderer-generated HTML from
+		// document text; renderer structure is pinned by renderer_test.go instead.
+		if result != nil && !utf8.ValidString(result.Text) {
+			t.Errorf("markdown output is not valid UTF-8")
 		}
 	})
 }

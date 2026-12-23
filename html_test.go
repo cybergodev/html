@@ -8,9 +8,8 @@ package html_test
 // - Effective regression testing
 
 import (
-	"fmt"
+	"errors"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -21,13 +20,8 @@ import (
 // PROCESSOR LIFECYCLE AND CONFIGURATION TESTS
 // ============================================================================
 
-// TestSecurePoolClearWiring verifies that Config.SecurePoolClear reaches the
-// process-global pool flag with upgrade-only semantics: a Processor built with
-// the field enabled turns secure clearing on, a later DefaultConfig Processor
-// can no longer downgrade it (package-level calls build pooled processors from
-// SecurePoolClear=false and must not silently disable a raised posture), and
-// HighSecurityConfig enables it. Runs sequentially (no t.Parallel): the flag
-// is package-global and parallel New calls would race the assertions.
+// TestBasicExtraction covers basic Extract smoke behavior: plain content,
+// empty input, and whitespace-only input all yield the expected Text.
 func TestBasicExtraction(t *testing.T) {
 	t.Parallel()
 
@@ -95,14 +89,22 @@ func TestInputValidation(t *testing.T) {
 		}
 		defer func() { _ = p.Close() }()
 
-		validHTML := strings.Repeat("<div>a</div>", 100)
-		if _, err := p.Extract([]byte(validHTML)); err != nil {
-			t.Errorf("should accept input at MaxInputSize boundary, got: %v", err)
+		// Both fixtures are sized against the cap itself, so each side of the
+		// boundary is pinned exactly: len == MaxInputSize is accepted, one byte
+		// more is rejected as ErrInputTooLarge.
+		const head = "<html><body><p>"
+		const tail = "</p></body></html>"
+		exact := []byte(head + strings.Repeat("a", cfg.MaxInputSize-len(head)-len(tail)) + tail)
+		if len(exact) != cfg.MaxInputSize {
+			t.Fatalf("fixture is %d bytes, want exactly %d", len(exact), cfg.MaxInputSize)
+		}
+		if _, err := p.Extract(exact); err != nil {
+			t.Errorf("input of exactly MaxInputSize bytes should be accepted, got: %v", err)
 		}
 
-		oversizedHTML := strings.Repeat("<div>a</div>", 1000)
-		if _, err := p.Extract([]byte(oversizedHTML)); err == nil {
-			t.Error("expected error for oversize input")
+		oversize := []byte(head + strings.Repeat("a", cfg.MaxInputSize-len(head)-len(tail)+1) + tail)
+		if _, err := p.Extract(oversize); !errors.Is(err, html.ErrInputTooLarge) {
+			t.Errorf("input of MaxInputSize+1 bytes: err = %v, want ErrInputTooLarge", err)
 		}
 	})
 
@@ -139,38 +141,6 @@ func TestInputValidation(t *testing.T) {
 					t.Error("expected content at depth under the limit")
 				}
 			})
-		}
-	})
-
-	t.Run("processing timeout", func(t *testing.T) {
-		if testing.Short() {
-			t.Skip("Skipping timeout test in short mode")
-		}
-
-		// A timeout assertion is only deterministic when the document provably
-		// outlasts the budget. withTimeout races the worker goroutine against
-		// the deadline timer; a tiny document (the old 500-div/1ns pair) can
-		// finish before the timer is serviced, so the result sometimes won the
-		// race and the test flaked under load. A ~3MB document (50k paragraphs)
-		// takes well over the 10ms budget on any machine, so the deadline fires
-		// first and the result is normalized to ErrProcessingTimeout. The same
-		// discipline backs TestProcessingDeadlineInterruptsMidPipeline in
-		// extract_test.go and TestWithTimeoutGoroutineCleanup in
-		// concurrent_test.go.
-		var sb strings.Builder
-		for i := 0; i < 50000; i++ {
-			sb.WriteString("<p>This is a test paragraph with some content to make it larger.</p>")
-		}
-		largeHTML := []byte("<html><body>" + sb.String() + "</body></html>")
-
-		cfg := html.DefaultConfig()
-		cfg.ProcessingTimeout = 10 * time.Millisecond
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-
-		_, err := p.Extract(largeHTML)
-		if err != html.ErrProcessingTimeout {
-			t.Errorf("Expected ErrProcessingTimeout, got: %v", err)
 		}
 	})
 
@@ -282,7 +252,6 @@ func TestContentExtraction(t *testing.T) {
 	})
 }
 
-// ============================================================================
 // ============================================================================
 // PARAGRAPH SPACING TESTS
 // ============================================================================
@@ -462,22 +431,28 @@ func TestEdgeCases(t *testing.T) {
 			},
 		},
 		{
-			name:    "self-closing tags",
-			html:    `<html><body><br/><hr/><p>Content</p></body></html>`,
-			wantErr: false,
+			name: "self-closing tags",
+			html: `<html><body><br/><hr/><p>Content</p></body></html>`,
 			check: func(t *testing.T, r *html.Result, err error) {
 				if err != nil {
 					t.Fatalf("Unexpected error: %v", err)
 				}
+				if !strings.Contains(r.Text, "Content") {
+					t.Error("Text should contain 'Content' after self-closing tags")
+				}
 			},
 		},
 		{
-			name:    "CDATA sections",
-			html:    `<html><body><![CDATA[Some data]]><p>Content</p></body></html>`,
-			wantErr: false,
+			name: "CDATA sections",
+			html: `<html><body><![CDATA[Some data]]><p>Content</p></body></html>`,
 			check: func(t *testing.T, r *html.Result, err error) {
 				if err != nil {
 					t.Fatalf("Unexpected error: %v", err)
+				}
+				// The CDATA block must not break parsing: the paragraph after
+				// it is still extracted.
+				if !strings.Contains(r.Text, "Content") {
+					t.Error("Text should contain 'Content' after the CDATA section")
 				}
 			},
 		},
@@ -495,28 +470,26 @@ func TestEdgeCases(t *testing.T) {
 			},
 		},
 		{
-			name:    "doctype only",
-			html:    `<!DOCTYPE html>`,
-			wantErr: false,
+			name: "doctype only",
+			html: `<!DOCTYPE html>`,
 			check: func(t *testing.T, r *html.Result, err error) {
 				if err != nil {
 					t.Fatalf("Unexpected error: %v", err)
 				}
-				if r == nil {
-					t.Error("result should not be nil")
+				if r.Text != "" {
+					t.Errorf("doctype-only document should have empty Text, got %q", r.Text)
 				}
 			},
 		},
 		{
-			name:    "comment only",
-			html:    `<!-- comment only -->`,
-			wantErr: false,
+			name: "comment only",
+			html: `<!-- comment only -->`,
 			check: func(t *testing.T, r *html.Result, err error) {
 				if err != nil {
 					t.Fatalf("Unexpected error: %v", err)
 				}
-				if r == nil {
-					t.Error("result should not be nil")
+				if r.Text != "" || strings.Contains(r.Text, "comment only") {
+					t.Errorf("comment-only document should have empty Text, got %q", r.Text)
 				}
 			},
 		},
@@ -890,10 +863,16 @@ func TestFormatMatrixPlaceholdersAndResults(t *testing.T) {
 		wantLnks int
 	}{
 		{
+			// Absorbs links_test.go's former TestImageFormatting "no inline
+			// format" row: with the none formats, no [IMAGE:/[LINK: tokens may
+			// reach Text while the resources are still collected into the
+			// structured arrays.
 			name:     "both none: no tokens, resources kept",
 			imgFmt:   "none",
 			lnkFmt:   "none",
 			preserve: true,
+			wantText: []string{"link text"},
+			denyText: []string{"[IMAGE:", "[LINK:", "[/LINK]"},
 			wantImgs: 1,
 			wantLnks: 2,
 		},
@@ -1064,15 +1043,6 @@ func TestTableDoesNotShiftInlinePlaceholders(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// Config Validation Boundary Values
-// ============================================================================
-
-// TestConfigValidateBoundaryValues drives every Validate-guarded field through
-// its reject regions: zero and negative values for "must be positive" fields,
-// negatives for "cannot be negative" fields, and astronomically large values
-// for the upper-cap branches. A config with any of these must fail New/Validate.
-
 // ---- Extraction-result cache behavior (merged back from cache_test.go) ----
 // Hit/miss statistics, disabled mode, ClearCache/ResetStatistics semantics,
 // multi-point cache-key sampling on large documents, and concurrent
@@ -1176,63 +1146,4 @@ func TestCache(t *testing.T) {
 			t.Errorf("TotalProcessed = %d, want 1", stats.TotalProcessed)
 		}
 	})
-}
-
-func TestConcurrency(t *testing.T) {
-	t.Parallel()
-
-	t.Run("concurrent with cache clearing", func(t *testing.T) {
-		p, _ := html.New()
-		defer func() { _ = p.Close() }()
-
-		const goroutines = 20
-		var wg sync.WaitGroup
-
-		for i := range goroutines {
-			wg.Add(1)
-			go func(id int) {
-				defer wg.Done()
-				htmlContent := fmt.Sprintf(`<html><body><p>Content %d</p></body></html>`, id)
-				_, _ = p.Extract([]byte(htmlContent))
-				if id%5 == 0 {
-					p.ClearCache()
-				}
-			}(i)
-		}
-
-		wg.Wait()
-
-		stats := p.GetStatistics()
-		if stats.TotalProcessed != goroutines {
-			t.Errorf("TotalProcessed = %d, want %d", stats.TotalProcessed, goroutines)
-		}
-	})
-}
-
-// TestCacheKeyGenerationLargeDocuments pins the multi-point sampling of the
-// cache key: unique documents larger than the whole-buffer threshold must not
-// collide into hits, so a small cache sees (near-)all misses.
-func TestCacheKeyGenerationLargeDocuments(t *testing.T) {
-	t.Parallel()
-
-	cfg := html.DefaultConfig()
-	cfg.MaxCacheEntries = 10
-	p, err := html.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = p.Close() }()
-
-	// Generate unique large documents (>64KB to trigger multi-point sampling)
-	for i := range 100 {
-		content := fmt.Sprintf(`<html><body><p id="%d">%s</p></body></html>`,
-			i, strings.Repeat("x", 70000))
-		_, _ = p.Extract([]byte(content))
-	}
-
-	stats := p.GetStatistics()
-	// Cache should have evicted entries (with small cache and unique docs)
-	if stats.CacheMisses < 90 {
-		t.Errorf("Expected high cache misses, got %d", stats.CacheMisses)
-	}
 }

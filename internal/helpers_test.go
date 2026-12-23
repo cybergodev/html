@@ -185,141 +185,77 @@ func TestGetTextContentNil(t *testing.T) {
 	}
 }
 
+// TestCleanText pins the whitespace-compression contract of CleanText over
+// one behavior-grouped table: passthrough rows, trailing-blank rows,
+// compression rows, entity rows, and the NBSP-rewrite rows (the vectorized
+// classification scan's equivalence seams — its rewrite creates NEW
+// adjacent-space pairs the per-line compression pass must still collapse).
+// Rows merged from the former "without regex"/"with regex" subtests (whose
+// names recorded a removed implementation split) and from
+// TestCleanTextClassificationRewrite.
 func TestCleanText(t *testing.T) {
 	t.Parallel()
 
-	t.Run("without regex", func(t *testing.T) {
-		tests := []struct {
-			name  string
-			input string
-			want  string
-		}{
-			{
-				// Entities pass through: the HTML parser already decoded them
-				// once, and re-decoding here would strip a second escape level.
-				name:  "HTML entities passthrough",
-				input: "&lt;html&gt; &amp;",
-				want:  "&lt;html&gt; &amp;",
-			},
-			{
-				name:  "empty",
-				input: "",
-				want:  "",
-			},
-			{
-				name:  "simple text",
-				input: "Hello World",
-				want:  "Hello World",
-			},
-			{
-				name:  "newlines preserved",
-				input: "Line1\nLine2",
-				want:  "Line1\nLine2",
-			},
-			{
-				// Fast-path consistency (from p2_regression_test.go): trailing
-				// blanks are trimmed on both the fast and the regex path, while
-				// leading spaces are indent and preserved by both.
-				name:  "trailing space trimmed",
-				input: "hello ",
-				want:  "hello",
-			},
-			{
-				name:  "trailing tab trimmed",
-				input: "hello\t",
-				want:  "hello",
-			},
-			{
-				name:  "leading spaces kept as indent",
-				input: "  hello",
-				want:  "  hello",
-			},
-		}
+	tests := []struct{ name, in, want string }{
+		// Passthrough: clean text must come back unchanged.
+		{"empty", "", ""},
+		{"simple text", "Hello World", "Hello World"},
+		{"newlines preserved", "Line1\nLine2", "Line1\nLine2"},
+		{"leading spaces kept as indent", "  hello", "  hello"},
+		{"longer leading spaces kept as indent", "    Hello", "    Hello"},
 
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				result := CleanText(tt.input)
-				if result != tt.want {
-					t.Errorf("CleanText() = %q, want %q", result, tt.want)
-				}
-			})
-		}
-	})
+		// Entities pass through: the HTML parser already decoded them once,
+		// and re-decoding here would strip a second escape level.
+		{"html entities passthrough", "&lt;html&gt; &amp;", "&lt;html&gt; &amp;"},
+		{"entity passthrough", "A&amp;B", "A&amp;B"},
+		{"ampersand only", "Tom & Jerry", "Tom & Jerry"},
+		{"entity with newlines", "a &amp;\nb", "a &amp;\nb"},
 
-	t.Run("with regex", func(t *testing.T) {
-		tests := []struct {
-			name  string
-			input string
-			want  string
-		}{
-			{
-				name:  "multiple spaces",
-				input: "Hello    World",
-				want:  "Hello World",
-			},
-			{
-				name:  "tabs and spaces",
-				input: "Hello\t\t\tWorld",
-				want:  "Hello World",
-			},
-			{
-				name:  "mixed whitespace",
-				input: "Hello  \t  \n  World",
-				want:  "Hello\n  World", // Updated: preserve leading indentation
-			},
-			{
-				name:  "leading spaces",
-				input: "    Hello",
-				want:  "    Hello", // Updated: preserve leading indentation for document hierarchy
-			},
-			{
-				name:  "trailing spaces",
-				input: "Hello    ",
-				want:  "Hello",
-			},
-			{
-				name:  "multiple newlines collapsed to one blank line",
-				input: "Line1\n\n\nLine2",
-				want:  "Line1\n\nLine2", // Preserves paragraph spacing with one blank line
-			},
-			{
-				name:  "only whitespace",
-				input: "     ",
-				want:  "",
-			},
-			{
-				name:  "unicode characters",
-				input: "Hello   世界   Test",
-				want:  "Hello 世界 Test",
-			},
-		}
+		// Trailing blanks are trimmed on both the fast and the compression
+		// path, while leading spaces are indent and preserved by both
+		// (fast-path consistency, from p2_regression_test.go).
+		{"trailing space trimmed", "hello ", "hello"},
+		{"trailing tab trimmed", "hello\t", "hello"},
+		{"trailing spaces trimmed", "Hello    ", "Hello"},
+		{"trailing space on sole line", "word  ", "word"},
 
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				result := CleanText(tt.input)
-				if result != tt.want {
-					t.Errorf("CleanText() = %q, want %q", result, tt.want)
-				}
-			})
-		}
-	})
+		// Whitespace compression.
+		{"multiple spaces", "Hello    World", "Hello World"},
+		{"double space no newline", "a  b", "a b"},
+		{"tab no newline", "a\tb", "a b"},
+		{"tabs and spaces", "Hello\t\t\tWorld", "Hello World"},
+		{"mixed whitespace keeps leading indent", "Hello  \t  \n  World", "Hello\n  World"},
+		{"multiple newlines collapsed to one blank line", "Line1\n\n\nLine2", "Line1\n\nLine2"},
+		{"only whitespace", "     ", ""},
+		{"unicode with compression", "Hello   世界   Test", "Hello 世界 Test"},
+		{"special characters preserved", "Test   @#$%   Special", "Test @#$% Special"},
 
-	t.Run("edge cases", func(t *testing.T) {
-		t.Run("very long text", func(t *testing.T) {
-			longText := strings.Repeat("word ", 10000)
-			result := CleanText(longText)
-			if len(result) == 0 {
-				t.Error("CleanText() should handle long text")
+		// NBSP rewrite and its interaction with compression.
+		{"nbsp alone", "a\u00a0b", "a b"},
+		{"nbsp then space becomes a pair", "x\u00a0 y", "x y"},
+		{"space then nbsp becomes a pair", "x \u00a0y", "x y"},
+		{"nbsp across lines", "l1\n\u00a0\nl2", "l1\n\nl2"},
+		{"checkbox glyphs", "a☒b☐c☑d", "a[X]b[ ]c[X]d"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := CleanText(tt.in); got != tt.want {
+				t.Errorf("CleanText(%q) = %q, want %q", tt.in, got, tt.want)
 			}
 		})
+	}
 
-		t.Run("special characters", func(t *testing.T) {
-			input := "Test   @#$%   Special"
-			result := CleanText(input)
-			if !strings.Contains(result, "@#$%") {
-				t.Error("CleanText() should preserve special chars")
-			}
-		})
+	// Long input must survive compression intact: every word and single space
+	// is preserved, only the trailing blank is trimmed.
+	t.Run("very long text", func(t *testing.T) {
+		t.Parallel()
+		longText := strings.Repeat("word ", 10000)
+		want := longText[:len(longText)-1]
+		if got := CleanText(longText); got != want {
+			t.Errorf("CleanText(long text) = %d bytes, want the unchanged %d-byte text (trailing blank trimmed)", len(got), len(want))
+		}
 	})
 }
 
@@ -354,9 +290,6 @@ func TestIsExternalURL(t *testing.T) {
 		})
 	}
 }
-
-// Tests for non-breaking space handling in helper functions
-// These tests verify that &nbsp;, &#160;, and &#xa0; are properly converted to regular spaces
 
 func BenchmarkGetTextContent(b *testing.B) {
 	doc, _ := html.Parse(strings.NewReader(`<html><body><p>Hello World</p><p>More text</p></body></html>`))
@@ -481,6 +414,30 @@ func TestIsValidURL(t *testing.T) {
 		{"relative file named javascript", "javascript", true},
 
 		{"anchor only (not accepted)", "#section", false},
+
+		// Scheme matching is case-insensitive (RFC 3986 §3.1; rows merged from
+		// the former TestIsValidURL_HTTPSchemeCaseInsensitive).
+		{"HTTP scheme upper", "HTTP://example.com", true},
+		{"Https scheme mixed case", "Https://example.com/path", true},
+		{"HTTPS scheme upper", "HTTPS://example.com", true},
+
+		// data: URL rows merged from the former TestIsValidURLDataURIs.
+		{"data URL png plain payload", "data:image/png,Hello", true},
+		{"data URL base64 png", "data:image/png;base64,iVBORw0KGgo=", true},
+		{"data URL html script", "data:text/html,<script>alert(1)</script>", false},
+		{"data URL control char in payload", "data:text/plain,\x01", false},
+		{"data URL html heading", "data:text/html,<h1>Hello</h1>", false},
+		{"data URL svg raw", "data:image/svg+xml,<svg></svg>", false},
+		// Non-whitelisted media types are rejected even when the charset scan
+		// alone would pass — IsValidURL enforces the sanitizer's safeMediaTypes
+		// policy (svg/text execute when rendered).
+		{"data URL percent-encoded svg", "data:image/svg+xml,%3Csvg%20onload%3Dalert(1)%3E", false},
+		{"data URL percent-encoded html", "data:text/html,%3Cscript%3Ealert(1)%3C/script%3E", false},
+		{"data URL text plain not whitelisted", "data:text/plain,Hello", false},
+		{"data URL css not whitelisted", "data:text/css;base64,Ym9keXt9", false},
+		{"data URL missing media type", "data:,Hello", false},
+		{"data URL missing media type base64", "data:;base64,SGVsbG8=", false},
+		{"data URL malformed no comma", "data:image/png;base64SGVsbG8=", false},
 	}
 
 	for _, tt := range tests {
@@ -493,47 +450,8 @@ func TestIsValidURL(t *testing.T) {
 	}
 }
 
-func TestIsValidURLDataURIs(t *testing.T) {
-	t.Parallel()
-
-	t.Run("valid data URIs", func(t *testing.T) {
-		validDataURIs := []string{
-			"data:image/png,Hello",
-			"data:image/png;base64,iVBORw0KGgo=",
-		}
-
-		for _, uri := range validDataURIs {
-			if !IsValidURL(uri) {
-				t.Errorf("IsValidURL(%q) should be true", uri)
-			}
-		}
-	})
-
-	t.Run("invalid data URIs", func(t *testing.T) {
-		invalidDataURIs := []string{
-			"data:text/html,<script>alert(1)</script>", // contains < and >
-			"data:text/plain,\x01",                     // control character
-			"data:text/html,<h1>Hello</h1>",            // contains < and >
-			"data:image/svg+xml,<svg></svg>",           // contains < and >
-			// Non-whitelisted media types are rejected even when the charset
-			// scan alone would pass — IsValidURL enforces the sanitizer's
-			// safeMediaTypes policy (svg/text execute when rendered).
-			"data:image/svg+xml,%3Csvg%20onload%3Dalert(1)%3E", // percent-encoded SVG, no raw <>"'
-			"data:text/html,%3Cscript%3Ealert(1)%3C/script%3E", // percent-encoded HTML
-			"data:text/plain,Hello",                            // not in safeMediaTypes
-			"data:text/css;base64,Ym9keXt9",                    // not in safeMediaTypes
-			"data:,Hello",                                      // missing media type
-			"data:;base64,SGVsbG8=",                            // missing media type
-			"data:image/png;base64SGVsbG8=",                    // no comma — malformed
-		}
-
-		for _, uri := range invalidDataURIs {
-			if IsValidURL(uri) {
-				t.Errorf("IsValidURL(%q) should be false", uri)
-			}
-		}
-	})
-}
+// TestIsValidURLDataURIs was removed: its rows were merged into
+// TestIsValidURL's table.
 
 func BenchmarkIsValidURL(b *testing.B) {
 	tests := []struct {
@@ -671,52 +589,11 @@ func TestNormalizeText(t *testing.T) {
 	}
 }
 
-// TestIsValidURL_HTTPSchemeCaseInsensitive verifies IsValidURL accepts
-// uppercase/mixed-case http(s) schemes (RFC 3986 §3.1).
-func TestIsValidURL_HTTPSchemeCaseInsensitive(t *testing.T) {
-	t.Parallel()
-	valid := []string{
-		"http://example.com",
-		"HTTP://example.com",
-		"Https://example.com/path",
-		"HTTPS://example.com",
-	}
-	for _, u := range valid {
-		if !IsValidURL(u) {
-			t.Errorf("IsValidURL(%q) = false, want true (scheme is case-insensitive)", u)
-		}
-	}
-}
-
-// TestCleanTextClassificationRewrite pins the equivalence seams of the
-// vectorized classification scan: each flag's trigger shapes and, critically,
-// the NBSP→space rewrite creating a NEW adjacent-space pair that the per-line
-// compression pass must still collapse (anyCompressible re-evaluation).
-func TestCleanTextClassificationRewrite(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct{ name, in, want string }{
-		{"nbsp alone", "a\u00a0b", "a b"},
-		{"nbsp then space becomes a pair", "x\u00a0 y", "x y"},
-		{"space then nbsp becomes a pair", "x\u00a0 y", "x y"},
-		{"nbsp across lines", "l1\n\u00a0\nl2", "l1\n\nl2"},
-		{"ampersand only", "Tom & Jerry", "Tom & Jerry"},
-		{"entity with newlines", "a &amp;\nb", "a &amp;\nb"},
-		{"checkbox glyphs", "a☒b☐c☑d", "a[X]b[ ]c[X]d"},
-		{"trailing space on sole line", "word  ", "word"},
-		{"double space no newline", "a  b", "a b"},
-		{"tab no newline", "a\tb", "a b"},
-		{"entity passthrough", "A&amp;B", "A&amp;B"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			if got := CleanText(tt.in); got != tt.want {
-				t.Errorf("CleanText(%q) = %q, want %q", tt.in, got, tt.want)
-			}
-		})
-	}
-}
+// TestIsValidURL_HTTPSchemeCaseInsensitive and
+// TestCleanTextClassificationRewrite were removed: their rows were merged
+// into TestIsValidURL and TestCleanText respectively (the second "space then
+// nbsp" row of the rewrite test also had a copy-pasted "nbsp then space"
+// input; the merged row uses the intended "x \u00a0y" spelling).
 func TestGetTextContentSkipsScriptStyle(t *testing.T) {
 	t.Parallel()
 
@@ -808,11 +685,11 @@ func TestHeadingMarker(t *testing.T) {
 func TestBlockListPrefixDispatch(t *testing.T) {
 	t.Parallel()
 
-	if got := blockListPrefix(nil); got != "" {
+	if got := blockListPrefix(nil, nil); got != "" {
 		t.Errorf("blockListPrefix(nil) = %q, want %q", got, "")
 	}
 	text := &html.Node{Type: html.TextNode, Data: "li"}
-	if got := blockListPrefix(text); got != "" {
+	if got := blockListPrefix(text, nil); got != "" {
 		t.Errorf("blockListPrefix(text node) = %q, want %q", got, "")
 	}
 
@@ -859,7 +736,7 @@ func TestBlockListPrefixDispatch(t *testing.T) {
 		if node == nil {
 			t.Fatalf("no element with class %q", tt.class)
 		}
-		if got := blockListPrefix(node); got != tt.want {
+		if got := blockListPrefix(node, nil); got != tt.want {
 			t.Errorf("blockListPrefix(%s) = %q, want %q", tt.class, got, tt.want)
 		}
 	}
@@ -1355,8 +1232,8 @@ func TestHTMLEntityByteRepresentation(t *testing.T) {
 	}
 }
 
-// TestExtractTextWithStructureHTMLEntities tests the extractTextWithStructureOptimized
-// function for HTML entity conversion.
+// TestExtractTextWithStructureHTMLEntities tests entity conversion through
+// the ExtractTextWithStructureAndImages extraction pass.
 func TestExtractTextWithStructureHTMLEntities(t *testing.T) {
 	t.Parallel()
 
@@ -1526,10 +1403,10 @@ func TestHelpersDirectGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("listItemPrefix guards", func(t *testing.T) {
+	t.Run("listItemPrefixCached guards", func(t *testing.T) {
 		t.Parallel()
-		if got := listItemPrefix(nil); got != "" {
-			t.Errorf("listItemPrefix(nil) = %q, want empty", got)
+		if got := listItemPrefixCached(nil, nil); got != "" {
+			t.Errorf("listItemPrefixCached(nil, nil) = %q, want empty", got)
 		}
 		// An <li> with no list ancestor must produce no marker rather than
 		// indexing out of range.
@@ -1540,8 +1417,8 @@ func TestHelpersDirectGuards(t *testing.T) {
 				li = n
 			}
 		})
-		if got := listItemPrefix(li); got != "" {
-			t.Errorf("listItemPrefix(orphan li) = %q, want empty", got)
+		if got := listItemPrefixCached(li, nil); got != "" {
+			t.Errorf("listItemPrefixCached(orphan li, nil) = %q, want empty", got)
 		}
 	})
 

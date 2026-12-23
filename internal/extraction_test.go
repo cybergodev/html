@@ -62,6 +62,18 @@ func TestExtractTextWithStructure(t *testing.T) {
 			html: `<p>   </p>`,
 			want: "",
 		},
+		// Rows folded in from the former TestExtractTextWithStructureDepth,
+		// whose Contains-only checks could not pin the exact output shape.
+		{
+			name: "nested inline spans stay inline",
+			html: `<div><span><span><span>Deep</span></span></span></div>`,
+			want: "Deep",
+		},
+		{
+			name: "mixed block and inline separates paragraphs",
+			html: `<div><p><span>Text1</span></p><p><span>Text2</span></p></div>`,
+			want: "Text1\n\nText2",
+		},
 	}
 
 	for _, tt := range tests {
@@ -236,16 +248,9 @@ func TestExtractTextWithStructureAndImages(t *testing.T) {
 	}
 }
 
-func TestExtractTextWithStructureAndImagesNil(t *testing.T) {
-	t.Parallel()
-
-	tb := table.NewTrackedBuilder()
-	ExtractTextWithStructureAndImages(context.Background(), nil, tb, nil, nil, "markdown")
-
-	if tb.Len() != 0 {
-		t.Error("ExtractTextWithStructureAndImages(nil) should not write anything")
-	}
-}
+// TestExtractTextWithStructureAndImagesNil was removed: its nil-node no-op
+// assertion is pinned by TestExtractionDirectGuards "nil node and nil counter
+// guards", which additionally covers the nil-counter caption path.
 
 func TestExtractTable(t *testing.T) {
 	t.Parallel()
@@ -306,39 +311,9 @@ func TestExtractTable(t *testing.T) {
 	}
 }
 
-func TestExtractTextWithStructureDepth(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name  string
-		html  string
-		check func(string) bool
-	}{
-		{
-			name:  "deeply nested inline elements",
-			html:  `<div><span><span><span>Deep</span></span></span></div>`,
-			check: func(s string) bool { return strings.Contains(s, "Deep") },
-		},
-		{
-			name:  "mixed block and inline",
-			html:  `<div><p><span>Text1</span></p><p><span>Text2</span></p></div>`,
-			check: func(s string) bool { return strings.Contains(s, "Text1") && strings.Contains(s, "Text2") },
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			doc, _ := html.Parse(strings.NewReader(tt.html))
-			tb := table.NewTrackedBuilder()
-			ExtractTextWithStructureAndImages(context.Background(), doc, tb, nil, nil, "markdown")
-			result := tb.String()
-
-			if !tt.check(result) {
-				t.Errorf("ExtractTextWithStructure() = %q, failed check", result)
-			}
-		})
-	}
-}
+// TestExtractTextWithStructureDepth was removed: its two Contains-only rows
+// were folded into TestExtractTextWithStructure as exact-want rows ("nested
+// inline spans stay inline", "mixed block and inline separates paragraphs").
 
 func TestCleanContentNode(t *testing.T) {
 	t.Parallel()
@@ -422,7 +397,9 @@ func BenchmarkExtractTextWithStructure(b *testing.B) {
 	}
 }
 
-// TestExtractTableAsHTML tests HTML table format extraction
+// TestExtractTableAsHTML tests that the "html" format dispatches a table to
+// the renderer layer (attribute carry-through — alignment/width/colspan/
+// rowspan — is pinned by internal/table/renderer_test.go, not here).
 func TestExtractTableAsHTML(t *testing.T) {
 	t.Parallel()
 
@@ -435,26 +412,6 @@ func TestExtractTableAsHTML(t *testing.T) {
 			name: "simple table",
 			html: `<table><tr><th>Header</th></tr><tr><td>Data</td></tr></table>`,
 			want: []string{"<table>", "<th>Header</th>", "<td>Data</td>", "</table>"},
-		},
-		{
-			name: "table with alignment",
-			html: `<table><tr><th align="left">Left</th><th align="center">Center</th><th align="right">Right</th></tr></table>`,
-			want: []string{"text-align:left", "text-align:center", "text-align:right"},
-		},
-		{
-			name: "table with width",
-			html: `<table><tr><th style="width:50%">Header</th></tr></table>`,
-			want: []string{"width:50%"},
-		},
-		{
-			name: "table with colspan",
-			html: `<table><tr><th colspan="2">Merged</th></tr></table>`,
-			want: []string{`colspan="2"`},
-		},
-		{
-			name: "table with rowspan",
-			html: `<table><tr><td rowspan="2">Span</td></tr></table>`,
-			want: []string{`rowspan="2"`},
 		},
 	}
 
@@ -513,35 +470,7 @@ func TestWriteInt(t *testing.T) {
 // TestSECDocumentStructure tests that SEC documents with custom tags
 // are properly formatted with appropriate paragraph spacing.
 func TestSECDocumentStructure(t *testing.T) {
-	// Simplified SEC document structure
-	htmlContent := `<SEC-DOCUMENT>0002022111-26-000002.txt : 20260130
-<SEC-HEADER>0002022111-26-000002.hdr.sgml : 20260130
-<ACCEPTANCE-DATETIME>20260130180232
-ACCESSION NUMBER:		0002022111-26-000002
-CONFORMED SUBMISSION TYPE:	4
-PUBLIC DOCUMENT COUNT:		1
-</SEC-HEADER>
-<DOCUMENT>
-<TYPE>4
-<SEQUENCE>1
-<FILENAME>wk-form4_1769814146.xml
-<DESCRIPTION>FORM 4
-<TEXT>
-<ownershipDocument>
-    <schemaVersion>X0508</schemaVersion>
-    <documentType>4</documentType>
-    <periodOfReport>2026-01-29</periodOfReport>
-    <issuer>
-        <issuerCik>0001463101</issuerCik>
-        <issuerName>Enphase Energy, Inc.</issuerName>
-        <issuerTradingSymbol>ENPH</issuerTradingSymbol>
-    </issuer>
-</ownershipDocument>
-</TEXT>
-</DOCUMENT>
-</SEC-DOCUMENT>`
-
-	doc, err := html.Parse(strings.NewReader(htmlContent))
+	doc, err := html.Parse(strings.NewReader(secDocumentFixture))
 	if err != nil {
 		t.Fatalf("Failed to parse HTML: %v", err)
 	}
@@ -669,36 +598,9 @@ func TestCustomTagFormatting(t *testing.T) {
 
 // BenchmarkSECDocumentExtraction benchmarks extraction of SEC documents.
 func BenchmarkSECDocumentExtraction(b *testing.B) {
-	htmlContent := `<SEC-DOCUMENT>0002022111-26-000002.txt : 20260130
-<SEC-HEADER>0002022111-26-000002.hdr.sgml : 20260130
-<ACCEPTANCE-DATETIME>20260130180232
-ACCESSION NUMBER:		0002022111-26-000002
-CONFORMED SUBMISSION TYPE:	4
-PUBLIC DOCUMENT COUNT:		1
-</SEC-HEADER>
-<DOCUMENT>
-<TYPE>4
-<SEQUENCE>1
-<FILENAME>wk-form4_1769814146.xml
-<DESCRIPTION>FORM 4
-<TEXT>
-<ownershipDocument>
-    <schemaVersion>X0508</schemaVersion>
-    <documentType>4</documentType>
-    <periodOfReport>2026-01-29</periodOfReport>
-    <issuer>
-        <issuerCik>0001463101</issuerCik>
-        <issuerName>Enphase Energy, Inc.</issuerName>
-        <issuerTradingSymbol>ENPH</issuerTradingSymbol>
-    </issuer>
-</ownershipDocument>
-</TEXT>
-</DOCUMENT>
-</SEC-DOCUMENT>`
-
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		doc, err := html.Parse(strings.NewReader(htmlContent))
+		doc, err := html.Parse(strings.NewReader(secDocumentFixture))
 		if err != nil {
 			b.Fatalf("Failed to parse HTML: %v", err)
 		}
@@ -883,11 +785,6 @@ func TestShouldTreatNamespaceTagAsInline(t *testing.T) {
 			}
 		})
 	}
-}
-
-// parseHTML is a helper function to parse HTML string.
-func parseHTML(htmlStr string) (*html.Node, error) {
-	return html.Parse(strings.NewReader(htmlStr))
 }
 
 // TestWhitespacePreservation tests that whitespace is correctly preserved
@@ -1168,6 +1065,15 @@ func TestBlockElementClassification(t *testing.T) {
 		{"h1", "h1", true, true},
 		{"article", "article", true, true},
 		{"section", "section", true, true},
+
+		// Rows merged from scoring_test.go's former TestIsBlockElement.
+		{"h2", "h2", true, true},
+		{"blockquote", "blockquote", true, true},
+		{"ul", "ul", true, true},
+		{"ol", "ol", true, true},
+		{"li", "li", true, false},
+		{"table", "table", true, true},
+		{"hr", "hr", true, false},
 
 		// Elements that should NOT be block (inline elements)
 		{"span", "span", false, false},
@@ -1465,64 +1371,58 @@ func extractTextForPre(t *testing.T, markup string) string {
 	return CleanTextBytes(tb.Bytes())
 }
 
-func TestPrePreservesNewlines(t *testing.T) {
+// TestPreNewlinePreservation merges the former TestPrePreservesNewlines,
+// TestPreCodePreservesNewlines, TestPreInArticleStillPreserved and
+// TestPreNBSPFolded over the shared extractTextForPre helper: a <pre> keeps
+// its line structure everywhere (bare, wrapped in <code>, nested in an
+// <article>), while NBSP inside <pre> still folds to a regular space (a raw
+// U+00A0 in code output would be visually misleading).
+func TestPreNewlinePreservation(t *testing.T) {
 	t.Parallel()
 
-	text := extractTextForPre(t, `<div><pre>line one
-line two
-line three</pre></div>`)
-
-	if !strings.Contains(text, "line one\nline two\nline three") {
-		t.Errorf("<pre> newlines were folded into spaces:\n%s", text)
+	tests := []struct {
+		name           string
+		markup         string
+		wantSubstrings []string
+	}{
+		{
+			name:           "pre preserves newlines",
+			markup:         "<div><pre>line one\nline two\nline three</pre></div>",
+			wantSubstrings: []string{"line one\nline two\nline three"},
+		},
+		{
+			// The tab is collapsed to a space by CleanTextBytes, which folds tabs
+			// to single spaces on every line (a document-wide whitespace policy,
+			// not a <pre> regression) — so assert the line structure, not the
+			// exact indentation byte.
+			name:           "pre code preserves newlines",
+			markup:         "<div><pre><code>func main() {\n\tfmt.Println(\"hi\")\n}</code></pre></div>",
+			wantSubstrings: []string{"func main() {\n", `fmt.Println("hi")`, "}"},
+		},
+		{
+			// P0-2 interaction: a <pre> nested inside an <article> is still a
+			// code block, not article furniture.
+			name:           "pre inside article still preserved",
+			markup:         "<article><p>intro</p><pre>a\nb\nc</pre></article>",
+			wantSubstrings: []string{"a\nb\nc"},
+		},
+		{
+			name:           "nbsp folded to a space",
+			markup:         "<div><pre>a\u00a0b</pre></div>",
+			wantSubstrings: []string{"a b"},
+		},
 	}
-}
 
-func TestPreCodePreservesNewlines(t *testing.T) {
-	t.Parallel()
-
-	text := extractTextForPre(t, `<div><pre><code>func main() {
-	fmt.Println("hi")
-}</code></pre></div>`)
-
-	// Newlines must survive as line breaks. The tab is collapsed to a space by
-	// CleanTextBytes, which folds tabs to single spaces on every line (a
-	// document-wide whitespace policy, not a <pre> regression) — so assert the
-	// line structure, not the exact indentation byte.
-	if !strings.Contains(text, "func main() {\n") {
-		t.Errorf("<pre><code> newline after '{' was lost:\n%s", text)
-	}
-	if !strings.Contains(text, "fmt.Println(\"hi\")") {
-		t.Errorf("<pre><code> code line was lost:\n%s", text)
-	}
-	if !strings.Contains(text, "}") {
-		t.Errorf("<pre><code> closing brace was lost:\n%s", text)
-	}
-}
-
-// TestPreInArticleStillPreserved guards the interaction with P0-2: a <pre>
-// nested inside an <article> is still a code block, not article furniture, and
-// keeps its line structure.
-func TestPreInArticleStillPreserved(t *testing.T) {
-	t.Parallel()
-
-	text := extractTextForPre(t, `<article><p>intro</p><pre>a
-b
-c</pre></article>`)
-
-	if !strings.Contains(text, "a\nb\nc") {
-		t.Errorf("<pre> inside <article> lost newlines:\n%s", text)
-	}
-}
-
-// TestPreNBSPFolded guards that NBSP inside <pre> is still folded to a regular
-// space, since a raw U+00A0 in code output would be visually misleading.
-func TestPreNBSPFolded(t *testing.T) {
-	t.Parallel()
-
-	text := extractTextForPre(t, "<div><pre>a b</pre></div>")
-
-	if !strings.Contains(text, "a b") {
-		t.Errorf("NBSP in <pre> was not folded to a space: %q", text)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			text := extractTextForPre(t, tt.markup)
+			for _, want := range tt.wantSubstrings {
+				if !strings.Contains(text, want) {
+					t.Errorf("<pre> output lost %q:\n%s", want, text)
+				}
+			}
+		})
 	}
 }
 
@@ -1739,11 +1639,11 @@ func TestExtractionDirectGuards(t *testing.T) {
 		t.Parallel()
 		tb := GetTrackedBuilder()
 		defer PutTrackedBuilder(tb)
-		extractTextWithStructure(context.Background(), nil, tb, nil, nil, "markdown", nil, 0, false, false)
+		extractTextWithStructure(context.Background(), nil, tb, nil, nil, "markdown", nil, 0, false, false, nil)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		doc := parsed(t, `<body><p>x</p></body>`)
-		extractTextWithStructure(ctx, doc, tb, nil, nil, "markdown", nil, 0, false, false)
+		extractTextWithStructure(ctx, doc, tb, nil, nil, "markdown", nil, 0, false, false, nil)
 		if tb.Len() != 0 {
 			t.Errorf("cancelled walk wrote %q, want nothing", tb.String())
 		}

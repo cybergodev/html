@@ -73,7 +73,8 @@ func main() {
 
 	// ============================================================
 	// 4. ExtractArticle mode (default: true)
-	// ============================================================ When ExtractArticle is true (the default), the library identifies the primary content node (e.g. <article>) and extracts only that subtree.
+	// ============================================================
+	// When ExtractArticle is true (the default), the library identifies the primary content node (e.g. <article>) and extracts only that subtree.
 	// Setting it to false extracts the entire <body>,
 	// which is useful when you need surrounding context (related sections, comments, etc.).
 	// Note: nav, aside, footer, and script are always removed regardless of this setting.

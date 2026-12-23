@@ -149,6 +149,15 @@ func newConfigError(field string, value any, message string) *ConfigError {
 // FileError provides context for file-related errors.
 // Not-found and traversal-guarded paths wrap ErrFileNotFound or ErrInvalidFilePath, and non-regular files (FIFOs, devices, sockets) wrap ErrNotRegularFile,
 // so errors.Is() matches those sentinels; any other file-system error unwraps to the underlying os error (e.g. fs.ErrPermission).
+//
+// SECURITY: the sanitization Error() and MarshalJSON apply (path truncated to the
+// base name, os-error messages rewritten without paths) covers only this type's
+// own presentation surfaces. Unwrapping the chain — errors.Unwrap(err).Error(),
+// structured loggers that print %+v error trees, or errors.As to the underlying
+// *fs.PathError — reaches the raw OS error, whose message contains the full path.
+// That passthrough is deliberate: it is what makes errors.Is(err, fs.ErrPermission)
+// and errors.As work. Applications that render error chains to users or logs should
+// log the FileError itself (Error()/SafePath()), not its unwrapped causes.
 type FileError struct {
 	// Op is the operation that failed (e.g., "ExtractFromFile", "ReadFile").
 	Op string

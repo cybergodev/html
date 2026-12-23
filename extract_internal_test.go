@@ -179,6 +179,140 @@ func TestEscapeMarkdownURLDest(t *testing.T) {
 	}
 }
 
+// TestEscapeMarkdownHTMLCharsPaths pins both branches of escapeMarkdownHTMLChars
+// (extract_format.go): strings without '<' or '>' take the early-return path
+// unchanged — other Markdown specials such as '[' ']' must pass through
+// untouched — while anything carrying the delimiters is backslash-escaped
+// ('<'→'\<', '>'→'\>') so composed Markdown output stays inert to downstream
+// raw-HTML renderers.
+func TestEscapeMarkdownHTMLCharsPaths(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		// Early-return path (no '<' or '>' in the input).
+		{"empty string", "", ""},
+		{"plain ascii", "plain text", "plain text"},
+		{"other specials unchanged", `a [b] (c) | d`, `a [b] (c) | d`},
+		// Escaping path.
+		{"escapes less-than", "a<b", `a\<b`},
+		{"escapes greater-than", "b>c", `b\>c`},
+		{"both delimiters", "1 < 2 > 0", `1 \< 2 \> 0`},
+		// Mixed early-return and escaping in one string.
+		{"mixed with specials", `<img src=x onerror=alert(1)> [link]`, `\<img src=x onerror=alert(1)\> [link]`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := escapeMarkdownHTMLChars(tt.in); got != tt.want {
+				t.Errorf("escapeMarkdownHTMLChars(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestImagePositionLookupBoundaries drives the [IMAGE:n] position-lookup
+// helpers (extract_format.go) across the boundaries the formatting call
+// cannot reach with collector-produced slices: empty input, single images,
+// the direct-hit fast path, gap/out-of-range misses, non-positive and huge
+// positions, and the linear fallback's agreement with the dispatched lookup
+// on a non-ascending (hand-built) slice.
+func TestImagePositionLookupBoundaries(t *testing.T) {
+	t.Parallel()
+
+	img := func(pos int, url string) ImageInfo { return ImageInfo{URL: url, Position: pos} }
+
+	tests := []struct {
+		name    string
+		images  []ImageInfo
+		pos     int
+		wantURL string // "" = expected miss
+	}{
+		{"empty slice misses", nil, 1, ""},
+		{"empty slice misses huge pos", nil, 999999999, ""},
+		{"single image direct hit", []ImageInfo{img(1, "only.png")}, 1, "only.png"},
+		{"single image misses other pos", []ImageInfo{img(1, "only.png")}, 2, ""},
+		// Direct-hit fast path: pos == images[pos-1].Position.
+		{"direct-hit fast path", []ImageInfo{img(1, "a.png"), img(2, "b.png"), img(3, "c.png")}, 2, "b.png"},
+		{"gap position misses", []ImageInfo{img(1, "a.png"), img(2, "b.png"), img(4, "d.png")}, 3, ""},
+		{"position after gap hits", []ImageInfo{img(1, "a.png"), img(2, "b.png"), img(4, "d.png")}, 4, "d.png"},
+		{"pos zero misses", []ImageInfo{img(1, "a.png"), img(2, "b.png")}, 0, ""},
+		{"negative pos misses", []ImageInfo{img(1, "a.png"), img(2, "b.png")}, -7, ""},
+		{"huge pos misses", []ImageInfo{img(1, "a.png"), img(2, "b.png")}, 999999999, ""},
+		{"out-of-range pos on populated slice misses", []ImageInfo{img(1, "a.png")}, 9, ""},
+	}
+
+	// Every implementation must agree on each scenario: the linear fallback,
+	// the ascending binary search, and the dispatcher imageLookupFor chooses
+	// for the slice.
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			wantOK := tt.wantURL != ""
+			lookup := imageLookupFor(tt.images)
+			for label, fn := range map[string]imageLookupFunc{
+				"imageByPosition":          imageByPosition,
+				"imageByPositionAscending": imageByPositionAscending,
+				"imageLookupFor dispatch":  lookup,
+			} {
+				got, ok := fn(tt.images, tt.pos)
+				if ok != wantOK {
+					t.Errorf("%s: pos=%d ok=%v, want %v", label, tt.pos, ok, wantOK)
+					continue
+				}
+				if ok && got.URL != tt.wantURL {
+					t.Errorf("%s: pos=%d URL=%q, want %q", label, tt.pos, got.URL, tt.wantURL)
+				}
+			}
+		})
+	}
+
+	// Non-ascending (hand-built) input: imagesAscending must reject it, so
+	// imageLookupFor routes to the linear fallback — asserted behaviorally by
+	// requiring agreement with imageByPosition on every probe position.
+	t.Run("non-ascending slice routes to linear fallback", func(t *testing.T) {
+		t.Parallel()
+
+		images := []ImageInfo{img(2, "b.png"), img(1, "a.png"), img(2, "b-again.png"), img(5, "e.png")}
+		if imagesAscending(images) {
+			t.Fatal("fixture slice unexpectedly reports ascending")
+		}
+		if !imagesAscending([]ImageInfo{img(1, "a.png"), img(2, "b.png")}) {
+			t.Error("ascending fixture not reported ascending")
+		}
+
+		lookup := imageLookupFor(images)
+		for pos := -1; pos <= len(images)+2; pos++ {
+			want, wantOK := imageByPosition(images, pos)
+			got, ok := lookup(images, pos)
+			if ok != wantOK || got != want {
+				t.Errorf("pos=%d: dispatched lookup = (%+v, %v), want the linear fallback result (%+v, %v)",
+					pos, got, ok, want, wantOK)
+			}
+		}
+		// The huge hostile position the binary search exists for also misses.
+		if got, ok := lookup(images, 999999999); ok {
+			t.Errorf("huge pos returned %+v, want a miss", got)
+		}
+	})
+
+	// The linear scan resolves a duplicated position to its FIRST match.
+	t.Run("duplicate position returns first match on linear path", func(t *testing.T) {
+		t.Parallel()
+
+		images := []ImageInfo{img(2, "first.png"), img(1, "a.png"), img(2, "second.png")}
+		got, ok := imageByPosition(images, 2)
+		if !ok || got.URL != "first.png" {
+			t.Errorf("linear fallback pos=2 = (%+v, %v), want the first match first.png", got, ok)
+		}
+	})
+}
+
 // TestProcessorNilGuardMethods pins the nil-receiver guards of the Processor
 // convenience methods (processor.go): a nil Processor must be a silent no-op /
 // nil return, never a panic.
@@ -622,7 +756,9 @@ func TestMaxTimeoutWatchdogsGuard(t *testing.T) {
 // encoding detection) execute here — either in-line or in the straggler
 // goroutine, both of which record coverage.
 func TestProcessingDeadlineInterruptsMidPipeline(t *testing.T) {
-	// Serial: spawns watchdog straggler goroutines that touch shared counters.
+	// Serial: spawns watchdog straggler goroutines that touch shared counters,
+	// and each run rides a 1ns deadline, so no t.Parallel — the runs are
+	// timing-sensitive.
 	doc := []byte(strings.Repeat("<html><body><p>Deadline fires before this paragraph is processed. </p>", 4000) + "</body></html>")
 
 	newTimed := func() *Processor {
@@ -635,32 +771,23 @@ func TestProcessingDeadlineInterruptsMidPipeline(t *testing.T) {
 		return p
 	}
 
-	t.Run("Extract", func(t *testing.T) {
-		p := newTimed()
-		defer func() { _ = p.Close() }()
-		_, err := p.Extract(doc)
-		if !errors.Is(err, ErrProcessingTimeout) {
-			t.Fatalf("err = %v, want ErrProcessingTimeout", err)
-		}
-	})
+	// The three pipelines differ only in the call under test; a map keeps the
+	// rows name→call (iteration order is intentionally order-free).
+	pipelines := map[string]func(p *Processor) error{
+		"Extract":         func(p *Processor) error { _, err := p.Extract(doc); return err },
+		"ExtractAllLinks": func(p *Processor) error { _, err := p.ExtractAllLinks(doc); return err },
+		"ReadPage":        func(p *Processor) error { _, err := p.ReadPage(doc); return err },
+	}
 
-	t.Run("ExtractAllLinks", func(t *testing.T) {
-		p := newTimed()
-		defer func() { _ = p.Close() }()
-		_, err := p.ExtractAllLinks(doc)
-		if !errors.Is(err, ErrProcessingTimeout) {
-			t.Fatalf("err = %v, want ErrProcessingTimeout", err)
-		}
-	})
-
-	t.Run("ReadPage", func(t *testing.T) {
-		p := newTimed()
-		defer func() { _ = p.Close() }()
-		_, err := p.ReadPage(doc)
-		if !errors.Is(err, ErrProcessingTimeout) {
-			t.Fatalf("err = %v, want ErrProcessingTimeout", err)
-		}
-	})
+	for name, run := range pipelines {
+		t.Run(name, func(t *testing.T) {
+			p := newTimed()
+			defer func() { _ = p.Close() }()
+			if err := run(p); !errors.Is(err, ErrProcessingTimeout) {
+				t.Fatalf("err = %v, want ErrProcessingTimeout", err)
+			}
+		})
+	}
 }
 
 // TestExtractContentCooperativeCancellationStages pins that every cancellation
@@ -807,7 +934,7 @@ func TestExtractionHelperGuards(t *testing.T) {
 			t.Errorf("unknown image format output = %q", got)
 		}
 		links := []LinkInfo{{Position: 1, URL: "https://x.example/", Text: "l"}}
-		if got := p.formatInlineLinks("[LINK:1]l[/LINK]", links, nil, ""); !strings.Contains(got, "l") || strings.Contains(got, "[LINK:1]") {
+		if got := p.formatInlineLinks("[LINK:1]l[/LINK]", links, nil, "", "none"); !strings.Contains(got, "l") || strings.Contains(got, "[LINK:1]") {
 			t.Errorf("unknown link format output = %q", got)
 		}
 	})
@@ -818,7 +945,7 @@ func TestExtractionHelperGuards(t *testing.T) {
 		// Hand-built non-ascending slice: the binary-search precondition is
 		// violated, so every lookup must route through the linear scan.
 		links := []LinkInfo{{Position: 3, URL: "https://x.example/three", Text: "three"}}
-		got := p.formatInlineLinks("[LINK:3]three[/LINK]", links, nil, "markdown")
+		got := p.formatInlineLinks("[LINK:3]three[/LINK]", links, nil, "markdown", "none")
 		if !strings.Contains(got, "https://x.example/three") {
 			t.Errorf("linear fallback lost the link: %q", got)
 		}

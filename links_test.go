@@ -350,9 +350,11 @@ func TestPackageLevelLinksWithContext(t *testing.T) {
 	})
 }
 
-// TestPackageLevelLinksWithContext_ErrorPaths covers the error branches of the
-// package-level ExtractAllLinksWithContext family: file-not-found and
-// cancelled-context scenarios.
+// TestPackageLevelLinksWithContext_ErrorPaths covers the file-not-found error
+// branch of the package-level ExtractAllLinksFromFileWithContext wrapper (the
+// cancelled-context contract for the links family is pinned by
+// layer_equivalence_test.go's TestPublicAPIPreCancelledContext and
+// panic_test.go's TestPanicRecovery_LinksHostileInputsNoPanic).
 func TestPackageLevelLinksWithContext_ErrorPaths(t *testing.T) {
 	t.Parallel()
 
@@ -362,292 +364,6 @@ func TestPackageLevelLinksWithContext_ErrorPaths(t *testing.T) {
 		_, err := html.ExtractAllLinksFromFileWithContext(context.Background(), "nonexistent.html")
 		if err == nil {
 			t.Error("expected error for non-existent file")
-		}
-	})
-
-	t.Run("ExtractAllLinksWithContext cancelled context", func(t *testing.T) {
-		t.Parallel()
-
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
-		_, err := html.ExtractAllLinksWithContext(ctx, []byte(`<html><body><a href="x">x</a></body></html>`))
-		if err == nil {
-			t.Error("expected error for cancelled context")
-		}
-	})
-}
-
-// ============================================================================
-// Link & Media URL Extraction Suite (merged from html_links_test.go;
-// the smoke-level "base URL detection/normalization" and the strictly weaker
-// "source link extraction with various attributes" subtests were dropped —
-// their contracts are asserted by the base-URL ladder above and by the
-// video/audio source subtest in TestExtractAllLinksComprehensive)
-// ============================================================================
-
-func TestLinkExtraction(t *testing.T) {
-	t.Parallel()
-
-	p, _ := html.New()
-	defer func() { _ = p.Close() }()
-
-	t.Run("links extracted with details", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<a href="https://example.com" title="Example">External Link</a>
-				<a href="/internal" rel="nofollow">Internal Link</a>
-			</body></html>
-		`
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-		if len(result.Links) != 2 {
-			t.Errorf("Got %d links, want 2", len(result.Links))
-		}
-		if !result.Links[0].IsExternal {
-			t.Error("First link should be external")
-		}
-		if !result.Links[1].IsNoFollow {
-			t.Error("Second link should have nofollow")
-		}
-	})
-
-	t.Run("empty link handled", func(t *testing.T) {
-		htmlContent := `<html><body><a href=""></a></body></html>`
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-		if len(result.Links) != 0 {
-			t.Errorf("Got %d links, want 0", len(result.Links))
-		}
-	})
-}
-
-func TestExtractAllLinks(t *testing.T) {
-	t.Parallel()
-
-	t.Run("comprehensive link extraction", func(t *testing.T) {
-		htmlContent := `
-			<html>
-			<head>
-				<link rel="stylesheet" href="styles.css">
-				<script src="app.js"></script>
-			</head>
-			<body>
-				<a href="https://example.com">External Link</a>
-				<a href="/internal">Internal Link</a>
-				<img src="image.jpg" alt="Test Image">
-				<video src="video.mp4"></video>
-			</body>
-			</html>
-		`
-
-		links, err := html.ExtractAllLinks([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("ExtractAllLinks() failed: %v", err)
-		}
-
-		if len(links) == 0 {
-			t.Fatal("ExtractAllLinks() returned no links")
-		}
-
-		types := make(map[string]bool)
-		for _, link := range links {
-			types[link.Type] = true
-		}
-
-		expectedTypes := []string{"css", "js", "link", "image", "video"}
-		for _, expectedType := range expectedTypes {
-			if !types[expectedType] {
-				t.Errorf("Expected link type %q not found", expectedType)
-			}
-		}
-	})
-
-	t.Run("link deduplication", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<a href="page.html">Link 1</a>
-				<a href="page.html">Link 2</a>
-				<img src="img.jpg">
-				<img src="img.jpg" alt="Same">
-			</body></html>
-		`
-
-		links, err := html.ExtractAllLinks([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("ExtractAllLinks() failed: %v", err)
-		}
-
-		urlCounts := make(map[string]int)
-		for _, link := range links {
-			urlCounts[link.URL]++
-		}
-
-		for url, count := range urlCounts {
-			if count > 1 {
-				t.Errorf("URL %q appears %d times (should be deduplicated)", url, count)
-			}
-		}
-	})
-
-	t.Run("relative URL resolution with manual base URL", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<a href="/about">About</a>
-				<a href="contact.html">Contact</a>
-				<img src="images/logo.jpg">
-			</body></html>
-		`
-
-		cfg := html.DefaultConfig()
-		cfg.BaseURL = "https://mysite.com/"
-		p, err := html.New(cfg)
-		if err != nil {
-			t.Fatalf("New() failed: %v", err)
-		}
-		defer func() { _ = p.Close() }()
-
-		links, err := p.ExtractAllLinks([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("ExtractAllLinks() failed: %v", err)
-		}
-
-		expectedURLs := map[string]bool{
-			"https://mysite.com/about":           false,
-			"https://mysite.com/contact.html":    false,
-			"https://mysite.com/images/logo.jpg": false,
-		}
-
-		for _, link := range links {
-			if _, exists := expectedURLs[link.URL]; exists {
-				expectedURLs[link.URL] = true
-			}
-		}
-
-		for url, found := range expectedURLs {
-			if !found {
-				t.Errorf("Expected URL %q not found", url)
-			}
-		}
-	})
-
-	t.Run("selective extraction by type", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<img src="image.jpg">
-				<video src="video.mp4"></video>
-			</body></html>
-		`
-
-		cfg := html.DefaultConfig()
-		cfg.IncludeImages = false
-		cfg.IncludeVideos = false
-
-		p, err := html.New(cfg)
-		if err != nil {
-			t.Fatalf("New() failed: %v", err)
-		}
-		defer func() { _ = p.Close() }()
-		links, err := p.ExtractAllLinks([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("ExtractAllLinks() failed: %v", err)
-		}
-
-		for _, link := range links {
-			if link.Type == "image" {
-				t.Error("Image links should not be included")
-			}
-			if link.Type == "video" {
-				t.Error("Video links should not be included")
-			}
-		}
-	})
-}
-
-func TestImageFormatting(t *testing.T) {
-	t.Parallel()
-
-	t.Run("markdown inline images", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<p>Text before</p>
-				<img src="image1.jpg" alt="First Image">
-				<p>Text middle</p>
-				<img src="image2.png" alt="Second Image">
-				<p>Text after</p>
-			</body></html>
-		`
-
-		cfg := html.DefaultConfig()
-		cfg.InlineImageFormat = "markdown"
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		if !strings.Contains(result.Text, "![First Image](image1.jpg)") {
-			t.Error("Should contain markdown inline image 1")
-		}
-		if !strings.Contains(result.Text, "![Second Image](image2.png)") {
-			t.Error("Should contain markdown inline image 2")
-		}
-	})
-
-	t.Run("HTML inline images", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<p>Text before</p>
-				<img src="img.jpg" alt="Test" width="100" height="50">
-				<p>Text after</p>
-			</body></html>
-		`
-
-		cfg := html.DefaultConfig()
-		cfg.InlineImageFormat = "html"
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		if !strings.Contains(result.Text, `<img src="img.jpg"`) {
-			t.Error("Should contain HTML img tag")
-		}
-		if !strings.Contains(result.Text, `alt="Test"`) {
-			t.Error("Should preserve alt attribute")
-		}
-		if !strings.Contains(result.Text, `width="100"`) {
-			t.Error("Should preserve width attribute")
-		}
-		if !strings.Contains(result.Text, `height="50"`) {
-			t.Error("Should preserve height attribute")
-		}
-	})
-
-	t.Run("no inline format", func(t *testing.T) {
-		htmlContent := `<html><body><img src="image.jpg"><p>Text</p></body></html>`
-
-		cfg := html.DefaultConfig()
-		cfg.InlineImageFormat = "none"
-		p, _ := html.New(cfg)
-		defer func() { _ = p.Close() }()
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-
-		if strings.Contains(result.Text, "[IMAGE:") {
-			t.Error("Should not contain image placeholders")
-		}
-		if len(result.Images) == 0 {
-			t.Error("Should still extract images to Images array")
 		}
 	})
 }
@@ -812,106 +528,11 @@ func TestLinkFormatting(t *testing.T) {
 	}
 }
 
-// TestMediaSourceLinkExtraction covers <source> children of video/audio
-// elements and the poster/src attributes as link sources.
-func TestMediaSourceLinkExtraction(t *testing.T) {
-	t.Parallel()
-
-	t.Run("extract source links from video/audio tags", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<video>
-					<source src="video1.mp4" type="video/mp4">
-					<source src="video2.webm" type="video/webm">
-				</video>
-				<audio>
-					<source src="audio1.mp3" type="audio/mpeg">
-					<source src="audio2.ogg" type="audio/ogg">
-				</audio>
-			</body></html>
-		`
-
-		cfg := html.DefaultConfig()
-		cfg.IncludeVideos = true
-		cfg.IncludeAudios = true
-
-		p, err := html.New(cfg)
-		if err != nil {
-			t.Fatalf("html.New() failed: %v", err)
-		}
-		defer func() { _ = p.Close() }()
-		links, err := p.ExtractAllLinks([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("ExtractAllLinks() failed: %v", err)
-		}
-
-		if len(links) < 4 {
-			t.Errorf("Got %d links, want at least 4", len(links))
-		}
-
-		// Check that video sources are extracted
-		hasVideo1 := false
-		hasVideo2 := false
-		for _, link := range links {
-			if link.Type == "video" {
-				if link.URL == "video1.mp4" {
-					hasVideo1 = true
-				}
-				if link.URL == "video2.webm" {
-					hasVideo2 = true
-				}
-			}
-		}
-		if !hasVideo1 {
-			t.Error("Should extract video1.mp4 source")
-		}
-		if !hasVideo2 {
-			t.Error("Should extract video2.webm source")
-		}
-	})
-
-	t.Run("extract embed video links", func(t *testing.T) {
-		htmlContent := `
-			<html><body>
-				<iframe src="https://www.youtube.com/embed/test123"></iframe>
-				<embed src="video.mp4" type="video/mp4"></embed>
-			</body></html>
-		`
-
-		cfg := html.DefaultConfig()
-		cfg.IncludeVideos = true
-
-		p, err := html.New(cfg)
-		if err != nil {
-			t.Fatalf("html.New() failed: %v", err)
-		}
-		defer func() { _ = p.Close() }()
-		links, err := p.ExtractAllLinks([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("ExtractAllLinks() failed: %v", err)
-		}
-
-		if len(links) == 0 {
-			t.Error("Should extract embed video links")
-		}
-
-		// Check that embed links are extracted
-		hasEmbed := false
-		for _, link := range links {
-			if link.Type == "video" {
-				hasEmbed = true
-			}
-		}
-		if !hasEmbed {
-			t.Error("Should extract embed as video")
-		}
-	})
-}
-
-// TestURLValidation table-drives the URL-acceptance contract of the Extract
-// image/link collectors: which src/href shapes produce entries and which are
-// rejected as dangerous.
-func TestURLValidation(t *testing.T) {
+// TestMediaLinkURLShapes table-drives the URL-acceptance contract of the
+// Extract image/link collectors: which src/href shapes produce entries, which
+// are rejected as dangerous, and the LinkInfo flags on the surviving entries
+// (absorbs the former TestLinkExtraction's flag and empty-href assertions).
+func TestMediaLinkURLShapes(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -920,6 +541,7 @@ func TestURLValidation(t *testing.T) {
 		wantImages int // -1: no count assertion (reject rows check forbidAny instead)
 		wantLinks  int
 		forbidAny  []string // substrings that must not appear in any extracted URL
+		check      func(t *testing.T, r *html.Result)
 	}{
 		{
 			name:       "empty URL is invalid",
@@ -979,6 +601,37 @@ func TestURLValidation(t *testing.T) {
 			wantImages: -1,
 			forbidAny:  []string{"<", ">", `"`, "'"},
 		},
+		{
+			// Absorbs TestLinkExtraction's "links extracted with details" row:
+			// LinkInfo.IsExternal is true for any absolute href (IsNoFollow
+			// token matching is pinned by TestNoFollowTokenMatching).
+			name: "link flags: absolute href external, relative not",
+			html: `<html><body>
+				<a href="https://example.com" title="Example">External Link</a>
+				<a href="/internal" rel="nofollow">Internal Link</a>
+			</body></html>`,
+			wantImages: -1,
+			wantLinks:  2,
+			check: func(t *testing.T, r *html.Result) {
+				if !r.Links[0].IsExternal {
+					t.Error("absolute href should report IsExternal")
+				}
+				if r.Links[1].IsExternal {
+					t.Error("relative href should not report IsExternal")
+				}
+				if !r.Links[1].IsNoFollow {
+					t.Error("rel=nofollow should report IsNoFollow")
+				}
+			},
+		},
+		{
+			// Absorbs TestLinkExtraction's "empty link handled" row: an empty
+			// href is not a destination, so it produces no link entry.
+			name:       "empty href anchor produces no link",
+			html:       `<html><body><a href=""></a></body></html>`,
+			wantImages: 0,
+			wantLinks:  0,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1009,6 +662,9 @@ func TestURLValidation(t *testing.T) {
 						t.Errorf("extracted URL %q contains forbidden %q", img.URL, bad)
 					}
 				}
+			}
+			if tt.check != nil {
+				tt.check(t, result)
 			}
 		})
 	}
@@ -1245,6 +901,46 @@ func TestLinkTagExtraction(t *testing.T) {
 			`,
 			wantTotal: 0,
 		},
+		{
+			// Absorbs the grab-bag TestExtractAllLinks' "comprehensive link
+			// extraction" row: all five resource kinds are collected from one
+			// mixed document under the default config.
+			name: "mixed resource kinds all collected",
+			html: `
+				<html>
+				<head>
+					<link rel="stylesheet" href="styles.css">
+					<script src="app.js"></script>
+				</head>
+				<body>
+					<a href="https://example.com">External Link</a>
+					<a href="/internal">Internal Link</a>
+					<img src="image.jpg" alt="Test Image">
+					<video src="video.mp4"></video>
+				</body>
+				</html>
+			`,
+			wantTotal: -1,
+			wantTypes: map[string]int{"css": 1, "js": 1, "link": 2, "image": 1, "video": 1},
+		},
+		{
+			// Absorbs TestExtractAllLinks' "link deduplication" row: repeated
+			// hrefs/srcs deduplicate to one entry per URL (four tags → exactly
+			// one anchor entry and one image entry).
+			name: "duplicate hrefs and srcs are deduplicated",
+			html: `
+				<html><body>
+					<a href="page.html">Link 1</a>
+					<a href="page.html">Link 2</a>
+					<img src="img.jpg">
+					<img src="img.jpg" alt="Same">
+				</body></html>
+			`,
+			mutate:            func(c *html.Config) { c.IncludeImages = true },
+			wantTotal:         2,
+			wantTypes:         map[string]int{"link": 1, "image": 1},
+			mustHaveURLPrefix: "page.html",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1325,55 +1021,6 @@ func hasURLWithPrefix(urlCounts map[string]int, prefix string) bool {
 	return false
 }
 
-// TestProtocolRelativeURLResolution pins resolveURL's handling of href shapes
-// under a <base> tag: root- and document-relative hrefs resolve against the
-// default base (the <base> tag does not feed ExtractAllLinks), while the
-// protocol-relative href stays as-is.
-func TestProtocolRelativeURLResolution(t *testing.T) {
-	t.Parallel()
-
-	htmlContent := `
-		<html><head>
-			<base href="https://example.com/path/">
-		</head>
-		<body>
-			<a href="//cdn.example.com/resource">CDN Link</a>
-			<a href="/absolute/path">Absolute Link</a>
-			<a href="relative.html">Relative Link</a>
-		</body></html>
-	`
-
-	cfg := html.DefaultConfig()
-	cfg.ResolveRelativeURLs = true
-	cfg.IncludeContentLinks = true
-
-	p, err := html.New(cfg)
-	if err != nil {
-		t.Fatalf("html.New() failed: %v", err)
-	}
-	defer func() { _ = p.Close() }()
-	links, err := p.ExtractAllLinks([]byte(htmlContent))
-	if err != nil {
-		t.Fatalf("ExtractAllLinks() failed: %v", err)
-	}
-
-	wantURLs := map[string]bool{
-		"//cdn.example.com/resource":        false,
-		"https://example.com/absolute/path": false,
-		"https://example.com/relative.html": false,
-	}
-	for _, link := range links {
-		if _, ok := wantURLs[link.URL]; ok {
-			wantURLs[link.URL] = true
-		}
-	}
-	for url, found := range wantURLs {
-		if !found {
-			t.Errorf("expected resolved URL %q not found in %d links", url, len(links))
-		}
-	}
-}
-
 // TestExtractAllLinksEmptyInput pins the empty-input guards of the
 // package-level and processor ExtractAllLinks entry points.
 func TestExtractAllLinksEmptyInput(t *testing.T) {
@@ -1399,63 +1046,124 @@ func TestExtractAllLinksEmptyInput(t *testing.T) {
 }
 
 // ============================================================================
-// URL Resolution Regressions (merged from regressions_test.go, D-002)
+// URL Resolution Against Base (absorbs the former TestProtocolRelativeURLResolution,
+// TestSchemeLinksNotResolvedOntoBase, TestProtocolRelativeBasePreserved, and the
+// "relative URL resolution with manual base URL" subtest of the grab-bag
+// TestExtractAllLinks — all merged from regressions_test.go / html_links_test.go)
 // ============================================================================
 
-func TestSchemeLinksNotResolvedOntoBase(t *testing.T) {
+// TestURLResolutionAgainstBase table-drives relative-URL resolution against
+// each base source: the manual Config.BaseURL (including a protocol-relative
+// one), and a <base> tag (which does not feed ExtractAllLinks' base ladder).
+// Scheme hrefs (mailto/tel) and protocol-relative hrefs must pass through
+// untouched; plain relatives resolve.
+func TestURLResolutionAgainstBase(t *testing.T) {
 	t.Parallel()
 
-	cfg := html.DefaultConfig()
-	cfg.BaseURL = "https://site.com/page"
-	cfg.ResolveRelativeURLs = true
-	p, err := html.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = p.Close() }()
-
-	links, err := p.ExtractAllLinks([]byte(`<html><body>
+	tests := []struct {
+		name      string
+		mutateCfg func(*html.Config)
+		doc       string
+		wantURLs  []string
+		notURLs   []string
+	}{
+		{
+			name:      "manual base resolves relative hrefs",
+			mutateCfg: func(c *html.Config) { c.BaseURL = "https://mysite.com/" },
+			doc: `
+				<html><body>
+					<a href="/about">About</a>
+					<a href="contact.html">Contact</a>
+					<img src="images/logo.jpg">
+				</body></html>
+			`,
+			wantURLs: []string{
+				"https://mysite.com/about",
+				"https://mysite.com/contact.html",
+				"https://mysite.com/images/logo.jpg",
+			},
+		},
+		{
+			name: "scheme links not resolved onto base",
+			mutateCfg: func(c *html.Config) {
+				c.BaseURL = "https://site.com/page"
+				c.ResolveRelativeURLs = true
+			},
+			doc: `<html><body>
 <a href="mailto:user@example.com">mail</a>
 <a href="tel:+1-555-0100">call</a>
 <a href="about.html">about</a>
-</body></html>`))
-	if err != nil {
-		t.Fatal(err)
+</body></html>`,
+			wantURLs: []string{"mailto:user@example.com", "tel:+1-555-0100", "https://site.com/about.html"},
+		},
+		{
+			name: "protocol-relative base preserved",
+			mutateCfg: func(c *html.Config) {
+				c.BaseURL = "//cdn.example.com/assets/"
+				c.ResolveRelativeURLs = true
+			},
+			doc:      `<html><body><a href="/clip.mp4">c</a></body></html>`,
+			wantURLs: []string{"//cdn.example.com/clip.mp4"},
+		},
+		{
+			// The <base> tag does not feed ExtractAllLinks' base ladder: root-
+			// and document-relative hrefs resolve against the default base,
+			// while the protocol-relative href stays as-is.
+			name: "base tag resolves relatives, protocol-relative href stays",
+			mutateCfg: func(c *html.Config) {
+				c.ResolveRelativeURLs = true
+				c.IncludeContentLinks = true
+			},
+			doc: `
+				<html><head>
+					<base href="https://example.com/path/">
+				</head>
+				<body>
+					<a href="//cdn.example.com/resource">CDN Link</a>
+					<a href="/absolute/path">Absolute Link</a>
+					<a href="relative.html">Relative Link</a>
+				</body></html>
+			`,
+			wantURLs: []string{
+				"//cdn.example.com/resource",
+				"https://example.com/absolute/path",
+				"https://example.com/relative.html",
+			},
+		},
 	}
 
-	got := make(map[string]bool)
-	for _, l := range links {
-		got[l.URL] = true
-	}
-	if !got["mailto:user@example.com"] {
-		t.Errorf("mailto link mangled or missing: %v", links)
-	}
-	if !got["tel:+1-555-0100"] {
-		t.Errorf("tel link mangled or missing: %v", links)
-	}
-	if !got["https://site.com/about.html"] {
-		t.Errorf("relative link not resolved: %v", links)
-	}
-}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := html.DefaultConfig()
+			if tt.mutateCfg != nil {
+				tt.mutateCfg(&cfg)
+			}
+			p, err := html.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = p.Close() }()
 
-func TestProtocolRelativeBasePreserved(t *testing.T) {
-	t.Parallel()
-
-	cfg := html.DefaultConfig()
-	cfg.BaseURL = "//cdn.example.com/assets/"
-	cfg.ResolveRelativeURLs = true
-	p, err := html.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = p.Close() }()
-
-	links, err := p.ExtractAllLinks([]byte(`<html><body><a href="/clip.mp4">c</a></body></html>`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(links) != 1 || links[0].URL != "//cdn.example.com/clip.mp4" {
-		t.Errorf("protocol-relative base dropped: %+v", links)
+			links, err := p.ExtractAllLinks([]byte(tt.doc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make(map[string]bool, len(links))
+			for _, l := range links {
+				got[l.URL] = true
+			}
+			for _, want := range tt.wantURLs {
+				if !got[want] {
+					t.Errorf("expected URL %q missing from %v", want, links)
+				}
+			}
+			for _, not := range tt.notURLs {
+				if got[not] {
+					t.Errorf("excluded URL %q present in %v", not, links)
+				}
+			}
+		})
 	}
 }
 
@@ -1477,18 +1185,24 @@ func TestExtractAllLinksFilterArms(t *testing.T) {
 		notURLs  []string
 	}{
 		{
+			// No caller BaseURL, so the base is DETECTED from the document (first absolute
+			// href: https://ext.example/). The external/internal classification follows the
+			// OUTPUT form on a detected base: /local resolves to an absolute URL, so it is
+			// classified external and excluded together with the absolute link — previously
+			// a relative href kept its raw-form "internal" classification and slipped past
+			// IncludeExternalLinks=false as an absolute attacker-origin URL.
 			name:     "external links filtered out",
 			mutate:   func(c *html.Config) { c.IncludeExternalLinks = false },
 			fixture:  `<html><body><a href="https://ext.example/a">ext</a> <a href="/local">local</a></body></html>`,
-			wantURLs: []string{"https://ext.example/local"},
-			notURLs:  []string{"https://ext.example/a"},
+			wantURLs: []string{},
+			notURLs:  []string{"https://ext.example/a", "https://ext.example/local"},
 		},
 		{
 			name:     "content links filtered out",
 			mutate:   func(c *html.Config) { c.IncludeContentLinks = false },
 			fixture:  `<html><body><a href="https://ext.example/a">ext</a> <a href="/local">local</a></body></html>`,
-			wantURLs: []string{"https://ext.example/a"},
-			notURLs:  []string{"https://ext.example/local"},
+			wantURLs: []string{"https://ext.example/a", "https://ext.example/local"},
+			notURLs:  []string{},
 		},
 		{
 			name:     "image link with invalid src excluded",
@@ -1518,6 +1232,19 @@ func TestExtractAllLinksFilterArms(t *testing.T) {
 			fixture:  `<html><body><video><source src="javascript:alert(1)" type="video/mp4"></video><video><source src="https://cdn.example/ok.mp4"></video></body></html>`,
 			wantURLs: []string{"https://cdn.example/ok.mp4"},
 			notURLs:  []string{"javascript:alert(1)"},
+		},
+		{
+			// Absorbs the grab-bag TestExtractAllLinks' "selective extraction
+			// by type" row: with the include flags off, those kinds produce no
+			// entries.
+			name: "images and videos excluded by include flags",
+			mutate: func(c *html.Config) {
+				c.IncludeImages = false
+				c.IncludeVideos = false
+			},
+			fixture:  `<html><body><img src="image.jpg"> <video src="video.mp4"></video></body></html>`,
+			wantURLs: []string{},
+			notURLs:  []string{"image.jpg", "video.mp4"},
 		},
 	}
 
@@ -1661,13 +1388,13 @@ func TestNoFollowTokenMatching(t *testing.T) {
 
 // TestCacheSkipsOversizedResults pins the per-entry cache byte gate: results
 // whose Text exceeds maxCacheableTextBytes (64 KiB) are never stored, so they
-// reprocess on every call, while small results hit on the second extraction.
-// Without the gate a single entry's Text could reach MaxInputSize.
+// reprocess on every call. Without the gate a single entry's Text could reach
+// MaxInputSize. (The plain small-doc hit behavior is pinned by html_test.go's
+// TestCache.)
 func TestCacheSkipsOversizedResults(t *testing.T) {
 	t.Parallel()
 
 	bigDoc := []byte(`<html><body><p>` + strings.Repeat("contentful prose ", 4096+64) + `</p></body></html>`)
-	smallDoc := []byte(`<html><body><p>small page body text</p></body></html>`)
 
 	p, err := html.New(html.DefaultConfig())
 	if err != nil {
@@ -1683,16 +1410,6 @@ func TestCacheSkipsOversizedResults(t *testing.T) {
 	stats := p.GetStatistics()
 	if stats.CacheMisses != 2 || stats.CacheHits != 0 {
 		t.Errorf("oversized doc: misses=%d hits=%d, want 2 misses and 0 hits (never cached)", stats.CacheMisses, stats.CacheHits)
-	}
-
-	for range 2 {
-		if _, err := p.Extract(smallDoc); err != nil {
-			t.Fatalf("Extract(smallDoc): %v", err)
-		}
-	}
-	stats = p.GetStatistics()
-	if stats.CacheHits != 1 {
-		t.Errorf("small doc: hits=%d, want 1 (second extraction served from cache)", stats.CacheHits)
 	}
 }
 

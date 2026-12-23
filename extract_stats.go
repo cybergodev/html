@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/cybergodev/html/internal"
 )
 
 // asciiWordSpace marks the ASCII bytes that end a word for countWords:
@@ -60,7 +62,11 @@ func (p *Processor) countWords(text string) (words, cjk int) {
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(text[i:])
-		if isCJKRune(r) {
+		// internal.IsCJKRune is the shared full-table predicate (ideographs on all
+		// unified planes, kana, Hangul): the former local copy missed the
+		// supplementary ideograph planes, collapsing each Extension-B+ run into one
+		// word against WordCount's documented per-ideograph contract.
+		if internal.IsCJKRune(r) {
 			count++ // each CJK character reads as one word
 			cjk++
 			inWord = false
@@ -72,21 +78,6 @@ func (p *Processor) countWords(text string) (words, cjk int) {
 		i += size
 	}
 	return count, cjk
-}
-
-// isCJKRune reports whether r is a CJK ideograph, kana,
-// or Hangul syllable — the scripts whose text is conventionally written without inter-word spaces.
-
-func isCJKRune(r rune) bool {
-	switch {
-	case r >= 0x4E00 && r <= 0x9FFF, // CJK Unified Ideographs
-		r >= 0x3400 && r <= 0x4DBF, // CJK Extension A
-		r >= 0xF900 && r <= 0xFAFF, // CJK Compatibility Ideographs
-		r >= 0x3040 && r <= 0x30FF, // Hiragana / Katakana
-		r >= 0xAC00 && r <= 0xD7AF: // Hangul Syllables
-		return true
-	}
-	return false
 }
 
 // calculateReadingTime estimates reading time using separate rates per script:

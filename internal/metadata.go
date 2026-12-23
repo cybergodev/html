@@ -99,7 +99,9 @@ func CollectMetadata(doc *html.Node) Metadata {
 			case isMetaProperty(prop, "og:site_name"):
 				setFirst(&raw.ogSiteName, content)
 			case IsOgURLProperty(prop):
-				setFirst(&raw.ogURL, content)
+				if v := sanitizeCanonicalCandidate(content); v != "" {
+					setFirst(&raw.ogURL, v)
+				}
 			case isMetaProperty(prop, "article:published_time"):
 				setFirst(&raw.articlePublished, content)
 			default:
@@ -112,7 +114,9 @@ func CollectMetadata(doc *html.Node) Metadata {
 			}
 		case "link":
 			if IsCanonicalRel(attrVal(n, "rel")) {
-				setFirst(&raw.canonicalLink, strings.TrimSpace(attrVal(n, "href")))
+				if v := sanitizeCanonicalCandidate(attrVal(n, "href")); v != "" {
+					setFirst(&raw.canonicalLink, v)
+				}
 			}
 		}
 		return true
@@ -120,6 +124,35 @@ func CollectMetadata(doc *html.Node) Metadata {
 
 	applyJSONLD(&raw, ldBlocks)
 	return raw.resolve()
+}
+
+// sanitizeCanonicalCandidate gates a canonical/og:url declaration against the scheme policy.
+// CollectMetadata deliberately runs BEFORE SanitizeDOM (JSON-LD lives in <script>), so these
+// attribute values never pass the sanitizer — and `content` is not a URI attribute the
+// sanitizer scheme-checks anyway. Without this gate, an attacker-chosen "javascript:" or
+// "data:text/html" value reached the public Result.CanonicalURL / JSON "canonical_url" field,
+// XSS/SSRF-exposed to any consumer that renders or fetches it. A canonical URL is by
+// definition an HTTP(S) address (or a protocol-relative reference resolving to one), so any
+// other scheme-bearing value — data:, mailto:, javascript: — is dropped, and the value is
+// trimmed as browsers trim before URL parsing.
+func sanitizeCanonicalCandidate(candidate string) string {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" {
+		return ""
+	}
+	// Same byte class IsValidURL enforces on collected URLs: the canonical/og:url values
+	// are attribute contents that preserve interior LF/CR/tab, and those bytes would reach
+	// Result.CanonicalURL (and JSON consumers) unescaped.
+	if HasControlByte(trimmed) {
+		return ""
+	}
+	if hasSchemePrefix(trimmed) && !hasHTTPScheme(trimmed) {
+		return ""
+	}
+	if containsDangerousScheme(trimmed) {
+		return ""
+	}
+	return trimmed
 }
 
 // attrVal returns the value of the first attribute named key (case-sensitive match on the key,

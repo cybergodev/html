@@ -218,9 +218,10 @@ const maxPooledResultScratchElems = 512
 //	copy(result, *scratch)
 //
 // The borrowed slice must not be retained past Put (the backing array is reused). SECURITY:
-// unlike the byte-buffer pools, these scratch slices hold structured result values,
-// not raw document text; zeroing them on Put is unnecessary:
-// the values are copies of data the caller already holds in the returned result.
+// unlike the byte-buffer pools, these scratch slices hold structured result values —
+// string-carrying structs (URLs, titles, alt text). Put clears the USED portion so a
+// discarded result's strings do not stay pinned in the process-lifetime backing array;
+// capacity beyond len is not cleared (never written by the current use).
 type SlicePool[T any] struct {
 	pool sync.Pool
 	// initialCap backs the corruption fallback in Get with the same capacity New would have allocated.
@@ -257,6 +258,18 @@ func (sp *SlicePool[T]) Get() *[]T {
 
 // Put returns a scratch slice to the pool, retaining its capacity.
 // Oversized slices are dropped (see maxPooledResultScratchElems). Safe to call with nil.
+//
+// SECURITY: the used portion is cleared before the Put. The slice's elements are structs
+// carrying strings (ImageInfo.URL/Alt/Title, LinkInfo.*) — stale values pinned in the
+// backing array keep every URL/title from the document that used this scratch alive for
+// as long as the slice sits in the pool, and the package-global scratch pools live for
+// the process lifetime. The prior comment ("the values are copies the caller already
+// holds") did not cover a caller DISCARDING the result. Capacity beyond len is not
+// cleared: a pure-append use never writes past its final len, so slots beyond len hold
+// nothing from THIS use, and earlier uses' slots were cleared by their own Put — a use
+// that SHRANK below a previously written len without a clear is the only stale-pointer
+// window, and no current caller shrinks (extract_links.go appends only); the GC still
+// reclaims the pool on its regular cycle.
 func (sp *SlicePool[T]) Put(s *[]T) {
 	if s == nil {
 		return
@@ -264,6 +277,7 @@ func (sp *SlicePool[T]) Put(s *[]T) {
 	if cap(*s) > maxPooledResultScratchElems {
 		return
 	}
+	clear(*s)
 	*s = (*s)[:0]
 	sp.pool.Put(s)
 }

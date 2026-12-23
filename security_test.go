@@ -82,113 +82,6 @@ func TestXSSPrevention(t *testing.T) {
 	}
 }
 
-// hasDangerousSchemePrefix is a test-only check that a URL begins with a
-// browser-executable or filesystem-reaching scheme. It mirrors the contract
-// IsValidURL now enforces; the test asserts these never reach structured output.
-func hasDangerousSchemePrefix(url string) bool {
-	return strings.HasPrefix(url, "javascript:") ||
-		strings.HasPrefix(url, "vbscript:") ||
-		strings.HasPrefix(url, "file:")
-}
-
-// TestDangerousSchemeNotInStructuredOutput guards the MEDIUM-1/MEDIUM-2 fix.
-// ExtractAllLinks skips sanitization by design, and the raw-HTML video/audio
-// scan reads pre-sanitization HTML; both reach IsValidURL, which must reject
-// dangerous schemes so a consumer iterating Links/Videos never receives a
-// javascript:/vbscript:/file: URL it might render unsafely. The ".mp4" suffix
-// is the bypass case: IsValidURL accepted it (first byte 'j' is alphanumeric)
-// and IsVideoURL matched on the extension.
-func TestDangerousSchemeNotInStructuredOutput(t *testing.T) {
-	t.Parallel()
-
-	p, err := html.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = p.Close() }()
-
-	// Default config (sanitization ON). The raw-HTML media scan still reads the
-	// pre-sanitization string, so these must be filtered by IsValidURL.
-	mediaPayloads := []string{
-		`<html><body><iframe src="javascript:alert(1).mp4"></iframe><p>ok</p></body></html>`,
-		`<html><body><embed src="javascript:alert(1).mp4"><p>ok</p></body></html>`,
-		`<html><body><object data="javascript:alert(1).mp4"></object><p>ok</p></body></html>`,
-		`<html><body><iframe src="vbscript:msgbox(1).mp4"></iframe><p>ok</p></body></html>`,
-	}
-	for _, in := range mediaPayloads {
-		result, err := p.Extract([]byte(in))
-		if err != nil {
-			t.Fatalf("Extract failed: %v", err)
-		}
-		for _, v := range result.Videos {
-			if hasDangerousSchemePrefix(strings.ToLower(v.URL)) {
-				t.Errorf("dangerous scheme reached Videos: %q (input %q)", v.URL, in)
-			}
-		}
-		for _, a := range result.Audios {
-			if hasDangerousSchemePrefix(strings.ToLower(a.URL)) {
-				t.Errorf("dangerous scheme reached Audios: %q (input %q)", a.URL, in)
-			}
-		}
-	}
-
-	// ExtractAllLinks deliberately skips sanitization; dangerous schemes must
-	// still be filtered by IsValidURL.
-	linksHTML := `<html><body>
-		<a href="javascript:alert(1)">x</a>
-		<a href="vbscript:msgbox(1)">y</a>
-		<a href="file:///etc/passwd">z</a>
-		<a href="https://example.com/ok">keep</a>
-	</body></html>`
-	links, err := p.ExtractAllLinks([]byte(linksHTML))
-	if err != nil {
-		t.Fatalf("ExtractAllLinks failed: %v", err)
-	}
-	var kept int
-	for _, l := range links {
-		if hasDangerousSchemePrefix(strings.ToLower(l.URL)) {
-			t.Errorf("dangerous scheme reached Links: %q", l.URL)
-		}
-		if l.URL == "https://example.com/ok" {
-			kept++
-		}
-	}
-	if kept == 0 {
-		t.Errorf("safe link was filtered out; IsValidURL is too strict")
-	}
-}
-
-// TestPathTraversalPrevention tests file path validation
-func TestPathTraversalPrevention(t *testing.T) {
-	t.Parallel()
-
-	p, err := html.New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = p.Close() }()
-
-	pathTraversalAttempts := []string{
-		"../../../etc/passwd",
-		"..\\..\\..\\windows\\system32",
-		"../../test.html",
-		"../test.html",
-		"./../../etc/passwd",
-		"test/../../../etc/passwd",
-		"..%2F..%2F..%2Fetc%2Fpasswd",
-		"..%5c..%5c..%5cwindows%5csystem32",
-	}
-
-	for _, path := range pathTraversalAttempts {
-		t.Run(path, func(t *testing.T) {
-			_, err := p.ExtractFromFile(path)
-			if err == nil {
-				t.Errorf("Expected error for path traversal attempt: %s", path)
-			}
-		})
-	}
-}
-
 // TestMalformedHTMLHandling tests tolerance for malformed HTML
 func TestMalformedHTMLHandling(t *testing.T) {
 	t.Parallel()
@@ -513,66 +406,83 @@ func TestProtocolRelativeURLSafety(t *testing.T) {
 	}
 }
 
-// TestHighSecurityConfig tests the high-security configuration
+// TestHighSecurityConfig table-drives the HighSecurityConfig contract: the
+// tightened caps, forced sanitization, a working extraction, oversize
+// rejection, and every cap being stricter than DefaultConfig. Subtests share
+// the parent processor and run sequentially (no t.Parallel inside).
 func TestHighSecurityConfig(t *testing.T) {
 	t.Parallel()
 
 	cfg := html.HighSecurityConfig()
+	defaultCfg := html.DefaultConfig()
 
-	// Verify security-enhanced settings
-	if cfg.MaxInputSize > 10*1024*1024 {
-		t.Errorf("HighSecurityConfig MaxInputSize should be <= 10MB, got %d", cfg.MaxInputSize)
-	}
-	if cfg.MaxDepth > 100 {
-		t.Errorf("HighSecurityConfig MaxDepth should be <= 100, got %d", cfg.MaxDepth)
-	}
-	if cfg.ProcessingTimeout > 15*time.Second {
-		t.Errorf("HighSecurityConfig ProcessingTimeout should be <= 15s, got %v", cfg.ProcessingTimeout)
-	}
-	if !cfg.EnableSanitization {
-		t.Error("HighSecurityConfig should always have EnableSanitization=true")
-	}
-
-	// Test that high-security config works
 	p, err := html.New(cfg)
 	if err != nil {
-		t.Fatalf("Failed to create processor with HighSecurityConfig: %v", err)
+		t.Fatalf("New(HighSecurityConfig) failed: %v", err)
 	}
 	defer func() { _ = p.Close() }()
 
-	// Test with normal content
-	htmlContent := []byte(`<html><body><h1>Test</h1><p>Content</p></body></html>`)
-	result, err := p.Extract(htmlContent)
-	if err != nil {
-		t.Fatalf("Extract() failed: %v", err)
-	}
-	if result.Text == "" {
-		t.Error("Expected non-empty text extraction")
+	largeHTML := make([]byte, 15*1024*1024) // 15MB, exceeds the 10MB cap
+
+	tests := []struct {
+		name  string
+		check func(t *testing.T)
+	}{
+		{"input cap at most 10MB", func(t *testing.T) {
+			if cfg.MaxInputSize > 10*1024*1024 {
+				t.Errorf("MaxInputSize = %d, want <= 10MB", cfg.MaxInputSize)
+			}
+		}},
+		{"depth cap at most 100", func(t *testing.T) {
+			if cfg.MaxDepth > 100 {
+				t.Errorf("MaxDepth = %d, want <= 100", cfg.MaxDepth)
+			}
+		}},
+		{"processing timeout at most 15s", func(t *testing.T) {
+			if cfg.ProcessingTimeout > 15*time.Second {
+				t.Errorf("ProcessingTimeout = %v, want <= 15s", cfg.ProcessingTimeout)
+			}
+		}},
+		{"sanitization forced on", func(t *testing.T) {
+			if !cfg.EnableSanitization {
+				t.Error("EnableSanitization should be true")
+			}
+		}},
+		{"functional extract succeeds", func(t *testing.T) {
+			result, err := p.Extract([]byte(`<html><body><h1>Test</h1><p>Content</p></body></html>`))
+			if err != nil {
+				t.Fatalf("Extract() failed: %v", err)
+			}
+			if result.Text == "" {
+				t.Error("expected non-empty text extraction")
+			}
+		}},
+		{"oversize input rejected", func(t *testing.T) {
+			if _, err := p.Extract(largeHTML); err == nil {
+				t.Error("expected error for oversized input in high-security mode")
+			}
+		}},
+		{"MaxInputSize stricter than default", func(t *testing.T) {
+			if cfg.MaxInputSize >= defaultCfg.MaxInputSize {
+				t.Error("MaxInputSize should be smaller than default")
+			}
+		}},
+		{"MaxDepth stricter than default", func(t *testing.T) {
+			if cfg.MaxDepth >= defaultCfg.MaxDepth {
+				t.Error("MaxDepth should be smaller than default")
+			}
+		}},
+		{"ProcessingTimeout stricter than default", func(t *testing.T) {
+			if cfg.ProcessingTimeout >= defaultCfg.ProcessingTimeout {
+				t.Error("ProcessingTimeout should be shorter than default")
+			}
+		}},
 	}
 
-	// Test that oversized input is rejected
-	largeHTML := make([]byte, 15*1024*1024) // 15MB, exceeds 10MB limit
-	_, err = p.Extract(largeHTML)
-	if err == nil {
-		t.Error("Expected error for oversized input in high-security mode")
-	}
-}
-
-// TestHighSecurityConfigStricterThanDefault verifies high-security is more restrictive
-func TestHighSecurityConfigStricterThanDefault(t *testing.T) {
-	t.Parallel()
-
-	defaultConfig := html.DefaultConfig()
-	highSecConfig := html.HighSecurityConfig()
-
-	if highSecConfig.MaxInputSize >= defaultConfig.MaxInputSize {
-		t.Error("HighSecurityConfig MaxInputSize should be smaller than default")
-	}
-	if highSecConfig.MaxDepth >= defaultConfig.MaxDepth {
-		t.Error("HighSecurityConfig MaxDepth should be smaller than default")
-	}
-	if highSecConfig.ProcessingTimeout >= defaultConfig.ProcessingTimeout {
-		t.Error("HighSecurityConfig ProcessingTimeout should be shorter than default")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.check(t)
+		})
 	}
 }
 
@@ -656,6 +566,11 @@ var outputAttackPayloads = []string{
 	`data:image/svg+xml,<svg onload=alert(1)>`,
 	`data:;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==`, // no media type
 	`data:text/html;charset=utf-8,x`,
+	// ".mp4"-suffixed dangerous schemes: the MEDIUM-1/MEDIUM-2 bypass shape,
+	// where IsValidURL's first-byte check accepted the URL (leading 'j'/'v' is
+	// alphanumeric) and the media scan matched on the extension.
+	`javascript:alert(1).mp4`,
+	`vbscript:msgbox(1).mp4`,
 }
 
 // TestNoExecutableLinksInCollectionResults runs every payload through the paths

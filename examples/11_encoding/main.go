@@ -2,9 +2,11 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"log"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/cybergodev/html"
 	"golang.org/x/text/encoding/charmap"
@@ -79,9 +81,38 @@ func main() {
 	fmt.Println()
 
 	// ============================================================
-	// 3. Supported encodings
+	// 3. UTF-16 (with and without a BOM)
 	// ============================================================
-	fmt.Println("3. Supported encodings")
+	fmt.Println("3. UTF-16 (with and without a BOM)")
+	fmt.Println("-----------------------------------")
+
+	// UTF-16 arrives from Windows APIs and some web sources. Both the BOM-marked
+	// and the BOM-less little-endian forms decode to the same UTF-8 text:
+	src := []rune(`<html><head><title>测试</title></head><body><article><h1>测试</h1><p>你好世界</p></article></body></html>`)
+	u16 := utf16.Encode(src)
+	le := make([]byte, 0, len(u16)*2)
+	for _, v := range u16 {
+		le = binary.LittleEndian.AppendUint16(le, v)
+	}
+	for _, fixture := range []struct {
+		label string
+		bytes []byte
+	}{
+		{"BOM-less LE", le},
+		{"BOM (FF FE)", append([]byte{0xFF, 0xFE}, le...)},
+	} {
+		r, err := html.Extract(fixture.bytes)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("  UTF-16LE %-12s → title=%q, text=%q\n", fixture.label, r.Title, compact(r.Text))
+	}
+	fmt.Println()
+
+	// ============================================================
+	// 4. Supported encodings
+	// ============================================================
+	fmt.Println("4. Supported encodings")
 	fmt.Println("----------------------")
 	fmt.Println("  Auto-detected from <meta charset>, or forced via Config.Encoding:")
 	fmt.Println("  UTF-8 / UTF-16, Windows-1250/1251/1252, ISO-8859-1..16,")
@@ -92,6 +123,7 @@ func main() {
 	fmt.Println("=== Summary ===")
 	fmt.Println("• Declare charset via <meta charset> for reliable auto-detection")
 	fmt.Println("• Force an encoding with Config.Encoding when the declaration is missing or wrong")
+	fmt.Println("• UTF-16 is detected automatically, with or without a BOM")
 }
 
 // compact collapses runs of whitespace into single spaces for tidy display.

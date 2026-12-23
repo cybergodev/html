@@ -1,4 +1,5 @@
-// Package table_test provides tests for the table package.
+// renderer_test.go — external-API tests (package table_test) for the table
+// package: TrackedBuilder, the Markdown/HTML renderers, and Processor.
 package table_test
 
 import (
@@ -13,6 +14,37 @@ import (
 // parseHTML is a helper to parse HTML string into nodes for testing.
 func parseHTML(s string) (*html.Node, error) {
 	return html.Parse(strings.NewReader(s))
+}
+
+// findTable parses htmlContent and returns its first <table> element, failing
+// the test when parsing fails or no table exists.
+func findTable(t *testing.T, htmlContent string) *html.Node {
+	t.Helper()
+	doc, err := parseHTML(htmlContent)
+	if err != nil {
+		t.Fatalf("Failed to parse HTML: %v", err)
+	}
+
+	var tableNode *html.Node
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if tableNode != nil {
+			return
+		}
+		if n.Type == html.ElementNode && n.Data == "table" {
+			tableNode = n
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+
+	if tableNode == nil {
+		t.Fatal("Failed to find table element")
+	}
+	return tableNode
 }
 
 // TestTrackedBuilder tests the TrackedBuilder functionality.
@@ -546,29 +578,7 @@ func TestProcessorWithRealHTML(t *testing.T) {
 	processor := table.NewProcessor(accessor, walker)
 
 	t.Run("extract simple table", func(t *testing.T) {
-		htmlContent := `<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>`
-		doc, err := parseHTML(htmlContent)
-		if err != nil {
-			t.Fatalf("Failed to parse HTML: %v", err)
-		}
-
-		// Find the table element
-		var tableNode *html.Node
-		var findTable func(*html.Node)
-		findTable = func(n *html.Node) {
-			if n.Type == html.ElementNode && n.Data == "table" {
-				tableNode = n
-				return
-			}
-			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				findTable(c)
-			}
-		}
-		findTable(doc)
-
-		if tableNode == nil {
-			t.Fatal("Failed to find table element")
-		}
+		tableNode := findTable(t, `<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>`)
 
 		tb := table.NewTrackedBuilder()
 
@@ -583,29 +593,9 @@ func TestProcessorWithRealHTML(t *testing.T) {
 	})
 
 	t.Run("extract table with alignment", func(t *testing.T) {
-		htmlContent := `<table><tr><td align="left">Left</td><td align="right">Right</td></tr></table>`
-		doc, err := parseHTML(htmlContent)
-		if err != nil {
-			t.Fatalf("Failed to parse HTML: %v", err)
-		}
-
-		// Find the table element
-		var tableNode *html.Node
-		var findTable func(*html.Node)
-		findTable = func(n *html.Node) {
-			if n.Type == html.ElementNode && n.Data == "table" {
-				tableNode = n
-				return
-			}
-			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				findTable(c)
-			}
-		}
-		findTable(doc)
-
-		if tableNode == nil {
-			t.Fatal("Failed to find table element")
-		}
+		tableNode := findTable(t, `<table><tr>`+
+			`<td align="left">Left</td><td align="center">Center</td>`+
+			`<td align="right">Right</td><td align="justify">Justify</td></tr></table>`)
 
 		tb := table.NewTrackedBuilder()
 
@@ -617,32 +607,21 @@ func TestProcessorWithRealHTML(t *testing.T) {
 		if !strings.Contains(output, "Left") || !strings.Contains(output, "Right") {
 			t.Error("Expected cell content in output")
 		}
+		// The align attributes vote per column: col 0 -> ":---", col 1 -> ":--:",
+		// col 2 -> "---:"; AlignJustify votes but renders as plain "---".
+		if !strings.Contains(output, ":---") {
+			t.Errorf("Expected left alignment marker ':---' in output:\n%s", output)
+		}
+		if !strings.Contains(output, ":--:") {
+			t.Errorf("Expected center alignment marker ':--:' in output:\n%s", output)
+		}
+		if !strings.Contains(output, "---:") {
+			t.Errorf("Expected right alignment marker '---:' in output:\n%s", output)
+		}
 	})
 
 	t.Run("extract table as HTML format", func(t *testing.T) {
-		htmlContent := `<table><tr><th>Header</th></tr><tr><td>Data</td></tr></table>`
-		doc, err := parseHTML(htmlContent)
-		if err != nil {
-			t.Fatalf("Failed to parse HTML: %v", err)
-		}
-
-		// Find the table element
-		var tableNode *html.Node
-		var findTable func(*html.Node)
-		findTable = func(n *html.Node) {
-			if n.Type == html.ElementNode && n.Data == "table" {
-				tableNode = n
-				return
-			}
-			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				findTable(c)
-			}
-		}
-		findTable(doc)
-
-		if tableNode == nil {
-			t.Fatal("Failed to find table element")
-		}
+		tableNode := findTable(t, `<table><tr><th>Header</th></tr><tr><td>Data</td></tr></table>`)
 
 		tb := table.NewTrackedBuilder()
 
@@ -657,29 +636,7 @@ func TestProcessorWithRealHTML(t *testing.T) {
 	})
 
 	t.Run("extract table with colspan", func(t *testing.T) {
-		htmlContent := `<table><tr><td colspan="2">Spanning</td></tr><tr><td>A</td><td>B</td></tr></table>`
-		doc, err := parseHTML(htmlContent)
-		if err != nil {
-			t.Fatalf("Failed to parse HTML: %v", err)
-		}
-
-		// Find the table element
-		var tableNode *html.Node
-		var findTable func(*html.Node)
-		findTable = func(n *html.Node) {
-			if n.Type == html.ElementNode && n.Data == "table" {
-				tableNode = n
-				return
-			}
-			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				findTable(c)
-			}
-		}
-		findTable(doc)
-
-		if tableNode == nil {
-			t.Fatal("Failed to find table element")
-		}
+		tableNode := findTable(t, `<table><tr><td colspan="2">Spanning</td></tr><tr><td>A</td><td>B</td></tr></table>`)
 
 		tb := table.NewTrackedBuilder()
 
@@ -843,31 +800,6 @@ func (m *mockNodeWalker) Walk(node *html.Node, callback func(*html.Node) bool) {
 func TestRenderHelperFunctions(t *testing.T) {
 	t.Parallel()
 
-	t.Run("markdown table with complex structure", func(t *testing.T) {
-		tb := table.NewTrackedBuilder()
-
-		r := &table.MarkdownRenderer{}
-		tableData := [][]table.CellData{
-			{{Text: "A", IsHeader: true, Align: table.AlignLeft}, {Text: "B", IsHeader: true, Align: table.AlignCenter}, {Text: "C", IsHeader: true, Align: table.AlignRight}},
-			{{Text: "1", Align: table.AlignLeft}, {Text: "2", Align: table.AlignCenter}, {Text: "3", Align: table.AlignRight}},
-			{{Text: "Longer content here", Align: table.AlignDefault}, {Text: "X", Align: table.AlignDefault}, {Text: "Y", Align: table.AlignDefault}},
-		}
-
-		r.Render(tableData, tb, 3)
-		output := tb.String()
-
-		// Check alignment markers (center uses :---: format)
-		if !strings.Contains(output, ":---") {
-			t.Error("Expected left alignment marker")
-		}
-		if !strings.Contains(output, "---:") {
-			t.Error("Expected right alignment marker")
-		}
-		// Center alignment is also marked with : at start
-		// The exact format depends on the implementation
-		t.Logf("Output for debugging: %s", output)
-	})
-
 	t.Run("markdown table with empty cells", func(t *testing.T) {
 		tb := table.NewTrackedBuilder()
 
@@ -927,36 +859,6 @@ func TestRenderHelperFunctions(t *testing.T) {
 
 		if !strings.Contains(output, "text-align:justify") {
 			t.Error("Expected justify alignment style")
-		}
-	})
-}
-
-// TestTableWithDifferentWidths tests tables with varying column widths.
-func TestTableWithDifferentWidths(t *testing.T) {
-	t.Parallel()
-
-	t.Run("markdown table width handling", func(t *testing.T) {
-		tb := table.NewTrackedBuilder()
-
-		r := &table.MarkdownRenderer{}
-		// Simulate structure row with widths
-		tableData := [][]table.CellData{
-			{{Text: "Short", IsHeader: true}, {Text: "Medium Length Header", IsHeader: true}},
-			{{Text: "A", Align: table.AlignDefault}, {Text: "B", Align: table.AlignDefault}},
-		}
-
-		r.Render(tableData, tb, 2)
-		output := tb.String()
-
-		// The rendered table must carry both headers and both body cells, not
-		// merely emit pipes.
-		for _, want := range []string{"Short", "Medium Length Header", "A", "B"} {
-			if !strings.Contains(output, want) {
-				t.Errorf("rendered table missing %q:\n%s", want, output)
-			}
-		}
-		if !strings.Contains(output, "|") {
-			t.Error("Expected table pipe characters")
 		}
 	})
 }
@@ -1061,26 +963,6 @@ func TestHTMLTableEdgeCases(t *testing.T) {
 
 		if !strings.Contains(output, "<table>") {
 			t.Error("Expected table tag")
-		}
-	})
-
-	t.Run("table with rowspan and colspan", func(t *testing.T) {
-		tb := table.NewTrackedBuilder()
-
-		r := &table.HTMLRenderer{}
-		tableData := [][]table.CellData{
-			{{Text: "Multi-span", Rowspan: 2, Colspan: 2, OriginalColspan: 2, IsHeader: true}},
-			{},
-		}
-
-		r.Render(tableData, tb, 2)
-		output := tb.String()
-
-		if !strings.Contains(output, `rowspan="2"`) {
-			t.Error("Expected rowspan attribute")
-		}
-		if !strings.Contains(output, `colspan="2"`) {
-			t.Error("Expected colspan attribute")
 		}
 	})
 

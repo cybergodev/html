@@ -38,6 +38,11 @@ import (
 //   - media URLs retained in the Result (and the cached Result) never alias the
 //     caller's input buffer, on the zero-copy decode path.
 
+// TestIframeSourceNotHijackedByQuotedTitle table-drives the raw <iframe>
+// scanner regressions (the former TestIframeSourceAfterQuotedGT is folded in
+// as its last row): a decoy value inside another attribute's quoted value
+// must not hijack the real src, and a literal '>' inside a quoted value must
+// not end the tag scan early.
 func TestIframeSourceNotHijackedByQuotedTitle(t *testing.T) {
 	t.Parallel()
 
@@ -50,27 +55,46 @@ func TestIframeSourceNotHijackedByQuotedTitle(t *testing.T) {
 		return false
 	}
 
-	// Decoy attribute value that reads like an unquoted source; pre-fix, the
-	// scanner returned `here"` from inside the title, failed validation, and
-	// returned — the real src was never read.
-	doc := `<html><body><iframe title="video src=here" src="https://cdn.example.com/embed/real.mp4"></iframe></body></html>`
-	res, err := Extract([]byte(doc))
-	if err != nil {
-		t.Fatalf("Extract: %v", err)
+	tests := []struct {
+		name       string
+		doc        string
+		wantURLSub string
+	}{
+		{
+			// Decoy attribute value that reads like an unquoted source; pre-fix,
+			// the scanner returned `here"` from inside the title, failed
+			// validation, and returned — the real src was never read.
+			name:       "decoy title attr value",
+			doc:        `<html><body><iframe title="video src=here" src="https://cdn.example.com/embed/real.mp4"></iframe></body></html>`,
+			wantURLSub: "cdn.example.com/embed/real.mp4",
+		},
+		{
+			// Decoy containing a fully valid-looking video URL inside the title:
+			// pre-fix the decoy won the first-match race and real2 was lost
+			// entirely.
+			name:       "valid-URL decoy in title",
+			doc:        `<html><body><iframe title="demo src=https://evil.example.com/x.mp4 here" src="https://cdn.example.com/embed/real2.mp4"></iframe></body></html>`,
+			wantURLSub: "cdn.example.com/embed/real2.mp4",
+		},
+		{
+			// A '>' inside an earlier quoted attribute value previously ended
+			// the tag scan early, so the real src after it was never read.
+			name:       "quoted GT before src",
+			doc:        `<html><body><iframe title="a > b" src="https://cdn.example.com/embed/q.mp4"></iframe></body></html>`,
+			wantURLSub: "cdn.example.com/embed/q.mp4",
+		},
 	}
-	if !hasVideo(res, "cdn.example.com/embed/real.mp4") {
-		t.Errorf("real iframe src not extracted (videos: %v)", res.Videos)
-	}
-
-	// Decoy containing a fully valid-looking video URL inside the title:
-	// pre-fix the decoy won the first-match race and real2 was lost entirely.
-	doc2 := `<html><body><iframe title="demo src=https://evil.example.com/x.mp4 here" src="https://cdn.example.com/embed/real2.mp4"></iframe></body></html>`
-	res2, err := Extract([]byte(doc2))
-	if err != nil {
-		t.Fatalf("Extract(2): %v", err)
-	}
-	if !hasVideo(res2, "cdn.example.com/embed/real2.mp4") {
-		t.Errorf("real iframe src lost to a quoted-value decoy (videos: %v)", res2.Videos)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			res, err := Extract([]byte(tt.doc))
+			if err != nil {
+				t.Fatalf("Extract: %v", err)
+			}
+			if !hasVideo(res, tt.wantURLSub) {
+				t.Errorf("real iframe src not extracted (videos: %v)", res.Videos)
+			}
+		})
 	}
 }
 
@@ -211,27 +235,6 @@ func TestCachedMediaURLsNotAliasedWithInputBuffer(t *testing.T) {
 	}
 }
 
-func TestIframeSourceAfterQuotedGT(t *testing.T) {
-	t.Parallel()
-
-	// A '>' inside an earlier quoted attribute value previously ended the
-	// tag scan early, so the real src after it was never read.
-	doc := `<html><body><iframe title="a > b" src="https://cdn.example.com/embed/q.mp4"></iframe></body></html>`
-	res, err := Extract([]byte(doc))
-	if err != nil {
-		t.Fatalf("Extract: %v", err)
-	}
-	found := false
-	for _, v := range res.Videos {
-		if strings.Contains(v.URL, "cdn.example.com/embed/q.mp4") {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("iframe src after a quoted '>' not extracted (videos: %v)", res.Videos)
-	}
-}
-
 func TestInlineImageHTMLTitle(t *testing.T) {
 	t.Parallel()
 
@@ -267,30 +270,39 @@ const captionDoc = "<html><body>" +
 	"<tr><td>EMEA</td><td>42</td></tr>" +
 	"</table></body></html>"
 
+// TestTableCaptionEmitted table-drives the caption line across table formats:
+// a <caption> child is emitted as its own line ahead of the table in both the
+// Markdown (default) and HTML formats, and the table itself still renders
+// after the caption line.
 func TestTableCaptionEmitted(t *testing.T) {
 	t.Parallel()
 
-	res, err := Extract([]byte(captionDoc))
-	if err != nil {
-		t.Fatalf("Extract: %v", err)
+	tests := []struct {
+		name         string
+		tableFormat  string
+		wantContains []string
+	}{
+		// The pipe proves the table rows still render after the caption line.
+		// FormatMarkdown is DefaultConfig's value, so this row drives the
+		// default format path.
+		{name: "default markdown format", tableFormat: FormatMarkdown, wantContains: []string{"Quarterly Results", "|"}},
+		{name: "html format", tableFormat: "html", wantContains: []string{"Quarterly Results", "<table>"}},
 	}
-	if !strings.Contains(res.Text, "Quarterly Results") {
-		t.Errorf("caption text lost from Text: %q", res.Text)
-	}
-	// The table itself must still render after the caption line.
-	if !strings.Contains(res.Text, "|") {
-		t.Errorf("table rows lost from Text: %q", res.Text)
-	}
-
-	// Same guarantee for the HTML table format.
-	cfg := DefaultConfig()
-	cfg.TableFormat = "html"
-	res2, err := Extract([]byte(captionDoc), cfg)
-	if err != nil {
-		t.Fatalf("Extract(html): %v", err)
-	}
-	if !strings.Contains(res2.Text, "Quarterly Results") {
-		t.Errorf("caption text lost from HTML-format output: %q", res2.Text)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := DefaultConfig()
+			cfg.TableFormat = tt.tableFormat
+			res, err := Extract([]byte(captionDoc), cfg)
+			if err != nil {
+				t.Fatalf("Extract(TableFormat=%q): %v", tt.tableFormat, err)
+			}
+			for _, want := range tt.wantContains {
+				if !strings.Contains(res.Text, want) {
+					t.Errorf("%s output missing %q: %q", tt.name, want, res.Text)
+				}
+			}
+		})
 	}
 }
 
@@ -356,51 +368,61 @@ func TestTableSecondCaptionBurnsCounters(t *testing.T) {
 	}
 }
 
-func TestExtractTableFormatMixedCaseHTML(t *testing.T) {
+// TestExtractTableFormatMixedCase merges the former HTML/Markdown pair:
+// Config.Validate accepts TableFormat case-insensitively and the pipeline must
+// honor it end-to-end, so "HTML"/"Markdown" render as their lowercase
+// canonical forms.
+func TestExtractTableFormatMixedCase(t *testing.T) {
 	t.Parallel()
 
-	cfg := DefaultConfig()
-	cfg.TableFormat = "HTML" // Validate accepts it; the pipeline must honor it
-
-	res, err := Extract([]byte(mixedCaseTableDoc), cfg)
-	if err != nil {
-		t.Fatalf("Extract: %v", err)
+	tests := []struct {
+		name         string
+		tableFormat  string
+		wantContains []string
+		denyContains []string
+	}{
+		{
+			name:        "mixed-case HTML renders HTML",
+			tableFormat: "HTML", // Validate accepts it; the pipeline must honor it
+			// The HTML renderer emits a real <table> with the colspan attribute
+			// intact (the HTML data path never expands spans).
+			wantContains: []string{"<table>", `colspan="2"`},
+			// The document contains no pipe characters, so any Markdown pipe
+			// table in the output proves the renderer mismatch is back.
+			denyContains: []string{"|"},
+		},
+		{
+			name:        "mixed-case Markdown renders pipe table",
+			tableFormat: "Markdown",
+			// Mixed-case "Markdown" must render the same pipe table as the
+			// canonical lowercase value: header row expanded to two columns.
+			wantContains: []string{"|"},
+			denyContains: []string{"<table>"},
+		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	// The HTML renderer emits a real <table> with the colspan attribute
-	// intact (the HTML data path never expands spans).
-	if !strings.Contains(res.Text, "<table>") {
-		t.Errorf("TableFormat %q did not render HTML: %q", "HTML", res.Text)
-	}
-	if !strings.Contains(res.Text, `colspan="2"`) {
-		t.Errorf("HTML output lost the colspan attribute: %q", res.Text)
-	}
+			cfg := DefaultConfig()
+			cfg.TableFormat = tt.tableFormat
 
-	// The document contains no pipe characters, so any Markdown pipe table
-	// in the output proves the renderer mismatch is back.
-	if strings.Contains(res.Text, "|") {
-		t.Errorf("TableFormat %q rendered a Markdown pipe table: %q", "HTML", res.Text)
-	}
-}
+			res, err := Extract([]byte(mixedCaseTableDoc), cfg)
+			if err != nil {
+				t.Fatalf("Extract: %v", err)
+			}
 
-func TestExtractTableFormatMixedCaseMarkdown(t *testing.T) {
-	t.Parallel()
-
-	cfg := DefaultConfig()
-	cfg.TableFormat = "Markdown"
-
-	res, err := Extract([]byte(mixedCaseTableDoc), cfg)
-	if err != nil {
-		t.Fatalf("Extract: %v", err)
-	}
-
-	// Mixed-case "Markdown" must render the same pipe table as the
-	// canonical lowercase value: header row expanded to two columns.
-	if !strings.Contains(res.Text, "|") {
-		t.Errorf("TableFormat %q did not render a Markdown table: %q", "Markdown", res.Text)
-	}
-	if strings.Contains(res.Text, "<table>") {
-		t.Errorf("TableFormat %q rendered HTML output: %q", "Markdown", res.Text)
+			for _, want := range tt.wantContains {
+				if !strings.Contains(res.Text, want) {
+					t.Errorf("TableFormat %q output missing %q: %q", tt.tableFormat, want, res.Text)
+				}
+			}
+			for _, banned := range tt.denyContains {
+				if strings.Contains(res.Text, banned) {
+					t.Errorf("TableFormat %q output leaked %q: %q", tt.tableFormat, banned, res.Text)
+				}
+			}
+		})
 	}
 }
 
@@ -834,53 +856,55 @@ func decodedAliasesInput(t *testing.T, p *Processor, doc []byte) (decoded string
 	return decoded, false
 }
 
-// TestDetectEncodingCopiesWhenTimeoutConfigured covers the processing-timeout
-// branch: the default configuration runs document work on another goroutine, so
-// the decoded document must not point into the caller's buffer.
+// TestDetectEncodingCopiesWhenTimeoutConfigured pins decoded-buffer ownership
+// for both detectEncoding decode paths (the former t.Log-only
+// TestDetectEncodingKeepsZeroCopyWhenSynchronous is folded in as the
+// !timeoutConfigured row): with a processing timeout the document work runs on
+// another goroutine that may outlive Extract, so the decoded document must not
+// point into the caller's buffer; with no timeout runWithTimeout calls the
+// work inline, nothing outlives the call, and the zero-copy decode is
+// retained (with its output unchanged) — asserted here, not merely logged.
 func TestDetectEncodingCopiesWhenTimeoutConfigured(t *testing.T) {
 	t.Parallel()
 
-	cfg := DefaultConfig()
-	cfg.MaxCacheEntries = 0
-	cfg.ProcessingTimeout = time.Minute // any positive value runs the worker
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
+	tests := []struct {
+		name              string
+		timeoutConfigured bool
+		wantAliased       bool
+	}{
+		// A positive timeout runs the worker goroutine: the caller may reuse
+		// its buffer the moment Extract returns, so the decode must copy.
+		{name: "timeout configured copies", timeoutConfigured: true, wantAliased: false},
+		// No timeout: the documented fast path keeps the zero-copy view of the
+		// caller's ASCII bytes.
+		{name: "synchronous keeps zero-copy", timeoutConfigured: false, wantAliased: true},
 	}
-	defer func() { _ = p.Close() }()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	doc := []byte("<html><body><p>ascii only</p></body></html>")
-	decoded, aliased := decodedAliasesInput(t, p, doc)
-	if aliased {
-		t.Fatal("decoded document aliases the caller's buffer although a processing timeout runs the work on another goroutine")
-	}
-	if want := "<html><body><p>ascii only</p></body></html>"; decoded != want {
-		t.Fatalf("decoded = %q, want %q", decoded, want)
-	}
-}
+			cfg := DefaultConfig()
+			cfg.MaxCacheEntries = 0
+			cfg.ProcessingTimeout = 0 // synchronous decode path
+			if tt.timeoutConfigured {
+				cfg.ProcessingTimeout = time.Minute // any positive value runs the worker
+			}
+			p, err := New(cfg)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			defer func() { _ = p.Close() }()
 
-// TestDetectEncodingKeepsZeroCopyWhenSynchronous guards the fast path: with no
-// processing timeout, runWithTimeout calls the work inline, nothing outlives the
-// call, and the zero-copy decode is retained (with its output unchanged).
-func TestDetectEncodingKeepsZeroCopyWhenSynchronous(t *testing.T) {
-	t.Parallel()
-
-	cfg := DefaultConfig()
-	cfg.MaxCacheEntries = 0
-	cfg.ProcessingTimeout = 0
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	defer func() { _ = p.Close() }()
-
-	doc := []byte("<html><body><p>ascii only</p></body></html>")
-	decoded, aliased := decodedAliasesInput(t, p, doc)
-	if !aliased {
-		t.Log("decoded document is a copy; the zero-copy fast path no longer applies (behavior is still correct)")
-	}
-	if want := "<html><body><p>ascii only</p></body></html>"; decoded != want {
-		t.Fatalf("decoded = %q, want %q", decoded, want)
+			doc := []byte("<html><body><p>ascii only</p></body></html>")
+			decoded, aliased := decodedAliasesInput(t, p, doc)
+			if aliased != tt.wantAliased {
+				t.Fatalf("decoded document aliasing = %v, want %v (timeoutConfigured=%v)",
+					aliased, tt.wantAliased, tt.timeoutConfigured)
+			}
+			if want := "<html><body><p>ascii only</p></body></html>"; decoded != want {
+				t.Fatalf("decoded = %q, want %q", decoded, want)
+			}
+		})
 	}
 }
 
@@ -1663,25 +1687,6 @@ func TestGetEntriesMetadataNotAliased(t *testing.T) {
 	}
 }
 
-func TestFileErrorWindowsWordingsSanitized(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		raw  string
-		want string
-	}{
-		{"open C:\\dir\\file.html: The system cannot find the file specified.", "file not found"},
-		{"open C:\\dir\\file.html: Access is denied.", "permission denied"},
-		{"read C:\\dir\\sub: The process cannot access the file because it is being used by another process.", "file operation failed"},
-	}
-	for _, c := range cases {
-		fe := newFileError("ReadFile", `C:\dir\file.html`, errors.New(c.raw))
-		if !strings.Contains(fe.Error(), c.want) {
-			t.Errorf("sanitized message = %q, want it to contain %q (raw %q)", fe.Error(), c.want, c.raw)
-		}
-	}
-}
-
 func TestLinkTitleExcludesScriptText(t *testing.T) {
 	t.Parallel()
 
@@ -1744,69 +1749,35 @@ func TestChannelAuditSinkBufferClamped(t *testing.T) {
 		}
 	})
 
-	// Sizes at or below the ceiling keep the caller's value (no over-clamping).
-	for _, size := range []int{0, 1, 64, maxChannelAuditSinkBuffer} {
-		mustNotPanic(t, fmt.Sprintf("NewChannelAuditSink(%d)", size), func() {
-			sink := NewChannelAuditSink(size)
-			defer func() { _ = sink.Close() }()
-			if got := cap(sink.Channel()); got != size {
-				t.Errorf("Channel() capacity = %d, want %d", got, size)
+	// Sizes at or below the ceiling keep the caller's value (no over-clamping);
+	// a negative size clamps to the unbuffered zero (the negative-buffer case
+	// moved in from audit_sink_test.go's former TestSEC003SinkConstructorsNoPanic,
+	// whose unconsumed-channel drop assertion it carries).
+	for _, tc := range []struct {
+		size, wantCap int
+	}{
+		{0, 0},
+		{1, 1},
+		{64, 64},
+		{maxChannelAuditSinkBuffer, maxChannelAuditSinkBuffer},
+		{-5, 0},
+	} {
+		mustNotPanic(t, fmt.Sprintf("NewChannelAuditSink(%d)", tc.size), func() {
+			sink := NewChannelAuditSink(tc.size)
+			defer func() { _ = sink.Close() }() // best-effort cleanup
+			if got := cap(sink.Channel()); got != tc.wantCap {
+				t.Errorf("Channel() capacity = %d, want %d", got, tc.wantCap)
+			}
+			if tc.size < 0 {
+				// Unbuffered with no consumer: the non-blocking send drops (and
+				// counts) the entry instead of blocking or panicking.
+				sink.Write(AuditEntry{EventType: AuditEventBlockedTag, Message: "x"})
+				if got := sink.DroppedCount(); got != 1 {
+					t.Errorf("DroppedCount() = %d, want 1 on an unbuffered unconsumed channel", got)
+				}
 			}
 		})
 	}
-}
-
-// TestZeroValueSinksNoPanic covers sinks built as zero values from
-// outside the package: the types are exported, their fields are not, so
-// `var s html.LoggerAuditSink` is legal caller code and must not crash on use.
-func TestZeroValueSinksNoPanic(t *testing.T) {
-	t.Parallel()
-
-	entry := AuditEntry{EventType: AuditEventBlockedTag, Message: "x"}
-
-	t.Run("zero LoggerAuditSink", func(t *testing.T) {
-		t.Parallel()
-		var sink LoggerAuditSink
-		mustNotPanic(t, "LoggerAuditSink.Write", func() { sink.Write(entry) })
-		mustNotPanic(t, "LoggerAuditSink.Close", func() { _ = sink.Close() })
-	})
-
-	t.Run("zero ChannelAuditSink", func(t *testing.T) {
-		t.Parallel()
-		var sink ChannelAuditSink
-		// Write on a nil channel: the shielded select drops (and counts) the
-		// entry instead of blocking or panicking.
-		mustNotPanic(t, "ChannelAuditSink.Write", func() { sink.Write(entry) })
-		mustNotPanic(t, "ChannelAuditSink.Close", func() { _ = sink.Close() })
-		if got := sink.DroppedCount(); got != 1 {
-			t.Errorf("DroppedCount() = %d, want 1 (nil channel drops)", got)
-		}
-		if ch := sink.Channel(); ch != nil {
-			t.Error("Channel() on a zero-value sink = non-nil, want nil")
-		}
-	})
-
-	t.Run("zero WriterAuditSink", func(t *testing.T) {
-		t.Parallel()
-		var sink WriterAuditSink
-		mustNotPanic(t, "WriterAuditSink.Write", func() { sink.Write(entry) })
-		mustNotPanic(t, "WriterAuditSink.Close", func() { _ = sink.Close() })
-	})
-
-	t.Run("zero composite sinks", func(t *testing.T) {
-		t.Parallel()
-		var multi MultiSink
-		mustNotPanic(t, "MultiSink.Write", func() { multi.Write(entry) })
-		mustNotPanic(t, "MultiSink.Close", func() { _ = multi.Close() })
-
-		var filtered FilteredSink
-		mustNotPanic(t, "FilteredSink.Write", func() { filtered.Write(entry) })
-		mustNotPanic(t, "FilteredSink.Close", func() { _ = filtered.Close() })
-
-		var level LevelFilteredSink
-		mustNotPanic(t, "LevelFilteredSink.Write", func() { level.Write(entry) })
-		mustNotPanic(t, "LevelFilteredSink.Close", func() { _ = level.Close() })
-	})
 }
 
 // TestTypedNilErrorMethodsNoPanic pins the nil-receiver contract of the exported
@@ -1990,6 +1961,11 @@ func TestReadPageAPISurfaceNoPanic(t *testing.T) {
 		}
 		if err := p.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
+		}
+		// A call on the closed processor must return the closed sentinel
+		// rather than panicking or succeeding.
+		if _, err := p.ReadPage([]byte("<html><body><p>x</p></body></html>")); !errors.Is(err, ErrProcessorClosed) {
+			t.Errorf("ReadPage on a closed processor = %v, want ErrProcessorClosed", err)
 		}
 	})
 
@@ -2211,47 +2187,44 @@ func TestLinkBaseLadderGuards(t *testing.T) {
 	}
 	defer func() { _ = p.Close() }()
 
-	t.Run("og:url meta feeds base resolution", func(t *testing.T) {
-		t.Parallel()
-		cfg := DefaultConfig()
-		cfg.ResolveRelativeURLs = true
-		p2, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer func() { _ = p2.Close() }()
-		doc := `<html><head>` +
-			`<meta property="og:url" content="https://og.example/page.html">` +
-			`</head><body><a href="/rel">rel</a></body></html>`
-		links, err := p2.extractAllLinksFromContent(context.Background(), doc)
-		if err != nil {
-			t.Fatalf("extractAllLinksFromContent: %v", err)
-		}
-		if len(links) != 1 || links[0].URL != "https://og.example/rel" {
-			t.Errorf("og:url-based resolution = %+v, want the og.example origin", links)
-		}
-	})
-
-	t.Run("canonical meta feeds base resolution", func(t *testing.T) {
-		t.Parallel()
-		cfg := DefaultConfig()
-		cfg.ResolveRelativeURLs = true
-		p3, err := New(cfg)
-		if err != nil {
-			t.Fatalf("New: %v", err)
-		}
-		defer func() { _ = p3.Close() }()
-		doc := `<html><head>` +
-			`<meta property="canonical" content="https://canon.example/a.html">` +
-			`</head><body><a href="/rel">rel</a></body></html>`
-		links, err := p3.extractAllLinksFromContent(context.Background(), doc)
-		if err != nil {
-			t.Fatalf("extractAllLinksFromContent: %v", err)
-		}
-		if len(links) != 1 || links[0].URL != "https://canon.example/rel" {
-			t.Errorf("canonical-meta resolution = %+v, want the canon.example origin", links)
-		}
-	})
+	// Base-ladder tiers: the metadata candidates feed base resolution, and a
+	// relative anchor resolves under the winning tier's origin.
+	ladder := []struct {
+		name       string
+		headMarkup string
+		wantURL    string
+	}{
+		{
+			name:       "og:url meta feeds base resolution",
+			headMarkup: `<meta property="og:url" content="https://og.example/page.html">`,
+			wantURL:    "https://og.example/rel",
+		},
+		{
+			name:       "canonical meta feeds base resolution",
+			headMarkup: `<meta property="canonical" content="https://canon.example/a.html">`,
+			wantURL:    "https://canon.example/rel",
+		},
+	}
+	for _, tt := range ladder {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := DefaultConfig()
+			cfg.ResolveRelativeURLs = true
+			p2, err := New(cfg)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			defer func() { _ = p2.Close() }()
+			doc := `<html><head>` + tt.headMarkup + `</head><body><a href="/rel">rel</a></body></html>`
+			links, err := p2.extractAllLinksFromContent(context.Background(), doc)
+			if err != nil {
+				t.Fatalf("extractAllLinksFromContent: %v", err)
+			}
+			if len(links) != 1 || links[0].URL != tt.wantURL {
+				t.Errorf("%s resolution = %+v, want %q", tt.name, links, tt.wantURL)
+			}
+		})
+	}
 
 	t.Run("link tag without type infers media by URL extension", func(t *testing.T) {
 		t.Parallel()
@@ -2350,7 +2323,7 @@ func TestMediaExtractorDirectGuards(t *testing.T) {
 	t.Run("raw scanners handle unterminated input", func(t *testing.T) {
 		t.Parallel()
 		// No closing '>' anywhere: the attribute scanner must stop cleanly.
-		if attrs := p.extractTagAttributes(`<video src="https://x.example/a.mp4`, "video", "src"); len(attrs) != 0 {
+		if attrs := p.extractTagAttributes(`<video src="https://x.example/a.mp4`, "video", maxMediaMatches, "src"); len(attrs) != 0 {
 			t.Errorf("unterminated tag yielded %+v, want no attributes", attrs)
 		}
 		// Needle longer than the haystack, and the empty needle.

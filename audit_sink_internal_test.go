@@ -1,6 +1,6 @@
 package html
 
-// audit_sink_test.go — tests for the built-in AuditSink implementations
+// audit_sink_internal_test.go — tests for the built-in AuditSink implementations
 // (logger, writer, channel, multi, filtered, level-filtered) and the
 // auditCollector record/retention contract, including the D-002 P2
 // audit-hardening regressions: field caps on Record, the MaxRawValueLength
@@ -103,27 +103,6 @@ func (r *recordingSink) count() int {
 
 // TestFilteredSink covers NewFilteredSink, FilteredSink.Write (both filter-pass
 // and filter-reject branches), and FilteredSink.Close.
-// panickingWriteSink is a MultiSink child whose Write always panics; its
-// Close still succeeds so Close-focused tests can reuse it if they want.
-type panickingWriteSink struct{}
-
-func (panickingWriteSink) Write(AuditEntry) { panic("boom") }
-func (panickingWriteSink) Close() error     { return nil }
-
-func TestMultiSinkWriteIsolatesPanickingChild(t *testing.T) {
-	t.Parallel()
-
-	// One panicking child must not starve the sinks after it of the entry:
-	// fan-out delivery is per-child panic-isolated, so the recording sink
-	// still receives what the panicking one aborted mid-loop.
-	rec := &recordingSink{}
-	multi := NewMultiSink(panickingWriteSink{}, rec)
-	multi.Write(AuditEntry{Message: "m"}) // must not panic
-	if rec.count() != 1 {
-		t.Fatalf("entry not delivered past the panicking child: count=%d", rec.count())
-	}
-}
-
 func TestFilteredSink(t *testing.T) {
 	t.Parallel()
 
@@ -287,108 +266,171 @@ func TestMultiSinkCloseAggregatesErrors(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// MultiSink
+// ---------------------------------------------------------------------------
+
+// panickingWriteSink is a MultiSink child whose Write always panics; its
+// Close still succeeds so Close-focused tests can reuse it if they want.
+type panickingWriteSink struct{}
+
+func (panickingWriteSink) Write(AuditEntry) { panic("boom") }
+func (panickingWriteSink) Close() error     { return nil }
+
+// TestMultiSinkWriteIsolatesPanickingChild pins the per-child panic isolation
+// of MultiSink.Write.
+func TestMultiSinkWriteIsolatesPanickingChild(t *testing.T) {
+	t.Parallel()
+
+	// One panicking child must not starve the sinks after it of the entry:
+	// fan-out delivery is per-child panic-isolated, so the recording sink
+	// still receives what the panicking one aborted mid-loop.
+	rec := &recordingSink{}
+	multi := NewMultiSink(panickingWriteSink{}, rec)
+	multi.Write(AuditEntry{Message: "m"}) // must not panic
+	if rec.count() != 1 {
+		t.Fatalf("entry not delivered past the panicking child: count=%d", rec.count())
+	}
+}
+
+// ---------------------------------------------------------------------------
 // AuditCollector — integration: RecordBlockedTag/Attr/URL via sanitization
 // ---------------------------------------------------------------------------
 
-// TestAuditRecorderViaExtraction exercises the *auditCollector recorder
-// methods (RecordBlockedTag/Attr/URL, all at 0%) by running extraction with
-// audit enabled on HTML containing dangerous tags, attributes, and URLs. The
-// sanitizer calls the adapter, which forwards to the collector.
-func TestAuditRecorderViaExtraction(t *testing.T) {
+// TestAuditRecorderExtractionLifecycle merges the former
+// TestAuditRecorderViaExtraction and TestProcessorAuditMethodsWithAuditEnabled:
+// the *auditCollector recorder methods (RecordBlockedTag/Attr/URL) are exercised
+// end-to-end — extraction with audit enabled on dangerous HTML feeds the
+// sanitizer → adapter → collector → GetAuditLog path — and ClearAuditLog
+// round-trips the log back to empty. GetAuditLog on a processor built WITHOUT
+// audit is pinned too: New always installs a collector, so the documented
+// contract is an empty NON-nil slice (use the entry count, not a nil check,
+// to distinguish the two).
+func TestAuditRecorderExtractionLifecycle(t *testing.T) {
 	t.Parallel()
 
-	cfg := DefaultConfig()
-	cfg.Audit = AuditConfig{
-		Enabled:           true,
-		LogBlockedTags:    true,
-		LogBlockedAttrs:   true,
-		LogBlockedURLs:    true,
-		IncludeRawValues:  true,
-		MaxRawValueLength: 200,
-	}
-
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() failed: %v", err)
-	}
-	defer func() { _ = p.Close() }()
-
-	// HTML with dangerous content that triggers sanitization audit events.
-	dangerousHTML := []byte(`<html><body>
-		<script>alert('xss')</script>
-		<div onclick="evil()">content</div>
-		<a href="javascript:alert(1)">click</a>
-		<p>Safe content</p>
-	</body></html>`)
-
-	_, _ = p.Extract(dangerousHTML)
-
-	entries := p.GetAuditLog()
-
-	// At least one entry must have been recorded through the adapter.
-	if len(entries) == 0 {
-		t.Fatal("expected audit entries from sanitization, got 0")
-	}
-
-	// Verify at least one blocked-tag event (script).
-	hasBlockedTag := false
-	for _, e := range entries {
-		if e.EventType == AuditEventBlockedTag {
-			hasBlockedTag = true
-			break
-		}
-	}
-	if !hasBlockedTag {
-		t.Error("expected at least one blocked_tag event from <script> removal")
-	}
-
-	// Exercise Wait (no-op, but should be safe).
-	p.audit.Wait()
-}
-
-// TestAuditRecorderAdapterNilCollector verifies the nil-collector branches of
-// auditRecorderAdapter are safe.
-func TestAuditRecorderNilCollector(t *testing.T) {
-	t.Parallel()
-
-	// *auditCollector itself satisfies internal.AuditRecorder, and every
-	// Record method is nil-receiver safe (the former forwarding adapter's
-	// only added value).
-	var c *auditCollector
-	c.RecordBlockedTag("script") // must not panic
-	c.RecordBlockedAttr("onclick", "evil()")
-	c.RecordBlockedURL("javascript:alert(1)", "xss")
-}
-
-// TestAuditCollectorRecordPathTraversal covers RecordPathTraversal through both
-// the enabled and disabled paths.
-func TestAuditCollectorRecordPathTraversal(t *testing.T) {
-	t.Parallel()
-
-	t.Run("records when enabled", func(t *testing.T) {
+	t.Run("audit enabled records blocked tags", func(t *testing.T) {
 		t.Parallel()
-		cfg := AuditConfig{Enabled: true, LogPathTraversal: true}
-		c := newAuditCollector(cfg)
-		defer func() { _ = c.Close() }()
 
-		c.RecordPathTraversal("../../../etc/passwd")
-		entries := c.GetEntries()
-		if len(entries) != 1 {
-			t.Fatalf("expected 1 entry, got %d", len(entries))
+		cfg := DefaultConfig()
+		cfg.Audit = AuditConfig{
+			Enabled:           true,
+			LogBlockedTags:    true,
+			LogBlockedAttrs:   true,
+			LogBlockedURLs:    true,
+			IncludeRawValues:  true,
+			MaxRawValueLength: 200,
 		}
-		if entries[0].EventType != AuditEventPathTraversal {
-			t.Errorf("EventType = %q, want %q", entries[0].EventType, AuditEventPathTraversal)
+
+		p, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() failed: %v", err)
 		}
-		// SECURITY: Path must carry only the base filename (documented
-		// contract); the raw path must not appear unless IncludeRawValues
-		// is explicitly enabled.
-		if entries[0].Path != "passwd" {
-			t.Errorf("Path = %q, want base filename %q", entries[0].Path, "passwd")
+		defer func() { _ = p.Close() }()
+
+		// HTML with dangerous content that triggers sanitization audit events.
+		dangerousHTML := []byte(`<html><body>
+			<script>alert('xss')</script>
+			<div onclick="evil()">content</div>
+			<a href="javascript:alert(1)">click</a>
+			<p>Safe content</p>
+		</body></html>`)
+
+		_, _ = p.Extract(dangerousHTML)
+
+		entries := p.GetAuditLog()
+
+		// At least one entry must have been recorded through the adapter.
+		if len(entries) == 0 {
+			t.Fatal("expected audit entries from sanitization, got 0")
 		}
-		if entries[0].RawValue != "" {
-			t.Errorf("RawValue = %q, want empty when IncludeRawValues=false", entries[0].RawValue)
+
+		// Verify at least one blocked-tag event (script).
+		hasBlockedTag := false
+		for _, e := range entries {
+			if e.EventType == AuditEventBlockedTag {
+				hasBlockedTag = true
+				break
+			}
+		}
+		if !hasBlockedTag {
+			t.Error("expected at least one blocked_tag event from <script> removal")
+		}
+
+		// ClearAuditLog round-trips the log back to empty.
+		p.ClearAuditLog()
+		if got := p.GetAuditLog(); len(got) != 0 {
+			t.Errorf("expected 0 entries after ClearAuditLog, got %d", len(got))
 		}
 	})
+
+	t.Run("GetAuditLog without audit enabled is empty non-nil", func(t *testing.T) {
+		t.Parallel()
+
+		p, err := New() // DefaultConfig: audit disabled
+		if err != nil {
+			t.Fatalf("New() failed: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		_, _ = p.Extract([]byte(`<html><body><p>ok</p></body></html>`))
+		entries := p.GetAuditLog()
+		if entries == nil {
+			t.Error("GetAuditLog() on a no-audit processor = nil, want an empty non-nil slice")
+		}
+		if len(entries) != 0 {
+			t.Errorf("GetAuditLog() on a no-audit processor = %d entries, want 0", len(entries))
+		}
+	})
+}
+
+// TestAuditCollectorNilReceiverSafety consolidates the former nil-receiver
+// checks (TestAuditRecorderNilCollector, the "nil receiver safe"/"nil
+// receiver"/"Record on nil collector is safe" subtests, the nil-Clear block of
+// TestAuditCollectorDisabledLifecycle, and TestAuditCollectorNilReceiver-
+// Accessors): *auditCollector satisfies internal.AuditRecorder, and every
+// method is nil-receiver safe — a no-op or a zero value, never a panic.
+func TestAuditCollectorNilReceiverSafety(t *testing.T) {
+	t.Parallel()
+
+	var c *auditCollector
+	tests := []struct {
+		name string
+		call func(t *testing.T)
+	}{
+		{"RecordBlockedTag", func(t *testing.T) { c.RecordBlockedTag("script") }},
+		{"RecordBlockedAttr", func(t *testing.T) { c.RecordBlockedAttr("onclick", "evil()") }},
+		{"RecordBlockedURL", func(t *testing.T) { c.RecordBlockedURL("javascript:alert(1)", "xss") }},
+		{"RecordInputViolation", func(t *testing.T) { c.RecordInputViolation(20, 10, "too large") }},
+		{"RecordPathTraversal", func(t *testing.T) { c.RecordPathTraversal("../../../etc/passwd") }},
+		{"RecordEncodingIssue", func(t *testing.T) { c.RecordEncodingIssue("windows-1252", "fallback encoding used") }},
+		{"RecordTimeout", func(t *testing.T) { c.RecordTimeout(5 * time.Second) }},
+		{"RecordDepthViolation", func(t *testing.T) { c.RecordDepthViolation(100, 50) }},
+		{"Record", func(t *testing.T) { c.Record(AuditEntry{EventType: AuditEventBlockedTag}) }},
+		{"Clear", func(t *testing.T) { c.Clear() }},
+		{"GetEntries", func(t *testing.T) {
+			if got := c.GetEntries(); got != nil {
+				t.Errorf("nil GetEntries = %v, want nil", got)
+			}
+		}},
+		{"Wait", func(t *testing.T) { c.Wait() }},
+		{"Close", func(t *testing.T) {
+			if err := c.Close(); err != nil {
+				t.Errorf("nil Close = %v, want nil", err)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.call(t)
+		})
+	}
+}
+
+// TestAuditCollectorRecordPathTraversal covers RecordPathTraversal's entry
+// shape (the former "records when enabled" subtest folded into the sanitize
+// table) and the disabled path.
+func TestAuditCollectorRecordPathTraversal(t *testing.T) {
+	t.Parallel()
 
 	t.Run("path sanitized to base filename", func(t *testing.T) {
 		t.Parallel()
@@ -416,6 +458,15 @@ func TestAuditCollectorRecordPathTraversal(t *testing.T) {
 		for i, tc := range cases {
 			if entries[i].Path != tc.want {
 				t.Errorf("entry %d (%q): Path = %q, want %q", i, tc.input, entries[i].Path, tc.want)
+			}
+			// Every entry carries the path-traversal event type, and the raw
+			// path must not appear when IncludeRawValues is off (the folded-in
+			// "records when enabled" checks).
+			if entries[i].EventType != AuditEventPathTraversal {
+				t.Errorf("entry %d (%q): EventType = %q, want %q", i, tc.input, entries[i].EventType, AuditEventPathTraversal)
+			}
+			if entries[i].RawValue != "" {
+				t.Errorf("entry %d (%q): RawValue = %q, want empty when IncludeRawValues=false", i, tc.input, entries[i].RawValue)
 			}
 		}
 	})
@@ -450,20 +501,14 @@ func TestAuditCollectorRecordPathTraversal(t *testing.T) {
 			t.Error("expected 0 entries when LogPathTraversal=false")
 		}
 	})
-
-	t.Run("nil receiver safe", func(t *testing.T) {
-		t.Parallel()
-		var c *auditCollector
-		c.RecordPathTraversal("../../../etc/passwd")
-	})
 }
 
 // TestAuditCollectorRecordFlags table-drives the per-event-type Record* gate
 // (the want(logged) check) for five collector methods, consolidated from five
 // former enabled/disabled test pairs. Each row records through one method,
 // pins the flag-on entry (event type and level), the flag-off no-op, and the
-// disabled-collector no-op; a final subtest exercises nil-receiver safety for
-// all five methods.
+// disabled-collector no-op; nil-receiver safety is pinned for every collector
+// method by TestAuditCollectorNilReceiverSafety.
 func TestAuditCollectorRecordFlags(t *testing.T) {
 	t.Parallel()
 
@@ -552,57 +597,15 @@ func TestAuditCollectorRecordFlags(t *testing.T) {
 			}
 		})
 	}
-
-	// Nil receiver: every Record* method must be a safe no-op.
-	t.Run("nil receiver", func(t *testing.T) {
-		t.Parallel()
-		var c *auditCollector
-		for _, tc := range tests {
-			tc.record(c) // must not panic
-		}
-	})
 }
 
 // ---------------------------------------------------------------------------
 // Processor audit methods — non-nil branch coverage
 // ---------------------------------------------------------------------------
 
-// TestProcessorAuditMethodsWithAuditEnabled covers the non-nil-audit branches
-// of GetAuditLog (66.7%) and ClearAuditLog (66.7%) by calling them on a
-// processor with audit logging enabled.
-func TestProcessorAuditMethodsWithAuditEnabled(t *testing.T) {
-	t.Parallel()
-
-	cfg := DefaultConfig()
-	cfg.Audit = AuditConfig{
-		Enabled:        true,
-		LogBlockedTags: true,
-	}
-
-	p, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() failed: %v", err)
-	}
-	defer func() { _ = p.Close() }()
-
-	// Trigger a blocked tag so audit entries exist.
-	_, _ = p.Extract([]byte(`<html><body><script>x</script><p>ok</p></body></html>`))
-
-	// GetAuditLog on audit-enabled processor (non-nil path).
-	entries := p.GetAuditLog()
-	if len(entries) == 0 {
-		t.Error("expected audit entries on audit-enabled processor")
-	}
-
-	// ClearAuditLog on audit-enabled processor (non-nil path).
-	p.ClearAuditLog()
-	if got := p.GetAuditLog(); len(got) != 0 {
-		t.Errorf("expected 0 entries after ClearAuditLog, got %d", len(got))
-	}
-
-	// ClearCache on a valid processor (non-nil path).
-	p.ClearCache()
-}
+// The processor GetAuditLog/ClearAuditLog non-nil-audit branches are covered
+// by TestAuditRecorderExtractionLifecycle above (the former
+// TestProcessorAuditMethodsWithAuditEnabled merged into it).
 
 // TestAuditCollectorRecordRawValueTruncation pins the IncludeRawValues branch
 // of auditCollector.Record at its boundaries (audit.go): the length cap, the
@@ -702,12 +705,6 @@ func TestAuditCollectorRecordRawValueTruncation(t *testing.T) {
 		if entries := c.GetEntries(); len(entries) != 0 {
 			t.Errorf("expected 0 entries when disabled, got %d", len(entries))
 		}
-	})
-
-	t.Run("Record on nil collector is safe", func(t *testing.T) {
-		t.Parallel()
-		var c *auditCollector
-		c.Record(AuditEntry{EventType: AuditEventBlockedTag})
 	})
 }
 
@@ -855,24 +852,14 @@ func TestConfigValidateAuditBounds(t *testing.T) {
 	}
 }
 
-// TestSEC003SinkConstructorsNoPanic pins the panic-protection contract on the
+// TestSinkConstructorsNoPanic pins the panic-protection contract on the
 // audit sink constructors: public API must not panic on hostile caller input
-// (a negative channel buffer size previously reached make(chan, -1), and a nil
-// writer produced a logger that dereferenced nil on every Write).
-func TestSEC003SinkConstructorsNoPanic(t *testing.T) {
+// (a nil writer produced a logger that dereferenced nil on every Write; the
+// former SEC003 prefix is being phased out of this repo's test names). The
+// negative-channel-buffer clamp case lives with the other size boundaries in
+// regressions_internal_test.go's TestChannelAuditSinkBufferClamped.
+func TestSinkConstructorsNoPanic(t *testing.T) {
 	t.Parallel()
-
-	t.Run("negative channel buffer is clamped", func(t *testing.T) {
-		t.Parallel()
-		sink := NewChannelAuditSink(-5)
-		defer func() { _ = sink.Close() }() // best-effort cleanup
-		// Unbuffered: a write with no consumer would drop only when full;
-		// with capacity 0 and no consumer the non-blocking send drops.
-		sink.Write(AuditEntry{EventType: AuditEventBlockedTag, Message: "x"})
-		if got := sink.DroppedCount(); got != 1 {
-			t.Errorf("DroppedCount() = %d, want 1 on an unbuffered unconsumed channel", got)
-		}
-	})
 
 	t.Run("nil logger writer falls back to stderr", func(t *testing.T) {
 		t.Parallel()
@@ -880,6 +867,15 @@ func TestSEC003SinkConstructorsNoPanic(t *testing.T) {
 		if sink == nil {
 			t.Fatal("sink is nil")
 		}
+		sink.Write(AuditEntry{EventType: AuditEventBlockedTag, Message: "x"}) // must not panic
+		if err := sink.Close(); err != nil {
+			t.Errorf("Close() = %v, want nil", err)
+		}
+	})
+
+	t.Run("nil writer sink is a no-op", func(t *testing.T) {
+		t.Parallel()
+		sink := NewWriterAuditSink(nil)
 		sink.Write(AuditEntry{EventType: AuditEventBlockedTag, Message: "x"}) // must not panic
 		if err := sink.Close(); err != nil {
 			t.Errorf("Close() = %v, want nil", err)
@@ -909,6 +905,43 @@ func TestSinkDegenerateReceivers(t *testing.T) {
 		{"zero-value LoggerAuditSink Write", func(t *testing.T) {
 			var sink LoggerAuditSink // zero value: nil logger field
 			sink.Write(entry)
+		}},
+		// Zero-value ChannelAuditSink/WriterAuditSink rows carried over from
+		// regressions_internal_test.go's deleted TestZeroValueSinksNoPanic: the
+		// exported types are legal to build as zero values from outside the
+		// package and must not crash on use.
+		{"zero-value ChannelAuditSink Write drops and counts", func(t *testing.T) {
+			var sink ChannelAuditSink // zero value: nil channel
+			// Write on a nil channel: the shielded select drops (and counts) the
+			// entry instead of blocking or panicking.
+			sink.Write(entry)
+			if got := sink.DroppedCount(); got != 1 {
+				t.Errorf("DroppedCount() = %d, want 1 (nil channel drops)", got)
+			}
+			if ch := sink.Channel(); ch != nil {
+				t.Error("Channel() on a zero-value sink = non-nil, want nil")
+			}
+			if err := sink.Close(); err != nil {
+				t.Errorf("zero-value Close() = %v, want nil", err)
+			}
+		}},
+		{"zero-value WriterAuditSink Write and Close", func(t *testing.T) {
+			var sink WriterAuditSink // zero value: nil writer field
+			sink.Write(entry)        // must not panic
+			if err := sink.Close(); err != nil {
+				t.Errorf("zero-value Close() = %v, want nil", err)
+			}
+		}},
+		{"zero-value composite sinks Write and Close", func(t *testing.T) {
+			var multi MultiSink
+			multi.Write(entry) // must not panic
+			if err := multi.Close(); err != nil {
+				t.Errorf("zero-value MultiSink Close() = %v, want nil", err)
+			}
+			var filtered FilteredSink
+			filtered.Write(entry) // must not panic
+			var level LevelFilteredSink
+			level.Write(entry) // must not panic
 		}},
 		{"nil WriterAuditSink Write", func(t *testing.T) {
 			var sink *WriterAuditSink
@@ -1144,32 +1177,14 @@ func TestWriterAuditSinkMarshalError(t *testing.T) {
 }
 
 // TestAuditCollectorDisabledLifecycle pins the disabled-collector lifecycle
-// edges: a collector built with Enabled=false has no sink, so Close is a nil
-// no-op, and a nil receiver's Clear is a safe no-op.
+// edge: a collector built with Enabled=false has no sink, so Close is a nil
+// no-op. (The former nil-receiver Clear/GetEntries/Wait/Close assertions now
+// live in TestAuditCollectorNilReceiverSafety.)
 func TestAuditCollectorDisabledLifecycle(t *testing.T) {
 	t.Parallel()
 
 	c := newAuditCollector(AuditConfig{Enabled: false})
 	if err := c.Close(); err != nil {
 		t.Errorf("disabled collector Close = %v, want nil", err)
-	}
-
-	var nilCollector *auditCollector
-	nilCollector.Clear() // must not panic
-}
-
-// TestAuditCollectorNilReceiverAccessors extends the nil-safety contract to
-// the read paths: GetEntries, Wait, and Close on a nil collector are safe
-// no-ops.
-func TestAuditCollectorNilReceiverAccessors(t *testing.T) {
-	t.Parallel()
-
-	var c *auditCollector
-	if got := c.GetEntries(); got != nil {
-		t.Errorf("nil GetEntries = %v, want nil", got)
-	}
-	c.Wait()
-	if err := c.Close(); err != nil {
-		t.Errorf("nil Close = %v, want nil", err)
 	}
 }

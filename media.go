@@ -10,7 +10,8 @@ import (
 )
 
 // appendUniqueVideoURLs appends each url that is a valid, not-yet-seen video URL to videos,
-// recording it in seen.
+// recording it in seen. Appending stops at maxMediaMatches, the per-kind cap shared by
+// every media source (see the constant's doc).
 // It centralizes the validate-and-deduplicate logic shared by the iframe, embed,
 // and object raw-HTML extraction paths.
 // DetectVideoType is called once per url: a non-empty result is exactly IsVideoURL's condition (extension or embed-host match),
@@ -23,6 +24,9 @@ import (
 // so the clone has to happen here.
 func appendUniqueVideoURLs(urls []string, seen map[string]bool, videos []VideoInfo) []VideoInfo {
 	for _, url := range urls {
+		if len(videos) >= maxMediaMatches {
+			return videos
+		}
 		if !internal.IsValidURL(url) || seen[url] {
 			continue
 		}
@@ -41,6 +45,7 @@ func appendUniqueVideoURLs(urls []string, seen map[string]bool, videos []VideoIn
 // extractMedia extracts video and audio sources in a single pass. wantVideos and wantAudios gate both the DOM walk branches and the raw-HTML scans,
 // so a caller that preserves only one media kind never pays for the other: the earlier shape always ran the full combined extraction and threw half of it away,
 // including a whole extra ScanMediaURLs pass over the document.
+// Each kind is capped at maxMediaMatches entries across ALL of its sources (raw tag scan, DOM walk, raw URL scan — see the constant's doc); later finds are dropped.
 //
 // Both returned slices are non-nil: an empty but present result is what callers marshal (JSON "videos": [] rather than null) and what the tests assert on.
 // A done ctx abandons the DOM walk; the caller's next checkpoint reports the error and the partial slices are discarded.
@@ -72,13 +77,13 @@ func (p *Processor) extractMedia(ctx context.Context, node *stdxhtml.Node, htmlC
 		}
 	}
 	// addVideo/addAudio are the single funnel for every media result,
-	// so the dedup bookkeeping lives here.
+	// so the dedup bookkeeping and the maxMediaMatches cap live here.
 	// They deliberately do NOT clone the URL: parseVideoNode and friends return values the HTML parser owns (the tokenizer copies attribute values out of its buffer),
 	// and the two raw-HTML paths that DO hand over slices of the decoded document — appendUniqueVideoURLs and the ScanMediaURLs callbacks below — clone before they get here.
 	// Cloning unconditionally would add an allocation per DOM media element,
 	// which is the common case.
 	addVideo := func(v VideoInfo) {
-		if v.URL == "" || videoSeen[v.URL] {
+		if v.URL == "" || videoSeen[v.URL] || len(videos) >= maxMediaMatches {
 			return
 		}
 		ensureVideo()
@@ -86,7 +91,7 @@ func (p *Processor) extractMedia(ctx context.Context, node *stdxhtml.Node, htmlC
 		videos = append(videos, v)
 	}
 	addAudio := func(a AudioInfo) {
-		if a.URL == "" || audioSeen[a.URL] {
+		if a.URL == "" || audioSeen[a.URL] || len(audios) >= maxMediaMatches {
 			return
 		}
 		ensureAudio()
@@ -95,14 +100,15 @@ func (p *Processor) extractMedia(ctx context.Context, node *stdxhtml.Node, htmlC
 	}
 
 	// Raw-HTML extraction for iframe/embed/object happens first because sanitization removes those elements from the DOM: parsing the raw markup is the only way to see them.
+	// Each scan's raw-match cap bounds the scratch; the result cap lives in appendUniqueVideoURLs.
 	if canContainMedia && wantVideos {
 		ensureVideo()
 		videos = appendUniqueVideoURLs(
-			p.extractTagAttributes(htmlContent, "iframe", "src"), videoSeen, videos)
+			p.extractTagAttributes(htmlContent, "iframe", maxMediaMatches, "src"), videoSeen, videos)
 		videos = appendUniqueVideoURLs(
-			p.extractTagAttributes(htmlContent, "embed", "src", "data"), videoSeen, videos)
+			p.extractTagAttributes(htmlContent, "embed", maxMediaMatches, "src", "data"), videoSeen, videos)
 		videos = appendUniqueVideoURLs(
-			p.extractTagAttributes(htmlContent, "object", "data"), videoSeen, videos)
+			p.extractTagAttributes(htmlContent, "object", maxMediaMatches, "data"), videoSeen, videos)
 	}
 
 	// One DOM walk serves both kinds.
@@ -140,20 +146,22 @@ func (p *Processor) extractMedia(ctx context.Context, node *stdxhtml.Node, htmlC
 	if canContainMedia && ctx.Err() == nil {
 		if wantVideos {
 			ensureVideo()
-			internal.ScanMediaURLs(htmlContent, true, maxRegexMatches, func(url string) bool {
+			internal.ScanMediaURLs(htmlContent, true, maxMediaMatches, func(url string) bool {
 				if internal.IsValidURL(url) {
 					addVideo(VideoInfo{URL: strings.Clone(url), Type: internal.DetectVideoType(url)})
 				}
-				return true
+				// Returning false once capped stops the scan itself instead of
+				// letting it keep matching into a full addVideo.
+				return len(videos) < maxMediaMatches
 			})
 		}
 		if wantAudios {
 			ensureAudio()
-			internal.ScanMediaURLs(htmlContent, false, maxRegexMatches, func(url string) bool {
+			internal.ScanMediaURLs(htmlContent, false, maxMediaMatches, func(url string) bool {
 				if internal.IsValidURL(url) {
 					addAudio(AudioInfo{URL: strings.Clone(url), Type: internal.DetectAudioType(url)})
 				}
-				return true
+				return len(audios) < maxMediaMatches
 			})
 		}
 	}
@@ -189,6 +197,15 @@ func (p *Processor) parseVideoNode(n *stdxhtml.Node) VideoInfo {
 			}
 			video.URL = attr.Val
 		case "poster":
+			// The poster is an URL field like src, so it passes the same scheme gate:
+			// this walk runs pre-sanitization semantics even when sanitization is
+			// disabled (a legal config), and an ungated poster let a hostile
+			// poster="javascript:…"/"data:text/html…" reach the public struct and the
+			// JSON output. An invalid poster blanks the field (the element stays,
+			// mirroring a missing poster) rather than rejecting the video.
+			if attr.Val != "" && !internal.IsValidURL(attr.Val) {
+				continue
+			}
 			video.Poster = attr.Val
 		case "width":
 			video.Width = attr.Val
@@ -329,11 +346,23 @@ func (p *Processor) findSourceURL(n *stdxhtml.Node) (url, mediaType string) {
 	return "", ""
 }
 
-// extractTagAttributes extracts specified attributes from all occurrences of a tag in HTML content.
+// extractTagAttributes extracts specified attributes from all occurrences of a tag in HTML content,
+// stopping once maxMatches values have been collected — checked per VALUE, so a
+// tag carrying several requested attributes cannot push the slice past the cap —
+// the same raw-match semantics as ScanMediaURLs' maxMatches: the cap bounds the
+// scan scratch (a hostile document dense in matching tags previously materialized
+// an input-proportional slice before the result cap applied), not the post-filter
+// result, which appendUniqueVideoURLs caps separately. A non-positive maxMatches
+// collects nothing without scanning (fail-closed).
 // This function operates on raw HTML strings before sanitization,
 // allowing extraction from tags that might be removed during HTML sanitization (e.g., iframe, embed, object).
-func (p *Processor) extractTagAttributes(htmlContent, tagName string, attrNames ...string) []string {
+func (p *Processor) extractTagAttributes(htmlContent, tagName string, maxMatches int, attrNames ...string) []string {
 	results := make([]string, 0, extractTagCap)
+	// Fail-closed before any scan work: a non-positive cap collects nothing,
+	// not even the first tag discovery.
+	if maxMatches <= 0 {
+		return results
+	}
 	// Convert tag name to lowercase once for comparison
 	lowerTag := "<" + strings.ToLower(tagName)
 
@@ -368,8 +397,18 @@ func (p *Processor) extractTagAttributes(htmlContent, tagName string, attrNames 
 
 		tagContent := htmlContent[tagStart:tagEnd]
 
-		// Extract requested attributes from this tag
+		// Extract requested attributes from this tag.
+		// The cap is checked per VALUE, inside the loop: a tag carrying both
+		// requested attributes appended len(attrNames)-1 values past a per-tag
+		// check, contradicting the documented "stopping once maxMatches values
+		// have been collected" contract. Check-before-append also makes a
+		// non-positive cap collect nothing without scanning further tags.
 		for _, attrName := range attrNames {
+			if len(results) >= maxMatches {
+				// Fail-closed fast path: a non-positive cap must not even walk
+				// the remaining tags looking for values it will never keep.
+				return results
+			}
 			if value := extractAttributeValue(tagContent, attrName); value != "" {
 				// Attribute values here come from RAW, pre-parse HTML — unlike the DOM paths,
 				// no parser has decoded character references yet.

@@ -4,6 +4,8 @@ package main
 import (
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 
 	"github.com/cybergodev/html"
 )
@@ -23,8 +25,9 @@ func main() {
 	}
 	defer func() { _ = processor.Close() }()
 
-	// ============================================================ Use Case 1:
-	// Blog Article Extraction ============================================================
+	// ============================================================
+	// Use Case 1: Blog Article Extraction
+	// ============================================================
 	fmt.Println("Use Case 1: Blog Article Extraction")
 	fmt.Println("------------------------------------")
 
@@ -51,8 +54,9 @@ func main() {
 	fmt.Printf("Words: %d\n", result.WordCount)
 	fmt.Printf("Reading time: %v\n\n", result.ReadingTime)
 
-	// ============================================================ Use Case 2:
-	// Newsletter Processing ============================================================
+	// ============================================================
+	// Use Case 2: Newsletter Content
+	// ============================================================
 	fmt.Println("Use Case 2: Newsletter Content")
 	fmt.Println("------------------------------")
 
@@ -76,8 +80,9 @@ func main() {
 	fmt.Println("  ✓ Extracted main content from tables")
 	fmt.Println()
 
-	// ============================================================ Use Case 3:
-	// RSS Feed Item Processing ============================================================
+	// ============================================================
+	// Use Case 3: RSS Feed Items
+	// ============================================================
 	fmt.Println("Use Case 3: RSS Feed Items")
 	fmt.Println("--------------------------")
 
@@ -101,8 +106,9 @@ func main() {
 	}
 	fmt.Println()
 
-	// ============================================================ Use Case 4:
-	// Documentation Content ============================================================
+	// ============================================================
+	// Use Case 4: Documentation Extraction
+	// ============================================================
 	fmt.Println("Use Case 4: Documentation Extraction")
 	fmt.Println("------------------------------------")
 
@@ -128,8 +134,9 @@ func main() {
 	fmt.Println("  ✓ Preserved code blocks")
 	fmt.Println()
 
-	// ============================================================ Use Case 5:
-	// Batch Content Extraction ============================================================
+	// ============================================================
+	// Use Case 5: Batch Content Extraction
+	// ============================================================
 	fmt.Println("Use Case 5: Batch Content Extraction")
 	fmt.Println("-------------------------------------")
 
@@ -150,8 +157,9 @@ func main() {
 	}
 	fmt.Println()
 
-	// ============================================================ Use Case 6:
-	// Link Crawler Pattern ============================================================
+	// ============================================================
+	// Use Case 6: Link Crawler Pattern
+	// ============================================================
 	fmt.Println("Use Case 6: Link Crawler Pattern")
 	fmt.Println("---------------------------------")
 
@@ -170,15 +178,17 @@ func main() {
 	links, _ := processor.ExtractAllLinks([]byte(pageWithLinks))
 	fmt.Printf("Found %d links:\n", len(links))
 
-	// Group by type using GroupLinksByType
+	// Group by type using GroupLinksByType; iterate the sorted keys
+	// so the report order is stable across runs (maps iterate randomly).
 	grouped := html.GroupLinksByType(links)
-	for linkType, group := range grouped {
-		fmt.Printf("  %s: %d\n", linkType, len(group))
+	for _, linkType := range slices.Sorted(maps.Keys(grouped)) {
+		fmt.Printf("  %s: %d\n", linkType, len(grouped[linkType]))
 	}
 	fmt.Println()
 
-	// ============================================================ Use Case 7:
-	// Markdown Conversion ============================================================
+	// ============================================================
+	// Use Case 7: Markdown Conversion
+	// ============================================================
 	fmt.Println("Use Case 7: Markdown Conversion")
 	fmt.Println("--------------------------------")
 
@@ -196,8 +206,9 @@ func main() {
 	markdown, _ := processor.ExtractToMarkdown([]byte(htmlToConvert))
 	fmt.Printf("Markdown output:\n%s\n\n", truncateText(markdown, 150))
 
-	// ============================================================ Use Case 8:
-	// JSON API Response ============================================================
+	// ============================================================
+	// Use Case 8: JSON API Response
+	// ============================================================
 	fmt.Println("Use Case 8: JSON API Response")
 	fmt.Println("------------------------------")
 

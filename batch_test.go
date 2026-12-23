@@ -198,7 +198,6 @@ func TestExtractBatchWithContextTimeout(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Nanosecond)
 	defer cancel()
-	time.Sleep(10 * time.Millisecond) // Wait for context to expire
 
 	docs := createNDocs(50)
 	result := p.ExtractBatchWithContext(ctx, docs)
@@ -369,49 +368,64 @@ func TestPackageLevelBatchWithContext(t *testing.T) {
 			t.Errorf("got %d results, want 2", len(br.Results))
 		}
 	})
-
-	t.Run("cancelled context in batch", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-
-		inputs := [][]byte{[]byte(testutil.BoundaryTestHTML)}
-		br := html.ExtractBatchWithContext(ctx, inputs)
-		if br.Cancelled == 0 && br.Failed == 0 {
-			t.Error("expected cancelled or failed items")
-		}
-	})
 }
 
-// TestBatchWrapperInvalidConfig tests that the remaining batch wrappers
-// handle invalid config via withProcessorBatch's error path (which calls
-// uniformErrorBatch). The plain ExtractBatch variant is pinned, with typed
-// error assertions per item, by TestExtractBatchInvalidConfigUniformErrors.
-func TestBatchWrapperInvalidConfig(t *testing.T) {
+// TestBatchWrapperConfigErrors table-drives the batch wrappers' config-error
+// path (withProcessorBatch / processor_pool.go): an invalid single config
+// fails via New()'s rejection (the typed per-item uniformity contract is
+// pinned by TestExtractBatchInvalidConfigUniformErrors), and two variadic
+// configs fail resolveConfig uniformly with ErrMultipleConfigs.
+func TestBatchWrapperConfigErrors(t *testing.T) {
 	t.Parallel()
 
-	t.Run("ExtractBatchWithContext with invalid config", func(t *testing.T) {
-		cfg := html.Config{MaxInputSize: -1}
-		br := html.ExtractBatchWithContext(context.Background(), [][]byte{[]byte(testutil.BoundaryTestHTML)}, cfg)
-		if br.Failed != 1 {
-			t.Fatalf("expected 1 failure, got %d", br.Failed)
-		}
-	})
+	invalid := html.Config{MaxInputSize: -1} // rejected by Config.Validate
+	cfg1 := html.DefaultConfig()
+	cfg2 := html.DefaultConfig()
+	ctx := context.Background()
 
-	t.Run("ExtractBatchFiles with invalid config", func(t *testing.T) {
-		cfg := html.Config{MaxInputSize: -1}
-		br := html.ExtractBatchFiles([]string{"test.html"}, cfg)
-		if br.Failed != 1 {
-			t.Fatalf("expected 1 failure, got %d", br.Failed)
-		}
-	})
+	tests := []struct {
+		name string
+		run  func() *html.BatchResult
+		// wantErr nil: any per-item failure suffices (the invalid-config rows —
+		// the error is a wrapped *ConfigError, asserted by type in
+		// TestExtractBatchInvalidConfigUniformErrors).
+		wantErr error
+	}{
+		{"ExtractBatchWithContext invalid config", func() *html.BatchResult {
+			return html.ExtractBatchWithContext(ctx, [][]byte{[]byte(testutil.BoundaryTestHTML)}, invalid)
+		}, nil},
+		{"ExtractBatchFiles invalid config", func() *html.BatchResult {
+			return html.ExtractBatchFiles([]string{"test.html"}, invalid)
+		}, nil},
+		{"ExtractBatchFilesWithContext invalid config", func() *html.BatchResult {
+			return html.ExtractBatchFilesWithContext(ctx, []string{"test.html"}, invalid)
+		}, nil},
+		{"ExtractBatch multiple configs", func() *html.BatchResult {
+			return html.ExtractBatch([][]byte{[]byte(`<p>x</p>`)}, cfg1, cfg2)
+		}, html.ErrMultipleConfigs},
+		{"ExtractBatchWithContext multiple configs", func() *html.BatchResult {
+			return html.ExtractBatchWithContext(ctx, [][]byte{[]byte(`<p>x</p>`)}, cfg1, cfg2)
+		}, html.ErrMultipleConfigs},
+		{"ExtractBatchFiles multiple configs", func() *html.BatchResult {
+			return html.ExtractBatchFiles([]string{"a.html"}, cfg1, cfg2)
+		}, html.ErrMultipleConfigs},
+		{"ExtractBatchFilesWithContext multiple configs", func() *html.BatchResult {
+			return html.ExtractBatchFilesWithContext(ctx, []string{"a.html"}, cfg1, cfg2)
+		}, html.ErrMultipleConfigs},
+	}
 
-	t.Run("ExtractBatchFilesWithContext with invalid config", func(t *testing.T) {
-		cfg := html.Config{MaxInputSize: -1}
-		br := html.ExtractBatchFilesWithContext(context.Background(), []string{"test.html"}, cfg)
-		if br.Failed != 1 {
-			t.Fatalf("expected 1 failure, got %d", br.Failed)
-		}
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			br := tt.run()
+			if br.Failed != 1 {
+				t.Fatalf("Failed = %d, want 1", br.Failed)
+			}
+			if tt.wantErr != nil && !errors.Is(br.Errors[0], tt.wantErr) {
+				t.Errorf("error = %v, want errors.Is %v", br.Errors[0], tt.wantErr)
+			}
+		})
+	}
 }
 
 // TestPackageLevelBatchFiles covers the package-level ExtractBatchFiles happy
@@ -434,47 +448,6 @@ func TestPackageLevelBatchFiles(t *testing.T) {
 	}
 	if len(br.Results) != 3 {
 		t.Errorf("got %d results, want 3", len(br.Results))
-	}
-}
-
-// TestBatchMultipleConfigsRejected covers the resolveConfig error branch of
-// withConfigBatch (processor_pool.go): two variadic configs must fail every
-// batch wrapper uniformly, marking all items failed with ErrMultipleConfigs.
-func TestBatchMultipleConfigsRejected(t *testing.T) {
-	t.Parallel()
-
-	cfg1 := html.DefaultConfig()
-	cfg2 := html.DefaultConfig()
-
-	tests := []struct {
-		name string
-		run  func() *html.BatchResult
-	}{
-		{"ExtractBatch", func() *html.BatchResult {
-			return html.ExtractBatch([][]byte{[]byte(`<p>x</p>`)}, cfg1, cfg2)
-		}},
-		{"ExtractBatchWithContext", func() *html.BatchResult {
-			return html.ExtractBatchWithContext(context.Background(), [][]byte{[]byte(`<p>x</p>`)}, cfg1, cfg2)
-		}},
-		{"ExtractBatchFiles", func() *html.BatchResult {
-			return html.ExtractBatchFiles([]string{"a.html"}, cfg1, cfg2)
-		}},
-		{"ExtractBatchFilesWithContext", func() *html.BatchResult {
-			return html.ExtractBatchFilesWithContext(context.Background(), []string{"a.html"}, cfg1, cfg2)
-		}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			br := tt.run()
-			if br.Failed != 1 {
-				t.Fatalf("Failed = %d, want 1", br.Failed)
-			}
-			if !errors.Is(br.Errors[0], html.ErrMultipleConfigs) {
-				t.Errorf("error = %v, want ErrMultipleConfigs", br.Errors[0])
-			}
-		})
 	}
 }
 

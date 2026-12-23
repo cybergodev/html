@@ -337,7 +337,7 @@ fmt.Printf("CSS: %d, JS: %d, 图片: %d\n",
 ```go
 result, _ := html.Extract(htmlBytes)
 minutes := result.ReadingTime.Minutes()
-fmt.Printf("阅读时间: %.1f 分钟", minutes)
+fmt.Printf("阅读时间: %.1f 分钟\n", minutes)
 ```
 
 ### 带 Context 的批处理（支持取消）
@@ -668,6 +668,7 @@ type Config struct {
     AllowedBaseDir     string      // 限制文件读取到此目录（默认：空 = 不限制）
     Audit              AuditConfig // 安全审计日志
     SecurePoolClear    bool        // 文档之间清零池化临时缓冲区（默认：false；高安全配置：true）
+    EscapeMarkdownHTMLChars bool   // Markdown 输出转义裸 < > 及纯文本输出的链接括号 [ ]（默认：false；高安全配置：true）
 
     // === 内容提取 ===
     ExtractArticle  bool // 启用文章检测（默认：true）
@@ -714,7 +715,7 @@ type Config struct {
 | `MaxDepth` | 1 – 500 |
 | `ProcessingTimeout` | ≥ 0（0 = 无超时） |
 | `Audit.MaxEntries` | 0 – 100,000（0 = 默认 10,000） |
-| `Audit.MaxRawValueLength` | ≥ 0（0 = 默认 200） |
+| `Audit.MaxRawValueLength` | 0 – 8,192（0 = 默认 200） |
 
 ### 默认配置值对比
 
@@ -730,6 +731,7 @@ type Config struct {
 | MaxDepth | 500 | 100 |
 | Audit | 禁用 | 启用 |
 | SecurePoolClear | false | true |
+| EscapeMarkdownHTMLChars | false | true |
 
 > **超大文档工作负载**:`ProcessingTimeout` 是墙钟截止时间,不是 CPU 时间。若你有意处理超大文档(数万节点以上)且处于 CPU 争抢环境——批量流水线、容器 CPU 限额、开启 race 插桩的测试构建——合法工作可能超出 30s 默认值,表现为 `ErrProcessingTimeout`。请按预期最大文档规模设定该值;若输入规模已由 `MaxInputSize` 约束,也可设为 `0` 关闭看门狗。
 
@@ -938,6 +940,25 @@ type StatsProvider interface {
     ResetStatistics()
 }
 
+// ReadPager 覆盖阅读模式(ReadPage 家族),用于依赖注入与测试
+type ReadPager interface {
+    // 全页阅读视图
+    ReadPage(htmlBytes []byte) (*ReadResult, error)
+    ReadPageWithContext(ctx context.Context, htmlBytes []byte) (*ReadResult, error)
+    ReadPageFromFile(filePath string) (*ReadResult, error)
+    ReadPageFromFileWithContext(ctx context.Context, filePath string) (*ReadResult, error)
+
+    // Markdown 渲染
+    ReadPageToMarkdown(htmlBytes []byte) (string, error)
+    ReadPageToMarkdownWithContext(ctx context.Context, htmlBytes []byte) (string, error)
+    ReadPageToMarkdownText(htmlBytes []byte) (string, error)
+    ReadPageToMarkdownTextWithContext(ctx context.Context, htmlBytes []byte) (string, error)
+    ReadPageFromFileToMarkdown(filePath string) (string, error)
+    ReadPageFromFileToMarkdownWithContext(ctx context.Context, filePath string) (string, error)
+    ReadPageFromFileToMarkdownText(filePath string) (string, error)
+    ReadPageFromFileToMarkdownTextWithContext(ctx context.Context, filePath string) (string, error)
+}
+
 // Scorer 用于自定义内容评分算法
 type Scorer interface {
     Score(node ContentNode) int
@@ -956,7 +977,7 @@ type ContentNode interface {
 }
 ```
 
-`Processor` 在编译时实现了 `Extractor` 和 `StatsProvider` 接口。
+`Processor` 在编译时实现了 `Extractor`、`StatsProvider` 和 `ReadPager` 接口。
 
 > **注意**：对于自定义 `Scorer` 实现，`Score` 用于文章节点候选评分；若额外实现可选的
 > `ArticleFinder` 接口（`FindArticleNode(root ContentNode) ContentNode`），则以单次遍历

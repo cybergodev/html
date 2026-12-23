@@ -360,10 +360,23 @@ func TestMultiLevelWrapperHeadlineCaptured(t *testing.T) {
 	}
 }
 
-func TestListingPageDetected(t *testing.T) {
+// TestListingDetection table-drives the listing-page (card feed) classifier:
+// when it fires and when full-text articles or a stray card section must keep
+// the "article" method.
+func TestListingDetection(t *testing.T) {
 	t.Parallel()
 
-	result := extractFor(t, `<html><head><title>Tech News - Example Wire</title></head><body>
+	tests := []struct {
+		name            string
+		fixture         string
+		wantMethod      string
+		wantConf        *float64 // nil: no confidence assertion
+		wantContains    []string
+		wantNotContains []string
+	}{
+		{
+			name: "card feed page detected as listing",
+			fixture: `<html><head><title>Tech News - Example Wire</title></head><body>
 <nav><a href="/">Home</a> <a href="/tech">Tech</a></nav>
 <div class="feed">
   <article><h2><a href="/1">First card headline about quantum chips</a></h2><p>Excerpt text for the first card, summarizing the story in a couple of sentences.</p></article>
@@ -372,60 +385,60 @@ func TestListingPageDetected(t *testing.T) {
   <article><h2><a href="/4">Fourth card headline about space launches</a></h2><p>Excerpt text for the fourth card, summarizing the story in a couple of sentences.</p></article>
 </div>
 <footer><p>© Example Wire</p></footer>
-</body></html>`)
-
-	if result.ExtractionMethod != "listing" {
-		t.Errorf("ExtractionMethod = %q, want %q for a card feed page", result.ExtractionMethod, "listing")
-	}
-	for _, want := range []string{"quantum chips", "climate models", "market moves", "space launches"} {
-		if !strings.Contains(result.Text, want) {
-			t.Errorf("card %q missing from listing extraction:\n%s", want, result.Text)
-		}
-	}
-	if strings.Contains(result.Text, "Home") {
-		t.Errorf("nav leaked into listing extraction:\n%s", result.Text)
-	}
-	if result.Confidence != 0.6 {
-		t.Errorf("Confidence = %v, want 0.6 for listing extraction", result.Confidence)
-	}
-}
-
-func TestListingNotTriggeredForFullArticles(t *testing.T) {
-	t.Parallel()
-
-	result := extractFor(t, `<html><body>
+</body></html>`,
+			wantMethod:      "listing",
+			wantConf:        confPtr(0.6),
+			wantContains:    []string{"quantum chips", "climate models", "market moves", "space launches"},
+			wantNotContains: []string{"Home"},
+		},
+		{
+			name: "full-text posts are not a listing",
+			fixture: `<html><body>
 <div class="multi">
-  <article><h2>First Full Post</h2><p>`+longParagraph(300)+`</p><p>`+longParagraph(200)+`</p></article>
-  <article><h2>Second Full Post</h2><p>`+longParagraph(300)+`</p><p>`+longParagraph(200)+`</p></article>
-  <article><h2>Third Full Post</h2><p>`+longParagraph(300)+`</p><p>`+longParagraph(200)+`</p></article>
+  <article><h2>First Full Post</h2><p>` + longParagraph(300) + `</p><p>` + longParagraph(200) + `</p></article>
+  <article><h2>Second Full Post</h2><p>` + longParagraph(300) + `</p><p>` + longParagraph(200) + `</p></article>
+  <article><h2>Third Full Post</h2><p>` + longParagraph(300) + `</p><p>` + longParagraph(200) + `</p></article>
 </div>
-</body></html>`)
-
-	if result.ExtractionMethod != "article" {
-		t.Errorf("ExtractionMethod = %q, want %q: full-text posts are not a card listing", result.ExtractionMethod, "article")
-	}
-}
-
-func TestListingNotTriggeredWhenCardsNotDominant(t *testing.T) {
-	t.Parallel()
-
-	result := extractFor(t, `<html><body>
-<article class="main-post"><h1>The Real Article</h1><p>`+longParagraph(300)+`</p><p>`+longParagraph(250)+`</p></article>
+</body></html>`,
+			wantMethod: "article",
+		},
+		{
+			name: "stray card section does not turn an article page into a listing",
+			fixture: `<html><body>
+<article class="main-post"><h1>The Real Article</h1><p>` + longParagraph(300) + `</p><p>` + longParagraph(250) + `</p></article>
 <div class="more">
   <article><a href="/a">Card one headline</a></article>
   <article><a href="/b">Card two headline</a></article>
   <article><a href="/c">Card three headline</a></article>
 </div>
-</body></html>`)
+</body></html>`,
+			wantMethod:      "article",
+			wantContains:    []string{"The Real Article", "measurement campaign"},
+			wantNotContains: []string{"Card one headline"},
+		},
+	}
 
-	if result.ExtractionMethod != "article" {
-		t.Errorf("ExtractionMethod = %q, want %q: a stray card section must not turn an article page into a listing", result.ExtractionMethod, "article")
-	}
-	if !strings.Contains(result.Text, "The Real Article") || !strings.Contains(result.Text, "measurement campaign") {
-		t.Errorf("main article missing:\n%s", result.Text)
-	}
-	if strings.Contains(result.Text, "Card one headline") {
-		t.Errorf("non-dominant card section leaked:\n%s", result.Text)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			result := extractFor(t, tt.fixture)
+			if result.ExtractionMethod != tt.wantMethod {
+				t.Errorf("ExtractionMethod = %q, want %q", result.ExtractionMethod, tt.wantMethod)
+			}
+			if tt.wantConf != nil && result.Confidence != *tt.wantConf {
+				t.Errorf("Confidence = %v, want %v", result.Confidence, *tt.wantConf)
+			}
+			for _, want := range tt.wantContains {
+				if !strings.Contains(result.Text, want) {
+					t.Errorf("required fragment %q missing from text:\n%s", want, result.Text)
+				}
+			}
+			for _, not := range tt.wantNotContains {
+				if strings.Contains(result.Text, not) {
+					t.Errorf("fragment %q leaked into text:\n%s", not, result.Text)
+				}
+			}
+		})
 	}
 }
 
@@ -520,6 +533,58 @@ func TestArticleFinderHookNilFallsBackToBody(t *testing.T) {
 	}
 }
 
+// foreignContentNode is a ContentNode implementation foreign to the library —
+// not one of the adapter values the library itself hands out.
+type foreignContentNode struct{}
+
+func (foreignContentNode) Type() string                  { return "element" }
+func (foreignContentNode) Data() string                  { return "div" }
+func (foreignContentNode) AttrValue(string) string       { return "" }
+func (foreignContentNode) Attrs() []html.NodeAttr        { return nil }
+func (foreignContentNode) FirstChild() html.ContentNode  { return nil }
+func (foreignContentNode) NextSibling() html.ContentNode { return nil }
+func (foreignContentNode) Parent() html.ContentNode      { return nil }
+
+// foreignPickScorer's hook always returns a foreign node. Per the ArticleFinder
+// contract, a foreign return is ignored and the default per-element Score
+// enumeration runs — a present-but-unusable pick must not silently steer
+// selection to <body>.
+type foreignPickScorer struct{}
+
+func (foreignPickScorer) Score(n html.ContentNode) int {
+	if n.Type() == "element" && n.Data() == "article" {
+		return 100
+	}
+	return 0
+}
+func (foreignPickScorer) ShouldRemove(html.ContentNode) bool { return false }
+func (foreignPickScorer) FindArticleNode(html.ContentNode) html.ContentNode {
+	return foreignContentNode{}
+}
+
+func TestArticleFinderForeignNodeRunsEnumeration(t *testing.T) {
+	t.Parallel()
+
+	cfg := html.DefaultConfig()
+	cfg.Scorer = foreignPickScorer{}
+	p, err := html.New(cfg)
+	if err != nil {
+		t.Fatalf("New(cfg) failed: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	result, err := p.Extract([]byte(`<html><body><article><h2>Real Article</h2><p>Enumerated selection content.</p></article></body></html>`))
+	if err != nil {
+		t.Fatalf("Extract() failed: %v", err)
+	}
+	if result.ExtractionMethod != "article" {
+		t.Errorf("ExtractionMethod = %q, want %q (foreign hook return must fall through to enumeration)", result.ExtractionMethod, "article")
+	}
+	if !strings.Contains(result.Text, "Enumerated selection content.") {
+		t.Errorf("enumerated article content missing from extraction:\n%s", result.Text)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // role=presentation layout tables (from p3_features_test.go)
 // ---------------------------------------------------------------------------
@@ -550,11 +615,36 @@ func TestPresentationRoleTableFlattened(t *testing.T) {
 // Structured Metadata Channel (merged from metadata_test.go)
 // ============================================================================
 
-func TestMetadataJSONLDArticle(t *testing.T) {
+// metaBody is the shared article body for the metadata rows: long enough for
+// the article scorer to select the article node on this small page.
+const metaBody = `<article><h1>t</h1><p>Body copy that is comfortably long enough for the article scorer to select this node as the page content.</p></article>`
+
+// metaStrPtr/metaTimePtr mark a field for assertion; nil leaves it unasserted
+// (a non-nil pointer to "" asserts the field must be empty).
+func metaStrPtr(s string) *string        { return &s }
+func metaTimePtr(t time.Time) *time.Time { return &t }
+func confPtr(f float64) *float64         { return &f }
+
+// TestMetadataExtraction table-drives the metadata channel: JSON-LD (article,
+// @graph, author arrays, WebSite nodes), OpenGraph, classic meta fallbacks,
+// rel=canonical/og:url priority, malformed-JSON-LD tolerance, and the
+// site-name suffix strip. All rows share one article body.
+func TestMetadataExtraction(t *testing.T) {
 	t.Parallel()
 
-	result := extractFor(t, `<html><head>
-<title>Ignored Title Tag - Example.com</title>
+	tests := []struct {
+		name          string
+		headHTML      string
+		wantTitle     *string
+		wantAuthor    *string
+		wantPublished *time.Time
+		wantDesc      *string
+		wantSiteName  *string
+		wantCanonical *string
+	}{
+		{
+			name: "JSON-LD article beats title tag and DOM h1",
+			headHTML: `<title>Ignored Title Tag - Example.com</title>
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"NewsArticle",
  "headline":"Real Headline from JSON-LD",
@@ -562,127 +652,108 @@ func TestMetadataJSONLDArticle(t *testing.T) {
  "datePublished":"2026-10-25T10:30:00Z",
  "description":"A summary from JSON-LD.",
  "publisher":{"@type":"Organization","name":"Example News"}}
-</script>
-</head><body>
-<article><h1>DOM Headline</h1><p>Body text long enough to be scored as the article node of this page.</p></article>
-</body></html>`)
-
-	if result.Title != "Real Headline from JSON-LD" {
-		t.Errorf("Title = %q, want JSON-LD headline (beats <title> and DOM h1)", result.Title)
-	}
-	if result.Author != "Jane Doe" {
-		t.Errorf("Author = %q, want %q", result.Author, "Jane Doe")
-	}
-	if want := time.Date(2026, 10, 25, 10, 30, 0, 0, time.UTC); !result.PublishedTime.Equal(want) {
-		t.Errorf("PublishedTime = %v, want %v", result.PublishedTime, want)
-	}
-	if result.Description != "A summary from JSON-LD." {
-		t.Errorf("Description = %q, want %q", result.Description, "A summary from JSON-LD.")
-	}
-	if result.SiteName != "Example News" {
-		t.Errorf("SiteName = %q, want publisher name %q", result.SiteName, "Example News")
-	}
-}
-
-func TestMetadataJSONLDGraphAndAuthorArray(t *testing.T) {
-	t.Parallel()
-
-	result := extractFor(t, `<html><head>
-<script type="application/ld+json">
+</script>`,
+			wantTitle:     metaStrPtr("Real Headline from JSON-LD"),
+			wantAuthor:    metaStrPtr("Jane Doe"),
+			wantPublished: metaTimePtr(time.Date(2026, 10, 25, 10, 30, 0, 0, time.UTC)),
+			wantDesc:      metaStrPtr("A summary from JSON-LD."),
+			wantSiteName:  metaStrPtr("Example News"),
+		},
+		{
+			name: "JSON-LD @graph with author array",
+			headHTML: `<script type="application/ld+json">
 {"@context":"https://schema.org","@graph":[
  {"@type":"Organization","name":"Example Corp","url":"https://example.com"},
  {"@type":"BlogPosting",
   "headline":"Graph Headline",
   "author":[{"@type":"Person","name":"Ada"},{"@type":"Person","name":"Lin"}],
   "datePublished":"2026-09-01"}]}
-</script>
-</head><body><article><h1>h</h1><p>Body paragraph with enough words to score as the article node here.</p></article></body></html>`)
-
-	if result.Title != "Graph Headline" {
-		t.Errorf("Title = %q, want headline from @graph article node", result.Title)
-	}
-	if result.Author != "Ada, Lin" {
-		t.Errorf("Author = %q, want %q", result.Author, "Ada, Lin")
-	}
-	if want := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC); !result.PublishedTime.Equal(want) {
-		t.Errorf("PublishedTime = %v, want %v (date-only layout)", result.PublishedTime, want)
-	}
-	if result.SiteName != "Example Corp" {
-		t.Errorf("SiteName = %q, want %q", result.SiteName, "Example Corp")
-	}
-}
-
-func TestMetadataOpenGraphPriority(t *testing.T) {
-	t.Parallel()
-
-	result := extractFor(t, `<html><head>
-<title>Page Title Tag - Example.com</title>
+</script>`,
+			wantTitle:     metaStrPtr("Graph Headline"),
+			wantAuthor:    metaStrPtr("Ada, Lin"),
+			wantPublished: metaTimePtr(time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)),
+			wantSiteName:  metaStrPtr("Example Corp"),
+		},
+		{
+			name: "OpenGraph fields outrank classic meta and title tag",
+			headHTML: `<title>Page Title Tag - Example.com</title>
 <meta property="og:title" content="OG Title">
 <meta property="og:description" content="OG description">
 <meta property="og:site_name" content="OG Site">
 <meta property="og:url" content="https://example.com/og-url">
-<meta name="description" content="meta description">
-</head><body>
-<article><h1>x</h1><p>Article body text that is comfortably long enough for the scorer to pick this node.</p></article>
-</body></html>`)
-
-	if result.Title != "OG Title" {
-		t.Errorf("Title = %q, want og:title over <title> tag", result.Title)
-	}
-	if result.Description != "OG description" {
-		t.Errorf("Description = %q, want og:description over meta description", result.Description)
-	}
-	if result.SiteName != "OG Site" {
-		t.Errorf("SiteName = %q, want og:site_name", result.SiteName)
-	}
-	if result.CanonicalURL != "https://example.com/og-url" {
-		t.Errorf("CanonicalURL = %q, want og:url fallback", result.CanonicalURL)
-	}
-}
-
-func TestMetadataCanonicalLinkWinsOverOGURL(t *testing.T) {
-	t.Parallel()
-
-	result := extractFor(t, `<html><head>
-<meta property="og:url" content="https://example.com/og">
-<link rel="canonical" href="https://example.com/canonical">
-</head><body><article><h1>t</h1><p>Body copy long enough for the article scorer to settle on this article element.</p></article></body></html>`)
-
-	if result.CanonicalURL != "https://example.com/canonical" {
-		t.Errorf("CanonicalURL = %q, want rel=canonical over og:url", result.CanonicalURL)
-	}
-}
-
-func TestMetadataClassicMetaFallbacks(t *testing.T) {
-	t.Parallel()
-
-	result := extractFor(t, `<html><head>
-<meta name="description" content="classic description">
-<meta name="author" content="Classic Author">
-</head><body><article><h1>t</h1><p>Some body text so the article node is identifiable by the scoring heuristics used here.</p></article></body></html>`)
-
-	if result.Description != "classic description" {
-		t.Errorf("Description = %q, want meta name=description fallback", result.Description)
-	}
-	if result.Author != "Classic Author" {
-		t.Errorf("Author = %q, want meta name=author fallback", result.Author)
-	}
-}
-
-func TestMetadataMalformedJSONLDIgnored(t *testing.T) {
-	t.Parallel()
-
-	result := extractFor(t, `<html><head>
-<title>Fallback Title - Example.com</title>
+<meta name="description" content="meta description">`,
+			wantTitle:     metaStrPtr("OG Title"),
+			wantDesc:      metaStrPtr("OG description"),
+			wantSiteName:  metaStrPtr("OG Site"),
+			wantCanonical: metaStrPtr("https://example.com/og-url"),
+		},
+		{
+			name: "link rel=canonical outranks og:url",
+			headHTML: `<meta property="og:url" content="https://example.com/og">
+<link rel="canonical" href="https://example.com/canonical">`,
+			wantCanonical: metaStrPtr("https://example.com/canonical"),
+		},
+		{
+			name: "classic meta fallbacks",
+			headHTML: `<meta name="description" content="classic description">
+<meta name="author" content="Classic Author">`,
+			wantDesc:   metaStrPtr("classic description"),
+			wantAuthor: metaStrPtr("Classic Author"),
+		},
+		{
+			name: "malformed JSON-LD ignored, title tag fallback",
+			headHTML: `<title>Fallback Title - Example.com</title>
 <script type="application/ld+json">{"headline": "broken"</script>
-<script type="application/ld+json">not json at all</script>
-</head><body><article><h1>t</h1><p>Body text that the article scoring pass will accept as this page's main content.</p></article></body></html>`)
-
-	if result.Title != "Fallback Title" {
-		t.Errorf("Title = %q, want <title> fallback when JSON-LD is malformed (site name stripped)", result.Title)
+<script type="application/ld+json">not json at all</script>`,
+			wantTitle:  metaStrPtr("Fallback Title"),
+			wantAuthor: metaStrPtr(""),
+		},
+		{
+			name: "site-name suffix stripped on exact match",
+			headHTML: `<meta property="og:title" content="An Article Title - Example News">
+<meta property="og:site_name" content="Example News">`,
+			wantTitle: metaStrPtr("An Article Title"),
+		},
+		{
+			name: "non-matching subtitle tail preserved",
+			headHTML: `<meta property="og:title" content="GDP Falls 0.3% - Worst Quarter Since 2020">
+<meta property="og:site_name" content="Example News">`,
+			wantTitle: metaStrPtr("GDP Falls 0.3% - Worst Quarter Since 2020"),
+		},
+		{
+			name: "og:title beats WebSite node name",
+			headHTML: `<meta property="og:title" content="The Actual Page Title">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"WebSite","name":"Example News","url":"https://example.com"}
+</script>`,
+			wantTitle:    metaStrPtr("The Actual Page Title"),
+			wantSiteName: metaStrPtr("Example News"),
+		},
 	}
-	if result.Author != "" {
-		t.Errorf("Author = %q, want empty for malformed JSON-LD", result.Author)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			result := extractFor(t, `<html><head>`+tt.headHTML+`</head><body>`+metaBody+`</body></html>`)
+			if tt.wantTitle != nil && result.Title != *tt.wantTitle {
+				t.Errorf("Title = %q, want %q", result.Title, *tt.wantTitle)
+			}
+			if tt.wantAuthor != nil && result.Author != *tt.wantAuthor {
+				t.Errorf("Author = %q, want %q", result.Author, *tt.wantAuthor)
+			}
+			if tt.wantPublished != nil && !result.PublishedTime.Equal(*tt.wantPublished) {
+				t.Errorf("PublishedTime = %v, want %v", result.PublishedTime, *tt.wantPublished)
+			}
+			if tt.wantDesc != nil && result.Description != *tt.wantDesc {
+				t.Errorf("Description = %q, want %q", result.Description, *tt.wantDesc)
+			}
+			if tt.wantSiteName != nil && result.SiteName != *tt.wantSiteName {
+				t.Errorf("SiteName = %q, want %q", result.SiteName, *tt.wantSiteName)
+			}
+			if tt.wantCanonical != nil && result.CanonicalURL != *tt.wantCanonical {
+				t.Errorf("CanonicalURL = %q, want %q", result.CanonicalURL, *tt.wantCanonical)
+			}
+		})
 	}
 }
 
@@ -792,6 +863,12 @@ func TestResultJSONIncludesMetadataFields(t *testing.T) {
 // <title> site-name suffix strip (from title_strip_site_name_regression_test.go)
 // ---------------------------------------------------------------------------
 
+// TestTitleStripsSiteName table-drives the <title> site-name suffix strip and
+// its keep/reject arms (absorbing the former TestTitleKeepsLongSeparatorParts,
+// TestTitleMixedSeparatorsPickRightmostSplit, TestTitleKeepsPlainTitle, and
+// TestTitleSeparatorEmptySidesRejectsStrip): a "title - site" pair is split at
+// the rightmost viable separator; over-cap tails, plain titles, and
+// empty-sided separators keep the title whole (whitespace trim aside).
 func TestTitleStripsSiteName(t *testing.T) {
 	t.Parallel()
 
@@ -805,6 +882,25 @@ func TestTitleStripsSiteName(t *testing.T) {
 		{"middot separator", "A Guide to Go · Developer Blog", "A Guide to Go"},
 		{"en dash separator", "Release Notes – Product Site", "Release Notes"},
 		{"em dash separator", "Announcement — Company", "Announcement"},
+		{
+			// The tail after the separator is longer than the 30-char cap, so
+			// this is a genuine two-part title, not "title + site name".
+			name:  "long separator tail is not a site name",
+			title: "An Extended Discussion of the Topic - With a Substantially Longer Second Part",
+			want:  "An Extended Discussion of the Topic - With a Substantially Longer Second Part",
+		},
+		{
+			// The first separator in list order (" - ") matches, but its tail
+			// is a 19-char subtitle; " | " yields the short site-name tail —
+			// the rightmost viable split wins.
+			name:  "rightmost separator wins when first tail is a subtitle",
+			title: "GDP Falls 0.3% - Q2 Report | Reuters",
+			want:  "GDP Falls 0.3% - Q2 Report",
+		},
+		{"plain title without separator", "Simple Title", "Simple Title"},
+		{"empty side before separator rejects strip", " - Example News", "- Example News"},
+		{"empty side after separator rejects strip", "Example News - ", "Example News -"},
+		{"separator only rejects strip", " - ", "-"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -814,40 +910,6 @@ func TestTitleStripsSiteName(t *testing.T) {
 				t.Errorf("Title = %q, want %q", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestTitleKeepsLongSeparatorParts(t *testing.T) {
-	t.Parallel()
-
-	// The tail after the separator is longer than the 30-char cap, so this is a
-	// genuine two-part title, not "title + site name", and must stay intact.
-	long := "An Extended Discussion of the Topic - With a Substantially Longer Second Part"
-	got := extractFor(t, `<html><head><title>`+long+`</title></head><body><article><p>c</p></article></body></html>`).Title
-	if got != long {
-		t.Errorf("long two-part title was mutilated: got %q, want %q", got, long)
-	}
-}
-
-func TestTitleMixedSeparatorsPickRightmostSplit(t *testing.T) {
-	t.Parallel()
-
-	// The first separator in list order (" - ") matches, but its tail is a
-	// 19-char subtitle, not a site name; " | " yields the short tail. The
-	// first match used to win and amputate the subtitle.
-	got := extractFor(t, `<html><head><title>GDP Falls 0.3% - Q2 Report | Reuters</title></head><body><article><p>c</p></article></body></html>`).Title
-	want := "GDP Falls 0.3% - Q2 Report"
-	if got != want {
-		t.Errorf("Title = %q, want %q", got, want)
-	}
-}
-
-func TestTitleKeepsPlainTitle(t *testing.T) {
-	t.Parallel()
-
-	got := extractFor(t, `<html><head><title>Simple Title</title></head><body><article><p>c</p></article></body></html>`).Title
-	if got != "Simple Title" {
-		t.Errorf("Title = %q, want 'Simple Title'", got)
 	}
 }
 
@@ -880,7 +942,7 @@ func TestExtractionConfidenceTiers(t *testing.T) {
 			// A body that clears the 50-char floor but not confidentTextChars
 			// lands in the mid tier (row folded in from the former
 			// TestConfidenceListingWithoutBoilerplate; the listing half of
-			// that test duplicated TestListingPageDetected's fixture).
+			// that test duplicated TestListingDetection's fixture).
 			name:       "mid-length article",
 			fixture:    `<html><body><article><h1>Short Note</h1><p>` + strings.Repeat("A short body sentence. ", 4) + `</p></article></body></html>`,
 			wantMethod: "article",
@@ -1060,34 +1122,6 @@ func TestPublishedTimeUnparseableIsZero(t *testing.T) {
 </head><body><article><h1>t</h1><p>Body copy long enough for the article scorer to pick this article element.</p></article></body></html>`)
 	if !result.PublishedTime.IsZero() {
 		t.Errorf("PublishedTime = %v, want zero for unparseable metadata timestamp", result.PublishedTime)
-	}
-}
-
-// TestTitleSeparatorEmptySidesRejectsStrip pins splitAtLastSeparator's reject
-// arm: a separator with an empty side is not a "title - site" pair, so the
-// title must survive whole.
-func TestTitleSeparatorEmptySidesRejectsStrip(t *testing.T) {
-	t.Parallel()
-
-	// want is the raw title after the pipeline's routine whitespace trim: the
-	// empty-side separator must not strip anything, only trim may apply.
-	tests := []struct {
-		name  string
-		title string
-		want  string
-	}{
-		{"empty before separator", " - Example News", "- Example News"},
-		{"empty after separator", "Example News - ", "Example News -"},
-		{"separator only", " - ", "-"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got := extractFor(t, `<html><head><title>`+tc.title+`</title></head><body><article><p>c</p></article></body></html>`).Title
-			if got != tc.want {
-				t.Errorf("Title = %q, want %q (empty-side separator must not strip)", got, tc.want)
-			}
-		})
 	}
 }
 

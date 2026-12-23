@@ -78,7 +78,7 @@ func isCSSNameByte(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_'
 }
 
-// cssDeclarationValue finds the value of the named property in a style attribute — the one matcher every style-attribute consumer shares (getCellAlign, getCellWidth, extractPaddingLeft, the sanitizer's dangerous property check). It matches prop ASCII-case-insensitively ("PADDING-LEFT:" matches padding-left), at a name boundary (so "width" is not found inside "border-width" and "behavior" not inside "scroll-behavior"), tolerates CSS whitespace between the name and its colon ("width : 100px"), skips whitespace after the colon, and cuts the value at the next ';', '}', or quote. A trailing "!important" — with or without the preceding space — is stripped: it is a priority marker, not part of the value. ok is false when the property is absent or its value is empty.
+// cssDeclarationValue finds the value of the named property in a style attribute — the one matcher every style-attribute consumer shares (getCellAlign, getCellWidth, extractPaddingLeft, the sanitizer's dangerous property check). It matches prop ASCII-case-insensitively ("PADDING-LEFT:" matches padding-left), at a name boundary (so "width" is not found inside "border-width" and "behavior" not inside "scroll-behavior"), tolerates CSS whitespace between the name and its colon ("width : 100px"), skips whitespace after the colon, and cuts the value at the next ';', '}', or quote. A trailing "!important" — with or without the preceding space — is stripped: it is a priority marker, not part of the value. An empty-value declaration ("name:;" or one whose value strips to nothing) is skipped in favor of a later declaration of the same property — the cascade policy getCellAlign documents. ok is false when the property is absent or every declaration of it has an empty value.
 func cssDeclarationValue(style, prop string) (string, bool) {
 	value, _, ok := cssDeclarationValueFrom(style, prop, 0)
 	return value, ok
@@ -120,7 +120,13 @@ func cssDeclarationValueFrom(style, prop string, from int) (value string, next i
 			value = strings.TrimSpace(value[:len(value)-len("!important")])
 		}
 		if value == "" {
-			return "", i + n, false
+			// A matched-but-empty declaration ("behavior:;", "behavior:!important" stripped
+			// to nothing) is not the answer: keep scanning for a later real declaration of
+			// the same property. Returning ok=false here made the single-shot consumers
+			// fail open — sanitizeStyleValue saw a dangerous property as absent while a
+			// later real "behavior:url(evil)" existed — and broke getCellAlign's
+			// last-recognized-wins cascade on an empty first declaration.
+			continue
 		}
 		return value, i + n, true
 	}

@@ -36,6 +36,8 @@ const (
 // main regions with the full content policy (CleanContentNode + ExtractTextWithStructureAndImages).
 type PageSectionSpec struct {
 	// Node is the DOM element covering the region.
+	// For bare-text runs under the sectioning root (see collectSections) Node is a
+	// detached synthetic container holding clones of the text nodes — not part of the document.
 	Node *html.Node
 	// Kind is the Section* kind, or "" while the region is an unclassified residual.
 	Kind string
@@ -45,10 +47,10 @@ type PageSectionSpec struct {
 }
 
 // SegmentPage partitions doc's <body> into ordered section specs covering the whole body:
-// every body element ends up inside exactly one spec's subtree (spec subtrees are disjoint by construction). findArticle, which may be nil,
+// every body element AND every non-whitespace bare text run ends up inside exactly one spec's subtree (spec subtrees are disjoint by construction). findArticle, which may be nil,
 // locates the article node when no region is recognizable as main content (the div-soup fallback);
 // the root package passes its extractArticleNode adapter so custom scorers keep working.
-// Returns nil for a nil document or a body with no element children.
+// Returns nil for a nil document or a body with no element children and no non-whitespace text.
 func SegmentPage(doc *html.Node, findArticle func(*html.Node) *html.Node) []PageSectionSpec {
 	if doc == nil {
 		return nil
@@ -73,11 +75,30 @@ func SegmentPage(doc *html.Node, findArticle func(*html.Node) *html.Node) []Page
 
 // collectSections walks container's element children in document order.
 // A child that is itself a landmark becomes a spec and is not descended into (a page-level <header>'s nested <nav> belongs to the header section, and an <article> inside <main> is part of the main region). A child whose subtree contains no landmark is a residual spec covering the whole subtree (a token-classed such child is a landmark spec — the empty subtree is exactly the no-wrapper guard). Anything else is a layout wrapper and is descended into. Each non-semantic child pays one or two containsLandmark queries (its own, plus possibly one as a probe inside its parent's); the index memoizes proven results so the wrapper-chain re-queries stay O(1).
+//
+// Non-whitespace bare text nodes between element children are grouped into text runs
+// and wrapped by textRunSpec, in document order: without them, "<body>Hello</body>"
+// and text flanking block elements would be covered by no spec and silently dropped
+// from the reading view (the Extract path's body fallback extracts them; ReadPage must too).
 func collectSections(container *html.Node, specs *[]PageSectionSpec, idx *landmarkIndex) {
+	// textRun accumulates the current run of bare text nodes; flushTextRun emits it as a
+	// synthetic residual spec at element boundaries and at the end, preserving document order.
+	var textRun []*html.Node
+	flushTextRun := func() {
+		if len(textRun) == 0 {
+			return
+		}
+		*specs = append(*specs, *textRunSpec(textRun))
+		textRun = textRun[:0]
+	}
 	for child := container.FirstChild; child != nil; child = child.NextSibling {
 		if child.Type != html.ElementNode {
+			if child.Type == html.TextNode && strings.TrimSpace(child.Data) != "" {
+				textRun = append(textRun, child)
+			}
 			continue
 		}
+		flushTextRun()
 		if kind, chrome, ok := semanticSectionKind(child); ok {
 			*specs = append(*specs, PageSectionSpec{Node: child, Kind: kind, Chrome: chrome})
 			continue
@@ -93,6 +114,23 @@ func collectSections(container *html.Node, specs *[]PageSectionSpec, idx *landma
 		// Either a plain wrapper or a token-classed layout shell (a wrapper such as div.main-content around a whole page layout carries the token but is not the main region): descend either way.
 		collectSections(child, specs, idx)
 	}
+	flushTextRun()
+}
+
+// textRunSpec wraps a run of bare text nodes into a detached synthetic container
+// element so the section extractors can process them like any residual region.
+// The text nodes are CLONED (a cheap header copy — string data is immutable) rather
+// than detached, leaving the original tree untouched: article scoring (findArticle),
+// title resolution, and metadata collection all walk the real document and must not
+// observe the sectioning pass mutating it. The wrapper carries no attributes, so
+// ShouldRemoveElement, the hidden tests, and token classification all return false —
+// it flows through residual classification like any anonymous div.
+func textRunSpec(run []*html.Node) *PageSectionSpec {
+	wrapper := &html.Node{Type: html.ElementNode, Data: "div"}
+	for _, t := range run {
+		wrapper.AppendChild(&html.Node{Type: html.TextNode, Data: t.Data})
+	}
+	return &PageSectionSpec{Node: wrapper}
 }
 
 // semanticSectionKind classifies node by semantic tag name or ARIA role.

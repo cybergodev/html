@@ -100,6 +100,19 @@ func TestCollectMetadata(t *testing.T) {
 			</head><body></body></html>`,
 			want: Metadata{CanonicalURL: "https://e.com/canonical"},
 		},
+		{
+			// sanitizeCanonicalCandidate gates both canonical sources (this
+			// pass runs before SanitizeDOM, so the sanitizer never sees these
+			// attribute values): a javascript: og:url and a padded data: link
+			// href must leave CanonicalURL empty, not leak into the public
+			// Result.CanonicalURL field.
+			name: "dangerous canonical and og:url values are dropped",
+			doc: `<html><head>
+				<meta property="og:url" content="javascript:alert(1)">
+				<link rel="canonical" href="  data:text/html,<b>x</b>  ">
+			</head><body></body></html>`,
+			want: Metadata{},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -124,8 +137,8 @@ func TestCollectMetadata(t *testing.T) {
 // scriptText boundaries ([FIX-001] boundary additions)
 // ---------------------------------------------------------------------------
 
-// TestScriptTextLimits pins scriptText's byte-cap and multi-node behavior:
-// text past the limit is truncated (mid-rune bytes included, byte-counted like
+// TestScriptTextLimits pins scriptText's byte-cap and multi-node behavior via
+// a {limit, want} table: text past the limit is truncated (byte-counted like
 // production), non-text children are skipped, and a single long text node
 // stops exactly at the limit.
 func TestScriptTextLimits(t *testing.T) {
@@ -136,20 +149,77 @@ func TestScriptTextLimits(t *testing.T) {
 	script.AppendChild(&html.Node{Type: html.TextNode, Data: "abcdefghij"})
 	script.AppendChild(&html.Node{Type: html.TextNode, Data: "KLMNOP"})
 
-	if got, want := scriptText(script, 5), "abcde"; got != want {
-		t.Errorf("scriptText(limit=5) = %q, want %q (truncated at the cap)", got, want)
+	for _, tt := range []struct {
+		name  string
+		limit int
+		want  string
+	}{
+		{"truncated inside the first node", 5, "abcde"},
+		{"cap lands inside the second node", 15, "abcdefghijKLMNO"},
+		{"no truncation", 100, "abcdefghijKLMNOP"},
+		{"limit equals the total length", 16, "abcdefghijKLMNOP"},
+		{"zero limit yields empty", 0, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := scriptText(script, tt.limit); got != tt.want {
+				t.Errorf("scriptText(limit=%d) = %q, want %q", tt.limit, got, tt.want)
+			}
+		})
 	}
-	if got, want := scriptText(script, 15), "abcdefghijKLMNO"; got != want {
-		t.Errorf("scriptText(limit=15) = %q, want %q (cap lands in the second node)", got, want)
-	}
-	if got, want := scriptText(script, 100), "abcdefghijKLMNOP"; got != want {
-		t.Errorf("scriptText(limit=100) = %q, want %q (no truncation)", got, want)
-	}
+
 	if got := scriptText(&html.Node{Type: html.ElementNode, Data: "script"}, 10); got != "" {
 		t.Errorf("scriptText(empty script) = %q, want empty", got)
 	}
 	if !strings.Contains(scriptText(script, 100), "abcdefghij") {
 		t.Error("comment child was not skipped")
+	}
+}
+
+// TestSanitizeCanonicalCandidateBoundaries pins sanitizeCanonicalCandidate's
+// scheme gate at every branch: trimming; http(s), protocol-relative,
+// scheme-less, and fragment values kept verbatim; every other scheme-bearing
+// value dropped; the protocol-relative dangerous forms (//javascript:,
+// //data:) dropped by the shared dangerous-scheme policy; and the
+// control-character-disguised scheme spelled around the fast path.
+func TestSanitizeCanonicalCandidateBoundaries(t *testing.T) {
+	t.Parallel()
+
+	long := "https://example.com/" + strings.Repeat("p/", 500) + "end"
+
+	tests := []struct {
+		name      string
+		candidate string
+		want      string
+	}{
+		{"empty", "", ""},
+		{"whitespace only", "  \t\n", ""},
+		{"plain https kept", "https://example.com/page", "https://example.com/page"},
+		{"http kept", "http://example.com", "http://example.com"},
+		{"uppercase scheme kept verbatim", "HTTPS://EXAMPLE.COM/Page", "HTTPS://EXAMPLE.COM/Page"},
+		{"protocol-relative kept", "//example.com/page", "//example.com/page"},
+		{"relative path kept", "/path/to/page", "/path/to/page"},
+		{"fragment kept", "#section", "#section"},
+		{"scheme-less host kept", "example.com/page", "example.com/page"},
+		{"whitespace padded trimmed", "  https://example.com  ", "https://example.com"},
+		{"control-character padded trimmed", "\t\n https://example.com \r", "https://example.com"},
+		{"javascript scheme dropped", "javascript:alert(1)", ""},
+		{"padded javascript scheme dropped", " javascript:alert(1) ", ""},
+		{"data scheme dropped", "data:text/html;base64,AAAA", ""},
+		{"mailto scheme dropped", "mailto:user@example.com", ""},
+		{"ftp scheme dropped", "ftp://files.example.com/x", ""},
+		{"mixed-case scheme disguise dropped", "JaVaScRiPt:alert(1)", ""},
+		{"protocol-relative javascript dropped", "//javascript:alert(1)", ""},
+		{"protocol-relative data dropped", "//data:text/html,hi", ""},
+		{"tab-disguised scheme dropped", "java\tscript:alert(1)", ""},
+		{"over-long candidate kept", long, long},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sanitizeCanonicalCandidate(tt.candidate); got != tt.want {
+				t.Errorf("sanitizeCanonicalCandidate(%q) = %q, want %q", tt.candidate, got, tt.want)
+			}
+		})
 	}
 }
 

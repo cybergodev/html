@@ -338,7 +338,7 @@ fmt.Printf("CSS: %d, JS: %d, Images: %d\n",
 ```go
 result, _ := html.Extract(htmlBytes)
 minutes := result.ReadingTime.Minutes()
-fmt.Printf("Reading time: %.1f minutes", minutes)
+fmt.Printf("Reading time: %.1f minutes\n", minutes)
 ```
 
 ### Batch Processing with Context (Cancellable)
@@ -669,6 +669,7 @@ type Config struct {
     AllowedBaseDir     string      // Restrict file reads to this directory (default: empty = unrestricted)
     Audit              AuditConfig // Security audit logging
     SecurePoolClear    bool        // Zero pooled scratch buffers between documents (default: false; High Security: true)
+    EscapeMarkdownHTMLChars bool   // Escape raw < > and plain-output link brackets [ ] in Markdown output (default: false; High Security: true)
 
     // === Content Extraction ===
     ExtractArticle  bool // Enable article detection (default: true)
@@ -715,7 +716,7 @@ type Config struct {
 | `MaxDepth` | 1 – 500 |
 | `ProcessingTimeout` | ≥ 0 (0 = no timeout) |
 | `Audit.MaxEntries` | 0 – 100,000 (0 = default 10,000) |
-| `Audit.MaxRawValueLength` | ≥ 0 (0 = default 200) |
+| `Audit.MaxRawValueLength` | 0 – 8,192 (0 = default 200) |
 
 ### Default Configuration Values
 
@@ -731,6 +732,7 @@ type Config struct {
 | MaxDepth | 500 | 100 |
 | Audit | Disabled | Enabled |
 | SecurePoolClear | false | true |
+| EscapeMarkdownHTMLChars | false | true |
 
 > **Large-document workloads**: `ProcessingTimeout` is a wall-clock deadline, not CPU time. If you intentionally process very large documents (tens of thousands of nodes) under CPU pressure — batch pipelines, container CPU limits, race-instrumented test builds — legitimate work can outlast the 30s default and surface as `ErrProcessingTimeout`. Size the value to your largest expected document, or set `0` to disable the watchdog when input size is already bounded by `MaxInputSize`.
 
@@ -948,6 +950,25 @@ type StatsProvider interface {
     ResetStatistics()
 }
 
+// ReadPager for the reader mode (ReadPage family), for DI and testing
+type ReadPager interface {
+    // Full-page reading view
+    ReadPage(htmlBytes []byte) (*ReadResult, error)
+    ReadPageWithContext(ctx context.Context, htmlBytes []byte) (*ReadResult, error)
+    ReadPageFromFile(filePath string) (*ReadResult, error)
+    ReadPageFromFileWithContext(ctx context.Context, filePath string) (*ReadResult, error)
+
+    // Markdown renderings
+    ReadPageToMarkdown(htmlBytes []byte) (string, error)
+    ReadPageToMarkdownWithContext(ctx context.Context, htmlBytes []byte) (string, error)
+    ReadPageToMarkdownText(htmlBytes []byte) (string, error)
+    ReadPageToMarkdownTextWithContext(ctx context.Context, htmlBytes []byte) (string, error)
+    ReadPageFromFileToMarkdown(filePath string) (string, error)
+    ReadPageFromFileToMarkdownWithContext(ctx context.Context, filePath string) (string, error)
+    ReadPageFromFileToMarkdownText(filePath string) (string, error)
+    ReadPageFromFileToMarkdownTextWithContext(ctx context.Context, filePath string) (string, error)
+}
+
 // Scorer for custom content scoring algorithms
 type Scorer interface {
     Score(node ContentNode) int
@@ -966,7 +987,7 @@ type ContentNode interface {
 }
 ```
 
-`Processor` implements `Extractor` and `StatsProvider` at compile time.
+`Processor` implements `Extractor`, `StatsProvider`, and `ReadPager` at compile time.
 
 > **Note:** For custom `Scorer` implementations, `Score` drives article-node candidate
 > selection; a scorer additionally implementing the optional `ArticleFinder` interface

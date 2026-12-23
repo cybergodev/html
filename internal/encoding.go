@@ -101,10 +101,28 @@ var charsetAliases = map[string]string{
 	"koi8r":  "koi8-r",
 	"koi8":   "koi8-r",
 	// Chinese
-	"gb2312":     "gbk",
-	"gb2312-80":  "gbk",
-	"gb2312_80":  "gbk",
-	"gbk":        "gbk",
+	"gb2312":    "gbk",
+	"gb2312-80": "gbk",
+	"gb2312_80": "gbk",
+	// WHATWG GBK-family labels. normalizeCharsetSlow strips the "cp"/"windows-" prefixes
+	// BEFORE the alias lookup, so the post-strip form ("936") is the entry that matters;
+	// the full spellings are listed too for robustness against normalization changes.
+	"cp936":           "gbk",
+	"936":             "gbk",
+	"ms936":           "gbk",
+	"gb_2312":         "gbk",
+	"csiso58gb231280": "gbk",
+	"gbk":             "gbk",
+	// WHATWG Shift_JIS labels (the encoding the spec names windows-31j).
+	"ms932":        "shift_jis",
+	"31j":          "shift_jis",
+	"cswindows31j": "shift_jis",
+	// Thai: WHATWG maps the ISO-8859-11 label to the windows-874 table.
+	"iso-8859-11": "windows-874",
+	"874":         "windows-874",
+	// Cyrillic DOS code page (normalizeCharsetSlow strips "ibm-", so the bare form is the one seen).
+	"ibm866":     "ibm866",
+	"866":        "ibm866",
 	"gb18030":    "gb18030",
 	"gb-18030":   "gb18030",
 	"big5":       "big5",
@@ -143,21 +161,178 @@ func extractCharsetFromBytes(data []byte) string {
 	return ""
 }
 
-// extractCharsetFromMetaTag extracts a charset value from one <meta> tag span (everything from "<meta" through the closing '>' or the end of the search window). Returns "" when the tag declares no charset. HTML5 allows ASCII whitespace around the '=', so skip any between the attribute name and the '=' before requiring the separator.
+// metaAttr is one attribute of a <meta> tag span: the ASCII-lowercased name and the raw value ("" when valueless).
+type metaAttr struct {
+	name  string
+	value string
+}
+
+// tokenizeMetaAttrs splits a <meta> tag span (from "<meta" through '>' or the window end)
+// into quote-aware attributes: whitespace-separated, '='-joined name/value pairs with
+// quoted values kept verbatim. Replaces the substring scans, which matched "charset" and
+// attribute values anywhere inside the tag — including inside ANOTHER attribute's quoted
+// value or an attribute name — letting a page steer the declared charset with
+// <meta name="description" content="charset=big5 test"> or <meta data-charset="big5">
+// (charset-confusion: the extraction decodes differently from what a browser renders).
+func tokenizeMetaAttrs(tag []byte) []metaAttr {
+	attrs := make([]metaAttr, 0, 4)
+	i := len("<meta") // the span always starts with the matched "<meta"
+	n := len(tag)
+	for i < n {
+		for i < n && (IsHTML5ASCIIWhitespace(tag[i]) || tag[i] == '/') {
+			i++
+		}
+		if i >= n || tag[i] == '>' {
+			break
+		}
+		nameStart := i
+		for i < n && !IsHTML5ASCIIWhitespace(tag[i]) && tag[i] != '=' && tag[i] != '>' && tag[i] != '/' {
+			i++
+		}
+		name := strings.ToLower(string(tag[nameStart:i]))
+		// HTML5 allows whitespace around '=' — including a form feed INSIDE what the
+		// source spells as one word ("charset\f=…"), where \f terminates the attribute
+		// name and the parser reads charset="gbk". Skip whitespace before requiring '='.
+		for i < n && IsHTML5ASCIIWhitespace(tag[i]) {
+			i++
+		}
+		var value string
+		if i < n && tag[i] == '=' {
+			i++
+			// HTML5 allows whitespace between '=' and the value.
+			for i < n && IsHTML5ASCIIWhitespace(tag[i]) {
+				i++
+			}
+			if i < n && (tag[i] == '"' || tag[i] == '\'') {
+				quote := tag[i]
+				i++
+				valueStart := i
+				for i < n && tag[i] != quote {
+					i++
+				}
+				value = string(tag[valueStart:min(i, n)])
+				if i < n {
+					i++ // closing quote
+				}
+			} else {
+				valueStart := i
+				for i < n && !IsHTML5ASCIIWhitespace(tag[i]) && tag[i] != '>' {
+					i++
+				}
+				value = string(tag[valueStart:i])
+			}
+		}
+		attrs = append(attrs, metaAttr{name: name, value: value})
+	}
+	return attrs
+}
+
+// extractCharsetFromMetaTag extracts a charset value from one <meta> tag span (everything from "<meta" through the closing '>' or the end of the search window). Returns "" when the tag declares no charset.
+//
+// WHATWG prescan fidelity: "charset" is honored only as (a) a standalone attribute, or
+// (b) inside the content= value of http-equiv=Content-Type — two passes because the
+// attributes may appear in either order. Both forms tolerate ASCII whitespace around
+// the '=' (the prescan's steps 8-10), and the content form strips a surrounding quote
+// pair ("charset='gbk'") the way the prescan's quoted-label branch does. The case
+// search runs on the raw value bytes (ASCII-fold only, like asciiIndexIgnoreCaseBytes)
+// so byte positions stay valid for non-ASCII values — strings.ToLower can shrink bytes
+// and shift indices.
 func extractCharsetFromMetaTag(tag []byte) string {
-	idx := asciiIndexIgnoreCaseBytes(tag, []byte("charset"))
-	if idx < 0 {
-		return ""
+	attrs := tokenizeMetaAttrs(tag)
+
+	httpEquivContentType := false
+	for _, attr := range attrs {
+		if attr.name == "http-equiv" && strings.EqualFold(attr.value, "content-type") {
+			httpEquivContentType = true
+		}
 	}
-	pos := idx + 7
-	// The shared HTML5 whitespace predicate (all five bytes,
-	// \f included) matches the value-side skip in extractAttributeValueBytes,
-	// whose comment promises the name side accepts the same set.
-	for pos < len(tag) && IsHTML5ASCIIWhitespace(tag[pos]) {
-		pos++
+
+	for _, attr := range attrs {
+		switch attr.name {
+		case "charset":
+			if attr.value == "" {
+				return ""
+			}
+			return attr.value
+		case "content":
+			if !httpEquivContentType {
+				continue
+			}
+			if v := charsetFromContentValue(attr.value); v != "" {
+				return v
+			}
+		}
 	}
-	if pos < len(tag) && tag[pos] == '=' && pos+1 < len(tag) {
-		return extractAttributeValueBytes(tag[pos+1:])
+	return ""
+}
+
+// charsetFromContentValue extracts the encoding label from a content= value per the
+// WHATWG prescan's content form: find "charset" (case-insensitive, with a
+// non-word-character left boundary so "xcharset=" does not match), optional
+// whitespace, '=', optional whitespace, then a quoted or bare label ended by a
+// quote, ';', whitespace, or end of value. A failed occurrence resumes the search
+// after it, so "a=1; charset=utf-8" after a false "charset"-shaped prefix still
+// resolves. Returns "" when the value declares no encoding.
+func charsetFromContentValue(value string) string {
+	const marker = "charset"
+	for idx := 0; idx < len(value); {
+		j := asciiIndexIgnoreCaseBytes([]byte(value[idx:]), []byte(marker))
+		if j < 0 {
+			return ""
+		}
+		abs := idx + j
+		i := abs + len(marker)
+		// Left name boundary: a preceding alphanumeric continues a longer word.
+		if abs > 0 && isAlphaNumericByte(value[abs-1]) {
+			idx = i
+			continue
+		}
+		for i < len(value) && IsHTML5ASCIIWhitespace(value[i]) {
+			i++
+		}
+		if i >= len(value) || value[i] != '=' {
+			idx = i
+			continue
+		}
+		i++
+		for i < len(value) && IsHTML5ASCIIWhitespace(value[i]) {
+			i++
+		}
+		var label string
+		if i < len(value) && (value[i] == '"' || value[i] == '\'') {
+			quote := value[i]
+			end := strings.IndexByte(value[i+1:], quote)
+			if end < 0 {
+				label = value[i+1:] // unterminated quote consumes the rest, like the prescan
+				i = len(value)
+			} else {
+				label = value[i+1 : i+1+end]
+				i = i + 1 + end + 1
+			}
+		} else {
+			start := i
+			for i < len(value) && value[i] != ';' && !IsHTML5ASCIIWhitespace(value[i]) {
+				i++
+			}
+			label = value[start:i]
+			// Prescan: after a bare label, whitespace must be followed by ';' or the
+			// end of the value — anything else ("charset=utf 8") fails the
+			// declaration instead of truncating to a wrong label.
+			if i < len(value) && value[i] != ';' {
+				j2 := i
+				for j2 < len(value) && IsHTML5ASCIIWhitespace(value[j2]) {
+					j2++
+				}
+				if j2 < len(value) && value[j2] != ';' {
+					idx = j2
+					continue
+				}
+			}
+		}
+		if v := strings.TrimSpace(label); v != "" {
+			return v
+		}
+		idx = i
 	}
 	return ""
 }
@@ -203,55 +378,6 @@ func IsHTML5ASCIIWhitespace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
 }
 
-// extractAttributeValueBytes extracts an HTML attribute value from byte slice.
-// Returns empty string if not found.
-func extractAttributeValueBytes(data []byte) string {
-	dataLen := len(data)
-	if dataLen == 0 {
-		return ""
-	}
-
-	// Skip leading whitespace — all five HTML5 ASCII whitespace bytes:
-	// the name-side scan above accepts them between the attribute name and '=',
-	// and a newline after the '=' (legal markup) used to leak into the value.
-	start := 0
-	for start < dataLen && IsHTML5ASCIIWhitespace(data[start]) {
-		start++
-	}
-	if start >= dataLen {
-		return ""
-	}
-	data = data[start:]
-	dataLen = len(data)
-
-	// Handle quoted value
-	if data[0] == '"' || data[0] == '\'' {
-		quote := data[0]
-		for i := 1; i < dataLen; i++ {
-			if data[i] == quote {
-				return string(data[1:i])
-			}
-		}
-		// No closing quote
-		return ""
-	}
-
-	// Unquoted value - find end
-	end := 0
-	for end < dataLen {
-		c := data[end]
-		if IsHTML5ASCIIWhitespace(c) || c == '>' || c == ';' || c == '"' || c == '\'' {
-			break
-		}
-		end++
-	}
-
-	if end == 0 {
-		return ""
-	}
-	return string(data[:end])
-}
-
 // EncodingDetector handles charset detection and conversion.
 //
 // IMPORTANT: The data slice passed to detection methods must not be modified during the detection process.
@@ -277,6 +403,7 @@ func NewEncodingDetector() *EncodingDetector {
 
 // SetMaxSampleSize sets the maximum sample size for statistical detection.
 // Values <= 0 use the default (10KB). Values > 1MB are capped at 1MB to prevent memory exhaustion.
+// Test surface: production scoring reads the bound through sampleSizeOrDefault, which clamps a hand-set field to the same 1MB cap.
 func (ed *EncodingDetector) SetMaxSampleSize(size int) {
 	const (
 		defaultSize = 10240
@@ -302,9 +429,17 @@ type EncodingMatch struct {
 	Score int
 	// Valid is a heuristic quality flag derived from a score threshold by the statistical pass — it does NOT literally mean "decoding produced valid UTF-8", and no production code branches on it.
 	Valid bool
+	// Declared reports whether the charset came from an explicit in-document declaration
+	// (<meta charset>) rather than auto-detection. DetectAndConvert uses it to decide
+	// whether a utf-8 verdict may fall back to the legacy default on full-validation
+	// failure: an AUTO-detected utf-8 came from a pure-ASCII sample that could not see
+	// the document tail, so falling back matches browser behavior; a DECLARED utf-8 that
+	// fails validation is a lying declaration and keeps the strict error.
+	Declared bool
 }
 
-// DetectCharset attempts to detect the character encoding from HTML content
+// DetectCharset attempts to detect the character encoding from HTML content.
+// Test/calibration surface: production decoding enters through DetectAndConvertToUTF8String[Safe] (see detectAndConvertToUTF8StringCore); with smart detection disabled that path calls this method.
 func (ed *EncodingDetector) DetectCharset(data []byte) string {
 	// If user forced a specific encoding, use it
 	if ed.ForcedEncoding != "" {
@@ -348,6 +483,7 @@ func detectBOMCharset(data []byte) string {
 // DetectCharsetBasic performs basic charset detection: BOM, BOM-less UTF-16 signature,
 // <meta> declaration, full-document UTF-8 validity, tolerant UTF-8, then the windows-1252 default.
 // See detectCharsetBasicFull for verdict provenance.
+// Test surface: no production caller — production detection goes through detectCharsetBasicFull.
 func (ed *EncodingDetector) DetectCharsetBasic(data []byte) string {
 	cs, _ := ed.detectCharsetBasicFull(data)
 	return cs
@@ -383,9 +519,10 @@ func (ed *EncodingDetector) detectCharsetBasicFull(data []byte) (charset string,
 	if isPureASCII(sample) {
 		// For pure ASCII, we still need to check meta tags for declared encoding Use byte-based extraction to avoid string allocation
 		if declaredCharset := extractCharsetFromBytes(sample); declaredCharset != "" {
-			// A value that normalizes to nothing (whitespace-only) is not a usable declaration:
-			// returning "" as the detected charset would surface downstream as an "unsupported encoding \"\"" error.
-			if c := normalizeCharset(declaredCharset); c != "" {
+			// A value that normalizes to nothing (whitespace-only) is not a usable declaration,
+			// and an UNSERVABLE declaration (a name no getEncoding entry can decode) is ignored
+			// the way browsers continue their prescan past an unknown label — both are adoptDeclaredCharset's job.
+			if c := adoptDeclaredCharset(declaredCharset, data); c != "" {
 				return c, true
 			}
 		}
@@ -409,7 +546,9 @@ func (ed *EncodingDetector) detectCharsetBasicFull(data []byte) (charset string,
 	//
 	// The declaration is consulted BEFORE the tolerant-UTF8 gate below so an explicit legacy declaration always wins: a mostly-ASCII document with a small GBK/Shift_JIS section can pass the tolerant gate's thresholds by accident, and flipping it to utf-8 would garble the legacy section the declaration exists to decode. Priority: declaration > statistical tolerance > legacy default — matching browsers, which honor <meta> declarations and only fall back to detection without one. (The fully valid UTF-8 branch above keeps its data-over-declaration policy, a deliberate, separately motivated choice.)
 	if declaredCharset := extractCharsetFromBytes(sample); declaredCharset != "" {
-		if c := normalizeCharset(declaredCharset); c != "" {
+		// Servability gate as above: an unknown declared name is ignored rather than
+		// returned as a verdict that the convert step cannot serve.
+		if c := adoptDeclaredCharset(declaredCharset, data); c != "" {
 			return c, true
 		}
 	}
@@ -500,6 +639,17 @@ func (ed *EncodingDetector) detectCharsetSmart(data []byte, basicCharset string,
 	}
 	score := ed.scoreEncodingMatch(scoringSample, basicCharset)
 
+	// defaulted marks the verdict as the basic pass's LEGACY DEFAULT — the
+	// "windows-1252" returned for any undeclared, invalid-UTF-8, non-tolerable document —
+	// not a signal the data itself produced. The windows-1252 decode scores ≥ 90 on ANY
+	// byte soup (every byte maps to printable text, 40 base + 30 valid + 20 printable), so
+	// honoring the score>=90 shortcut for it short-circuited the entire CJK-aware
+	// machinery: undeclared GBK/Shift_JIS/EUC-KR pages came back as windows-1252 (or, with
+	// a cp1252-undefined byte, windows-1251) mojibake with a nil error. A defaulted verdict
+	// must go through the Step-2 arbitration like any other candidate, kept competitive
+	// only by the mild basic-charset boost below.
+	defaulted := !declared && basicCharset == "windows-1252"
+
 	// An explicit declaration is honored the way browsers honor <meta>:
 	// at a lower bar than a heuristic verdict needs,
 	// because its own decode may carry a rare unmappable byte (a U+FFFD substitution in real legacy pages) without being wrong. Without this branch the tolerant-utf8 scoring in tryAllEncodings scored ~100 and overrode a correctly-decoding declaration end-to-end — the basic pass honored it,
@@ -512,15 +662,17 @@ func (ed *EncodingDetector) detectCharsetSmart(data []byte, basicCharset string,
 			Confidence: 95,
 			Score:      score,
 			Valid:      true,
+			Declared:   true,
 		}
 	}
 
-	if score >= 90 {
+	if score >= 90 && !defaulted {
 		return EncodingMatch{
 			Charset:    basicCharset,
 			Confidence: 95,
 			Score:      score,
 			Valid:      true,
+			Declared:   declared,
 		}
 	}
 
@@ -532,6 +684,7 @@ func (ed *EncodingDetector) detectCharsetSmart(data []byte, basicCharset string,
 			Confidence: 90,
 			Score:      score,
 			Valid:      true,
+			Declared:   declared,
 		}
 	}
 
@@ -545,6 +698,7 @@ func (ed *EncodingDetector) detectCharsetSmart(data []byte, basicCharset string,
 		if matches[i].Charset == basicCharset {
 			matches[i].Score += 10
 			matches[i].Confidence += 5
+			matches[i].Declared = declared
 			// Confidence is documented as 0-100;
 			// clamp after the boost so a match already at 100 cannot surface as 105 to callers that treat it as a percentage.
 			if matches[i].Confidence > 100 {
@@ -569,6 +723,7 @@ func (ed *EncodingDetector) detectCharsetSmart(data []byte, basicCharset string,
 			Confidence: 50,
 			Score:      score,
 			Valid:      utf8.Valid(data),
+			Declared:   declared,
 		}
 	}
 
@@ -696,18 +851,44 @@ func (ed *EncodingDetector) ToUTF8(data []byte, charset string) ([]byte, error) 
 
 // DetectAndConvert detects charset and converts to UTF-8 in one step
 func (ed *EncodingDetector) DetectAndConvert(data []byte) ([]byte, string, error) {
-	// Both detection branches honor ForcedEncoding (DetectCharsetSmart now does so directly,
+	// Both detection branches honor ForcedEncoding (DetectCharsetSmart does so directly,
 	// as DetectCharset always has),
 	// so an explicit override is respected regardless of whether smart detection is enabled.
 	var charset string
+	var declared bool
 	if ed.EnableSmartDetection {
-		charset = ed.DetectCharsetSmart(data).Charset
+		match := ed.DetectCharsetSmart(data)
+		charset = match.Charset
+		declared = match.Declared
+	} else if ed.ForcedEncoding != "" {
+		// With smart detection disabled, DetectCharset resolves to the forced name;
+		// assign it directly instead of paying DetectCharset's full basic pass.
+		// declared stays false: it is only read inside the utf-8 fallback below,
+		// which is gated on ForcedEncoding == "" and can never observe it here.
+		charset = normalizeCharset(ed.ForcedEncoding)
 	} else {
-		charset = ed.DetectCharset(data)
+		// One basic pass yields both the verdict and its declaration provenance.
+		// The previous shape ran DetectCharset (one full detectCharsetBasicFull pass)
+		// and then a second detectCharsetBasicFull call just for `declared` —
+		// duplicating the full-document UTF-8 validation, the 1KB meta scan,
+		// and the tolerant-UTF8 scan on every non-smart conversion.
+		charset, declared = ed.detectCharsetBasicFull(data)
 	}
 	// A detection verdict of utf-8 on data with rare invalid sequences substitutes U+FFFD per bad sequence (browser degradation) instead of letting ToUTF8 fail the whole extraction. ToUTF8's declared/forced strictness is preserved: substitution is gated on auto-detection (no ForcedEncoding) and on the tolerant ratio, so a heavily corrupt document — the "lying <meta charset=utf-8>" case — still surfaces the error.
-	if ed.ForcedEncoding == "" && normalizeCharset(charset) == "utf-8" && !utf8.Valid(data) && isTolerableUTF8(data) {
-		data = bytes.ToValidUTF8(data, []byte("�"))
+	if ed.ForcedEncoding == "" && normalizeCharset(charset) == "utf-8" && !utf8.Valid(data) {
+		if isTolerableUTF8(data) {
+			data = bytes.ToValidUTF8(data, []byte("�"))
+		} else if !declared {
+			// The auto-detected utf-8 verdict on a document whose SAMPLE is pure ASCII
+			// (the fast path validates only the first 1KB) cannot see a legacy-encoded
+			// tail: a ~20KB ASCII head followed by cp1252 text then failed the strict
+			// convert with "declared charset \"utf-8\" but data is not valid UTF-8",
+			// while the same document with one high byte in the first 1KB decoded
+			// correctly. No declaration exists here, so the browser behavior is exactly
+			// the legacy-default decode — fall back to windows-1252 instead of failing
+			// the extraction. A DECLARED utf-8 keeps the strict error (lying <meta>).
+			charset = "windows-1252"
+		}
 	}
 	converted, err := ed.ToUTF8(data, charset)
 	return converted, charset, err
@@ -810,6 +991,11 @@ func normalizeCharsetSlow(charset string) string {
 // getEncoding returns the encoding for the given charset name
 func getEncoding(charset string) encoding.Encoding {
 	switch charset {
+	case "utf-8":
+		// ToUTF8 handles utf-8 natively (validity check + BOM strip); there is no
+		// x/text encoding object for it. The servability gate below must therefore
+		// treat utf-8 as servable without an entry here — hence isServableCharset.
+		return nil
 	case "windows-1252":
 		return charmap.Windows1252
 	case "windows-1251":
@@ -826,6 +1012,10 @@ func getEncoding(charset string) encoding.Encoding {
 		return charmap.Windows1256 // Arabic
 	case "windows-1258":
 		return charmap.Windows1258 // Vietnamese
+	case "windows-874":
+		return charmap.Windows874 // Thai
+	case "ibm866":
+		return charmap.CodePage866 // Cyrillic DOS
 	case "koi8-r":
 		return charmap.KOI8R // Cyrillic
 	case "iso-8859-1":
@@ -880,6 +1070,32 @@ func getEncoding(charset string) encoding.Encoding {
 	default:
 		return nil
 	}
+}
+
+// isServableCharset reports whether a normalized charset name can be decoded: utf-8 is
+// handled natively by ToUTF8 (getEncoding has no object for it), everything else must
+// have a getEncoding entry. detectCharsetBasicFull's declaration gates use this so an
+// unservable declared name is ignored rather than returned as a verdict that the
+// convert step cannot serve.
+func isServableCharset(charset string) bool {
+	return charset == "utf-8" || getEncoding(charset) != nil
+}
+
+// adoptDeclaredCharset validates a <meta>-declared charset for adoption as the detection
+// verdict and returns the charset to use, or "" when the declaration is not usable:
+// the name must normalize to something servable, and a UTF-16 label without a BOM
+// (already excluded upstream) or NUL-interleave signature would decode plain markup
+// into CJK mojibake with a nil error — WHATWG's prescan switches such declarations to
+// utf-8 (§ prescan a byte stream: "change the encoding to utf-8"), and so does this gate.
+func adoptDeclaredCharset(declared string, data []byte) string {
+	c := normalizeCharset(declared)
+	if c == "" || !isServableCharset(c) {
+		return ""
+	}
+	if (c == "utf-16le" || c == "utf-16be") && detectBOMlessUTF16(data) == "" {
+		return "utf-8"
+	}
+	return c
 }
 
 // encodingDetectorPool pools EncodingDetector instances to reduce allocation in the encoding detection hot path for non-ASCII content.
@@ -1082,7 +1298,11 @@ func (ed *EncodingDetector) tryAllEncodings(data []byte) []EncodingMatch {
 		data = data[:maxSample]
 	}
 
-	// Common encodings to try, ordered by likelihood
+	// Common encodings to try, ordered by likelihood.
+	// The list covers every getEncoding-servable family a real page declares:
+	// the earlier list omitted KOI8-R, GB18030, Greek/Hebrew/Arabic/Thai/Turkish tables
+	// entirely, so pages in those encodings could never be detected even after the
+	// windows-1252-default shortcut was lifted.
 	candidateEncodings := []struct {
 		name string
 		prio int // Priority (higher = more likely)
@@ -1090,15 +1310,25 @@ func (ed *EncodingDetector) tryAllEncodings(data []byte) []EncodingMatch {
 		{"utf-8", 100},
 		{"windows-1252", 90},
 		{"gbk", 80},          // Simplified Chinese
+		{"gb18030", 79},      // Simplified Chinese (GBK superset)
 		{"shift_jis", 75},    // Japanese
 		{"euc-jp", 70},       // Japanese
 		{"euc-kr", 65},       // Korean
 		{"big5", 60},         // Traditional Chinese
+		{"koi8-r", 55},       // Cyrillic
 		{"iso-8859-1", 50},   // Western European
 		{"iso-8859-2", 45},   // Central European
 		{"windows-1250", 43}, // Central European
+		{"windows-1253", 42}, // Greek
+		{"iso-8859-7", 41},   // Greek
+		{"windows-1254", 41}, // Turkish
 		{"windows-1251", 40}, // Cyrillic
+		{"iso-8859-9", 40},   // Turkish
+		{"windows-1255", 39}, // Hebrew
 		{"iso-8859-5", 38},   // Cyrillic
+		{"iso-8859-8", 38},   // Hebrew
+		{"windows-1256", 37}, // Arabic
+		{"windows-874", 36},  // Thai
 		{"iso-2022-jp", 35},  // Japanese (ISO-2022-JP)
 	}
 
@@ -1156,8 +1386,49 @@ func (ed *EncodingDetector) scoreEncodingMatchOptimized(data []byte, charset str
 		return 0
 	}
 
-	// Score the decoded result
-	return ed.scoreDecodedData(decoded, normalizedCharset)
+	score := ed.scoreDecodedData(decoded, normalizedCharset)
+
+	// Western-single-byte cap on dense high-byte input: cp1252/latin tables map EVERY byte
+	// to printable text, so on double-byte content their decode degenerately earns the full
+	// printable bonus (40+30+20 = 90+) and — before the default-verdict shortcut was gated
+	// — short-circuited the CJK candidates entirely, returning mojibake with a nil error.
+	// Real Western text is >90% ASCII (smart quotes and accented letters are rare); GBK/
+	// Big5/Shift_JIS/EUC bodies run 30-60% high bytes. At that density the Latin decode is
+	// not signal, so its printable bonus is withdrawn: the script-pattern bonus in
+	// scoreLanguagePatterns then decides between the candidates that can actually produce
+	// the document's script. Cyrillic/Greek/etc. single-byte tables are deliberately NOT
+	// capped — their content is legitimately high-byte-dense.
+	if isWesternLatinCharset(normalizedCharset) && rawHighByteRatio(data) >= 0.3 {
+		score -= 25
+	}
+
+	return score
+}
+
+// isWesternLatinCharset reports whether charset is a Western European single-byte table
+// whose high-byte range maps to Latin letters and punctuation — the family whose decode of
+// dense double-byte input degenerately scores as printable Latin soup (see the cap in
+// scoreEncodingMatchOptimized).
+func isWesternLatinCharset(charset string) bool {
+	switch charset {
+	case "windows-1252", "iso-8859-1", "iso-8859-15":
+		return true
+	}
+	return false
+}
+
+// rawHighByteRatio returns the fraction of bytes ≥ 0x80 in data (0 for empty input).
+func rawHighByteRatio(data []byte) float64 {
+	if len(data) == 0 {
+		return 0
+	}
+	high := 0
+	for _, b := range data {
+		if b >= 0x80 {
+			high++
+		}
+	}
+	return float64(high) / float64(len(data))
 }
 
 // scoreEncodingMatch scores how well a charset matches the data
@@ -1232,7 +1503,7 @@ func (ed *EncodingDetector) scoreLanguagePatterns(decoded []byte, charset string
 	if cjkCount > 0 {
 		// Expected CJK for certain charsets
 		switch charset {
-		case "gbk", "big5", "shift_jis", "euc-jp", "euc-kr", "iso-2022-jp":
+		case "gbk", "gb18030", "big5", "shift_jis", "euc-jp", "euc-kr", "iso-2022-jp":
 			// These charsets should have CJK characters
 			cjkRatio := float64(cjkCount) / float64(len(decoded))
 			bonus += int(cjkRatio * 15)
@@ -1244,7 +1515,7 @@ func (ed *EncodingDetector) scoreLanguagePatterns(decoded []byte, charset string
 
 	// Check for Cyrillic characters
 	if hasCyrillicCharacters(decoded) {
-		if charset == "windows-1251" || charset == "iso-8859-5" {
+		if charset == "windows-1251" || charset == "iso-8859-5" || charset == "koi8-r" {
 			bonus += 10
 		}
 	}
@@ -1386,6 +1657,28 @@ func calculateValidUTF8RatioFull(data []byte) float64 {
 	return float64(valid) / float64(dataLen)
 }
 
+// IsCJKRune reports whether r is a CJK ideograph (all unified-ideograph planes
+// through Extension I, plus compatibility ideographs), kana, or a Hangul
+// syllable — the scripts written without inter-word spaces. It is the single
+// definition shared by the encoding scorer's character census
+// (countCJKCharacters) and the root package's word counter, which previously
+// carried two divergent tables: the word counter missed the supplementary
+// ideograph planes, so Extension-B-and-beyond text collapsed each run into a
+// single word against WordCount's documented per-ideograph contract.
+func IsCJKRune(r rune) bool {
+	return (r >= 0x4E00 && r <= 0x9FFF) || // CJK Unified Ideographs
+		(r >= 0x3400 && r <= 0x4DBF) || // CJK Extension A
+		(r >= 0x20000 && r <= 0x2A6DF) || // CJK Extension B
+		(r >= 0x2A700 && r <= 0x2B73F) || // CJK Extension C
+		(r >= 0x2B740 && r <= 0x2B81F) || // CJK Extension D
+		(r >= 0x2B820 && r <= 0x2CEAF) || // CJK Extension E
+		(r >= 0x2CEB0 && r <= 0x2EBEF) || // CJK Extensions F+G
+		(r >= 0x3040 && r <= 0x30FF) || // Hiragana / Katakana
+		(r >= 0xAC00 && r <= 0xD7AF) || // Hangul Syllables
+		(r >= 0xF900 && r <= 0xFAFF) || // CJK Compatibility Ideographs
+		(r >= 0x2F800 && r <= 0x2FA1F) // CJK Compatibility Ideographs Supplement
+}
+
 // countCJKCharacters counts CJK (Chinese, Japanese, Korean) characters.
 // Decode in place: the caller (scoreDecodedData) guarantees valid UTF-8,
 // so utf8.DecodeRune steps the same rune sequence `range string(data)` did without the full-buffer copy per scoring candidate.
@@ -1394,22 +1687,7 @@ func countCJKCharacters(data []byte) int {
 	for i := 0; i < len(data); {
 		r, size := utf8.DecodeRune(data[i:])
 		i += size
-		// CJK Unified Ideographs block
-		if (r >= 0x4E00 && r <= 0x9FFF) ||
-			(r >= 0x3400 && r <= 0x4DBF) ||
-			(r >= 0x20000 && r <= 0x2A6DF) ||
-			(r >= 0x2A700 && r <= 0x2B73F) ||
-			(r >= 0x2B740 && r <= 0x2B81F) ||
-			(r >= 0x2B820 && r <= 0x2CEAF) ||
-			(r >= 0x2CEB0 && r <= 0x2EBEF) ||
-			// Hiragana and Katakana
-			(r >= 0x3040 && r <= 0x309F) ||
-			(r >= 0x30A0 && r <= 0x30FF) ||
-			// Hangul Syllables
-			(r >= 0xAC00 && r <= 0xD7AF) ||
-			// CJK Extensions
-			(r >= 0xF900 && r <= 0xFAFF) ||
-			(r >= 0x2F800 && r <= 0x2FA1F) {
+		if IsCJKRune(r) {
 			count++
 		}
 	}

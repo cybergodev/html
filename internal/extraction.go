@@ -34,8 +34,10 @@ func ExtractTextWithStructureAndImages(ctx context.Context, node *html.Node, tb 
 	if isSkipElement(node) {
 		return
 	}
-
-	extractTextWithStructure(ctx, node, tb, imageCounter, linkCounter, tableFormat, nil, 0, false, false)
+	// Walk-scoped <ol> ordinal cache: the prefix pass asks for every block element's marker,
+	// and an uncached ordinal scan is quadratic on long hostile lists (see listOrdinalCache).
+	ordinals := newListOrdinalCache()
+	extractTextWithStructure(ctx, node, tb, imageCounter, linkCounter, tableFormat, nil, 0, false, false, ordinals)
 }
 
 // ExtractChromeTextWithStructure extracts the visible text of a page-chrome region (a nav/header/aside/footer section node) into tb. It differs from ExtractTextWithStructureAndImages in two ways, both required by reader-mode section extraction:
@@ -56,12 +58,13 @@ func ExtractChromeTextWithStructure(ctx context.Context, node *html.Node, tb *ta
 	}
 	// Children are visited with node as their parent block and depth 1,
 	// matching how the content entry point recurses into the root's children.
+	ordinals := newListOrdinalCache()
 	for child := node.FirstChild; child != nil; child = child.NextSibling {
-		extractTextWithStructure(ctx, child, tb, imageCounter, linkCounter, tableFormat, node, 1, false, true)
+		extractTextWithStructure(ctx, child, tb, imageCounter, linkCounter, tableFormat, node, 1, false, true, ordinals)
 	}
 }
 
-func extractTextWithStructure(ctx context.Context, node *html.Node, tb *table.TrackedBuilder, imageCounter *int, linkCounter *int, tableFormat string, parentBlock *html.Node, depth int, inPre bool, chromeMode bool) {
+func extractTextWithStructure(ctx context.Context, node *html.Node, tb *table.TrackedBuilder, imageCounter *int, linkCounter *int, tableFormat string, parentBlock *html.Node, depth int, inPre bool, chromeMode bool, ordinals *listOrdinalCache) {
 	if node == nil {
 		return
 	}
@@ -74,9 +77,16 @@ func extractTextWithStructure(ctx context.Context, node *html.Node, tb *table.Tr
 		if node.Type == html.ElementNode && IsRawTextElement(node.Data) {
 			return
 		}
-	} else if isSkipElement(node) ||
+	} else if depth > 0 && (isSkipElement(node) ||
 		// ExtractionSkipTag mirrors the collector's content-mode pruning so both passes observe the same node set: template/svg/math/head/title carry no browser-visible text, and skipping them here (rather than relying on SanitizeDOM) keeps that true with sanitization disabled.
-		(node.Type == html.ElementNode && ExtractionSkipTag(node.Data)) {
+		(node.Type == html.ElementNode && ExtractionSkipTag(node.Data))) {
+		// The depth>0 guard exempts the traversal ROOT (depth 0) from the skip
+		// check — the same exemption the root package's extractImagesAndLinks
+		// collector applies (`n != node`). A custom ArticleFinder/Scorer may hand
+		// back a nav/header/footer/template node as the content root; without the
+		// exemption the text pass returned immediately while the collector still
+		// numbered and returned every link/image inside — populated media with
+		// silently empty Text. Descendants keep the full skip policy.
 		return
 	}
 	if node.Type == html.TextNode {
@@ -245,13 +255,13 @@ func extractTextWithStructure(ctx context.Context, node *html.Node, tb *table.Tr
 			}
 			// Add Markdown list/indentation prefix (list markers for <li>,
 			// padding-left based indentation for other indented blocks).
-			if listPrefix := blockListPrefix(node); listPrefix != "" {
+			if listPrefix := blockListPrefix(node, ordinals); listPrefix != "" {
 				_, _ = tb.WriteString(listPrefix)
 			}
 			startLen = tb.Len()
 		} else if isBlockElement && startLen == 0 {
 			// First element - add list/indentation prefix if applicable.
-			if listPrefix := blockListPrefix(node); listPrefix != "" {
+			if listPrefix := blockListPrefix(node, ordinals); listPrefix != "" {
 				_, _ = tb.WriteString(listPrefix)
 				startLen = tb.Len()
 			}
@@ -259,7 +269,7 @@ func extractTextWithStructure(ctx context.Context, node *html.Node, tb *table.Tr
 
 		childInPre := inPre || node.Data == "pre"
 		for child := node.FirstChild; child != nil; child = child.NextSibling {
-			extractTextWithStructure(ctx, child, tb, imageCounter, linkCounter, tableFormat, node, depth+1, childInPre, chromeMode)
+			extractTextWithStructure(ctx, child, tb, imageCounter, linkCounter, tableFormat, node, depth+1, childInPre, chromeMode, ordinals)
 		}
 		// Add closing link tag after processing children
 		if node.Data == "a" && linkCounter != nil {
@@ -280,7 +290,7 @@ func extractTextWithStructure(ctx context.Context, node *html.Node, tb *table.Tr
 		}
 	} else {
 		for child := node.FirstChild; child != nil; child = child.NextSibling {
-			extractTextWithStructure(ctx, child, tb, imageCounter, linkCounter, tableFormat, parentBlock, depth+1, inPre, chromeMode)
+			extractTextWithStructure(ctx, child, tb, imageCounter, linkCounter, tableFormat, parentBlock, depth+1, inPre, chromeMode, ordinals)
 		}
 	}
 }
@@ -320,7 +330,7 @@ func pendingListMarkerLine(tb *table.TrackedBuilder) bool {
 		// then at least one digit to its left, then a line start.
 		// The previous scan required the char BEFORE the digits to be a '.',
 		// matching ".<digits>" — a shape no marker writer produces,
-		// so the "N." that listItemPrefix writes never registered as pending.
+		// so the "N." that listItemPrefixCached writes never registered as pending.
 		if b[i-1] != '.' {
 			return false
 		}

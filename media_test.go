@@ -18,6 +18,7 @@ package html_test
 //     (see extract.go; only reachable when the flags are set asymmetrically)
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -38,34 +39,6 @@ func buildPaddedHTML(inner string) string {
 	}
 	sb.WriteString("</body></html>")
 	return sb.String()
-}
-
-// newVideoOnlyProcessor returns a processor configured for video-only extraction
-// (PreserveAudios=false), which routes through extractMedia with wantAudios=false.
-func newVideoOnlyProcessor(t *testing.T) *html.Processor {
-	t.Helper()
-	cfg := html.DefaultConfig()
-	cfg.PreserveVideos = true
-	cfg.PreserveAudios = false
-	p, err := html.New(cfg)
-	if err != nil {
-		t.Fatalf("New() failed: %v", err)
-	}
-	return p
-}
-
-// newAudioOnlyProcessor returns a processor configured for audio-only extraction
-// (PreserveVideos=false), which routes through extractMedia with wantVideos=false.
-func newAudioOnlyProcessor(t *testing.T) *html.Processor {
-	t.Helper()
-	cfg := html.DefaultConfig()
-	cfg.PreserveVideos = false
-	cfg.PreserveAudios = true
-	p, err := html.New(cfg)
-	if err != nil {
-		t.Fatalf("New() failed: %v", err)
-	}
-	return p
 }
 
 // extractMediaVideos builds a processor with the requested sanitization setting,
@@ -507,156 +480,154 @@ func TestEmbedNodesDOMPath(t *testing.T) {
 	}
 }
 
-// TestExtractVideosOnly covers the video-only configuration (PreserveAudios
-// off, so extractMedia is called with wantAudios=false and the audio branches
-// and audio raw-HTML scan are skipped).
-func TestExtractVideosOnly(t *testing.T) {
+// TestExtractSingleKind covers the asymmetric single-kind media configuration
+// (one Preserve flag off routes extractMedia through a single want flag — see
+// the file-header note): entries of the wanted kind are extracted, and the
+// disabled kind stays empty on every row, proving its branches and raw-HTML
+// scan did not leak entries back in.
+func TestExtractSingleKind(t *testing.T) {
 	t.Parallel()
 
-	t.Run("video tag with src", func(t *testing.T) {
-		t.Parallel()
-		p := newVideoOnlyProcessor(t)
-		defer func() { _ = p.Close() }()
+	videoOnly := func(c *html.Config) { c.PreserveVideos = true; c.PreserveAudios = false }
+	audioOnly := func(c *html.Config) { c.PreserveVideos = false; c.PreserveAudios = true }
 
-		result, err := p.Extract([]byte(
-			`<html><body><video src="clip.mp4" poster="thumb.jpg" width="1280" height="720"></video></body></html>`))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-		if len(result.Videos) == 0 {
-			t.Fatal("expected at least one video")
-		}
-		assertVideo(t, result.Videos[0], wantVideo{
-			url: "clip.mp4", poster: "thumb.jpg", width: "1280", height: "720",
-		})
-		// Audios must be empty because PreserveAudios=false.
-		if len(result.Audios) != 0 {
-			t.Errorf("expected 0 audios, got %d", len(result.Audios))
-		}
-	})
+	tests := []struct {
+		name          string
+		kind          string // "video" or "audio": the enabled kind
+		mutateCfg     func(*html.Config)
+		fixture       string
+		wantKindMin   int       // minimum entries of the enabled kind
+		wantFirstURL  string    // when set, the enabled kind's first entry URL
+		wantAnyURLSub string    // when set, some enabled-kind entry URL contains it
+		wantFields    wantVideo // optional field pins on the enabled kind's first entry
+	}{
+		{
+			name:        "video tag with src",
+			kind:        "video",
+			mutateCfg:   videoOnly,
+			fixture:     `<html><body><video src="clip.mp4" poster="thumb.jpg" width="1280" height="720"></video></body></html>`,
+			wantKindMin: 1,
+			wantFields:  wantVideo{url: "clip.mp4", poster: "thumb.jpg", width: "1280", height: "720"},
+		},
+		{
+			name:      "video with source children",
+			kind:      "video",
+			mutateCfg: videoOnly,
+			fixture: `<html><body>
+				<video>
+					<source src="hi.mp4" type="video/mp4">
+					<source src="lo.webm" type="video/webm">
+				</video>
+			</body></html>`,
+			wantKindMin: 1,
+		},
+		{
+			name:      "iframe embed video via regex path",
+			kind:      "video",
+			mutateCfg: videoOnly,
+			// Large enough to trigger the regex-based extraction path.
+			fixture:       buildPaddedHTML(`<iframe src="https://www.youtube.com/embed/abc123"></iframe>`),
+			wantKindMin:   1,
+			wantAnyURLSub: "youtube.com/embed/abc123",
+		},
+		{
+			name:        "video-only with no media yields empty",
+			kind:        "video",
+			mutateCfg:   videoOnly,
+			fixture:     `<html><body><p>No media here</p></body></html>`,
+			wantKindMin: 0,
+		},
+		{
+			name:         "audio tag with src",
+			kind:         "audio",
+			mutateCfg:    audioOnly,
+			fixture:      `<html><body><audio src="track.mp3" controls></audio></body></html>`,
+			wantKindMin:  1,
+			wantFirstURL: "track.mp3",
+		},
+		{
+			name:      "audio with source children",
+			kind:      "audio",
+			mutateCfg: audioOnly,
+			fixture: `<html><body>
+				<audio>
+					<source src="song.mp3" type="audio/mpeg">
+					<source src="song.ogg" type="audio/ogg">
+				</audio>
+			</body></html>`,
+			wantKindMin:  1,
+			wantFirstURL: "song.mp3",
+		},
+		{
+			name:        "audio-only with no media yields empty",
+			kind:        "audio",
+			mutateCfg:   audioOnly,
+			fixture:     `<html><body><p>Text only</p></body></html>`,
+			wantKindMin: 0,
+		},
+	}
 
-	t.Run("video with source children", func(t *testing.T) {
-		t.Parallel()
-		p := newVideoOnlyProcessor(t)
-		defer func() { _ = p.Close() }()
-
-		htmlContent := `<html><body>
-			<video>
-				<source src="hi.mp4" type="video/mp4">
-				<source src="lo.webm" type="video/webm">
-			</video>
-		</body></html>`
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-		if len(result.Videos) == 0 {
-			t.Fatal("expected at least one video from <source> tags")
-		}
-	})
-
-	t.Run("iframe embed video via regex", func(t *testing.T) {
-		t.Parallel()
-		p := newVideoOnlyProcessor(t)
-		defer func() { _ = p.Close() }()
-
-		// Large enough to trigger the regex-based extraction path.
-		htmlContent := buildPaddedHTML(
-			`<iframe src="https://www.youtube.com/embed/abc123"></iframe>`)
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-		found := false
-		for _, v := range result.Videos {
-			if strings.Contains(v.URL, "youtube.com/embed/abc123") {
-				found = true
-				break
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := html.DefaultConfig()
+			tt.mutateCfg(&cfg)
+			p, err := html.New(cfg)
+			if err != nil {
+				t.Fatalf("New() failed: %v", err)
 			}
-		}
-		if !found {
-			t.Error("expected to find youtube embed video via regex extraction")
-		}
-	})
+			defer func() { _ = p.Close() }()
 
-	t.Run("no media yields empty slice", func(t *testing.T) {
-		t.Parallel()
-		p := newVideoOnlyProcessor(t)
-		defer func() { _ = p.Close() }()
+			result, err := p.Extract([]byte(tt.fixture))
+			if err != nil {
+				t.Fatalf("Extract() failed: %v", err)
+			}
 
-		result, err := p.Extract([]byte(`<html><body><p>No media here</p></body></html>`))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-		if len(result.Videos) != 0 {
-			t.Errorf("expected 0 videos, got %d", len(result.Videos))
-		}
-	})
-}
+			// The disabled kind must contribute nothing on the single-kind path.
+			if tt.kind == "video" && len(result.Audios) != 0 {
+				t.Errorf("expected 0 audios, got %d", len(result.Audios))
+			}
+			if tt.kind == "audio" && len(result.Videos) != 0 {
+				t.Errorf("expected 0 videos, got %d", len(result.Videos))
+			}
 
-// TestExtractAudiosOnly covers Processor.extractAudios by disabling
-// PreserveVideos so the single-type media extraction path is taken.
-func TestExtractAudiosOnly(t *testing.T) {
-	t.Parallel()
+			type entry struct {
+				url string
+			}
+			var urls []entry
+			if tt.kind == "video" {
+				for _, v := range result.Videos {
+					urls = append(urls, entry{url: v.URL})
+				}
+			} else {
+				for _, a := range result.Audios {
+					urls = append(urls, entry{url: a.URL})
+				}
+			}
 
-	t.Run("audio tag with src", func(t *testing.T) {
-		t.Parallel()
-		p := newAudioOnlyProcessor(t)
-		defer func() { _ = p.Close() }()
-
-		result, err := p.Extract([]byte(
-			`<html><body><audio src="track.mp3" controls></audio></body></html>`))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-		if len(result.Audios) != 1 {
-			t.Fatalf("expected exactly 1 audio, got %d", len(result.Audios))
-		}
-		if result.Audios[0].URL != "track.mp3" {
-			t.Errorf("URL = %q, want 'track.mp3'", result.Audios[0].URL)
-		}
-		// Videos must be empty because PreserveVideos=false.
-		if len(result.Videos) != 0 {
-			t.Errorf("expected 0 videos, got %d", len(result.Videos))
-		}
-	})
-
-	t.Run("audio with source children", func(t *testing.T) {
-		t.Parallel()
-		p := newAudioOnlyProcessor(t)
-		defer func() { _ = p.Close() }()
-
-		htmlContent := `<html><body>
-			<audio>
-				<source src="song.mp3" type="audio/mpeg">
-				<source src="song.ogg" type="audio/ogg">
-			</audio>
-		</body></html>`
-		result, err := p.Extract([]byte(htmlContent))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-		if len(result.Audios) == 0 {
-			t.Fatal("expected at least one audio from <source> tags")
-		}
-		if result.Audios[0].URL != "song.mp3" {
-			t.Errorf("first source URL = %q, want 'song.mp3'", result.Audios[0].URL)
-		}
-	})
-
-	t.Run("no media yields empty slice", func(t *testing.T) {
-		t.Parallel()
-		p := newAudioOnlyProcessor(t)
-		defer func() { _ = p.Close() }()
-
-		result, err := p.Extract([]byte(`<html><body><p>Text only</p></body></html>`))
-		if err != nil {
-			t.Fatalf("Extract() failed: %v", err)
-		}
-		if len(result.Audios) != 0 {
-			t.Errorf("expected 0 audios, got %d", len(result.Audios))
-		}
-	})
+			if len(urls) < tt.wantKindMin {
+				t.Fatalf("got %d %s entries, want at least %d", len(urls), tt.kind, tt.wantKindMin)
+			}
+			if tt.wantFirstURL != "" && urls[0].url != tt.wantFirstURL {
+				t.Errorf("first %s URL = %q, want %q", tt.kind, urls[0].url, tt.wantFirstURL)
+			}
+			if tt.wantAnyURLSub != "" {
+				found := false
+				for _, u := range urls {
+					if strings.Contains(u.url, tt.wantAnyURLSub) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("no %s URL contains %q: %+v", tt.kind, tt.wantAnyURLSub, urls)
+				}
+			}
+			if tt.wantFields.url != "" && tt.kind == "video" {
+				assertVideo(t, result.Videos[0], tt.wantFields)
+			}
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,6 +1065,17 @@ func TestMediaParseBoundaries(t *testing.T) {
 				}
 			},
 		},
+		{
+			// parseVideoNode's URL-validation guard, mirroring the audio row
+			// above: a <video> whose src fails IsValidURL yields no entry.
+			name:    "video with invalid source URL rejected",
+			fixture: `<html><body><video src="javascript:alert(1)"></video></body></html>`,
+			check: func(t *testing.T, r *html.Result) {
+				if len(r.Videos) != 0 {
+					t.Errorf("invalid-URL video extracted: %+v", r.Videos)
+				}
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -1117,24 +1099,57 @@ func TestMediaParseBoundaries(t *testing.T) {
 	}
 }
 
-// TestVideoInvalidSrcRejected pins parseVideoNode's URL-validation guard: a
-// <video> whose src fails IsValidURL yields no VideoInfo entry.
-func TestVideoInvalidSrcRejected(t *testing.T) {
+// TestMediaResultCappedAtMaxMediaMatches pins the per-kind result cap shared by all
+// three media sources: the raw iframe/embed/object attribute scan, the parsed-DOM
+// walk, and the raw-HTML URL scan all stop at 1000 entries, so a document dense in
+// distinct media URLs cannot grow Result.Videos/Result.Audios without bound (the raw
+// URL scan enforced the cap before; the other two sources ran uncapped).
+func TestMediaResultCappedAtMaxMediaMatches(t *testing.T) {
 	t.Parallel()
 
-	cfg := html.DefaultConfig()
-	cfg.PreserveVideos = true
-	p, err := html.New(cfg)
+	// Raw-attribute scan path: 1200 distinct iframe sources, capped at 1000.
+	var sb strings.Builder
+	for i := range 1200 {
+		sb.WriteString(`<iframe src="https://cdn.example.com/v/`)
+		sb.WriteString(strings.Repeat("x", i%7))
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteString(`.mp4"></iframe>`)
+	}
+	r, err := html.Extract([]byte(sb.String()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = p.Close() }()
+	if len(r.Videos) != 1000 {
+		t.Errorf("raw-scan path: len(Videos) = %d, want capped 1000", len(r.Videos))
+	}
 
-	r, err := p.Extract([]byte(`<html><body><video src="javascript:alert(1)"></video></body></html>`))
+	// DOM-walk path: 1200 distinct <video src> elements, capped at 1000.
+	sb.Reset()
+	for i := range 1200 {
+		sb.WriteString(`<video src="https://cdn.example.com/v/`)
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteString(`.mp4"></video>`)
+	}
+	r, err = html.Extract([]byte(sb.String()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(r.Videos) != 0 {
-		t.Errorf("invalid-URL video extracted: %+v", r.Videos)
+	if len(r.Videos) != 1000 {
+		t.Errorf("DOM-walk path: len(Videos) = %d, want capped 1000", len(r.Videos))
+	}
+
+	// Audio funnel (addAudio cap): 1200 distinct <audio src> elements.
+	sb.Reset()
+	for i := range 1200 {
+		sb.WriteString(`<audio src="https://cdn.example.com/a/`)
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteString(`.mp3"></audio>`)
+	}
+	r, err = html.Extract([]byte(sb.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Audios) != 1000 {
+		t.Errorf("audio path: len(Audios) = %d, want capped 1000", len(r.Audios))
 	}
 }

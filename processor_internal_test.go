@@ -576,7 +576,7 @@ func TestPoolCorruptionFallbackPanicConvertedToError(t *testing.T) {
 		_ = processorPool.Get()
 	})
 	t.Cleanup(func() { poolCfg = origCfg })
-	processorPool.Put("not-a-processor")
+	processorPool.Put("not-a-processor") //nolint:staticcheck // SA6002: deliberate foreign-type Put exercising the pool-corruption fallback
 
 	_, err := Extract([]byte("<p>corrupted pool</p>"))
 	if !errors.Is(err, ErrInternalPanic) {
@@ -628,66 +628,92 @@ func (s *removingScorer) ShouldRemove(node ContentNode) bool {
 	return false
 }
 
-// TestScorerAdapterDirect covers scorerAdapter.Score and ShouldRemove directly,
-// including their nil-guard branches. The internal scoring pipeline calls
-// ShouldRemove on DefaultScorer, so the adapter's ShouldRemove is only reached
-// through direct invocation or a custom scoring integration.
+// TestScorerAdapterDirect table-drives scorerAdapter.Score and ShouldRemove
+// across delegation and their nil-guard branches. The internal scoring
+// pipeline calls ShouldRemove on DefaultScorer, so the adapter's ShouldRemove
+// is only reached through direct invocation or a custom scoring integration.
 func TestScorerAdapterDirect(t *testing.T) {
 	t.Parallel()
 
-	t.Run("Score delegates to external scorer", func(t *testing.T) {
-		t.Parallel()
-		s := &scorerAdapter{external: &removingScorer{}}
-		node := &stdxhtml.Node{Type: stdxhtml.ElementNode, Data: "div"}
-		if got := s.Score(node); got != 100 {
-			t.Errorf("Score() = %d, want 100", got)
-		}
-	})
+	// externalScorer builds the adapter's external scorer; the called flag is
+	// set by removingScorer.ShouldRemove so the delegation rows can prove the
+	// external method ran (Score never sets it).
+	tests := []struct {
+		name           string
+		method         string // "Score" or "ShouldRemove"
+		externalScorer func(called *bool) Scorer
+		node           *stdxhtml.Node
+		want           any // int for Score rows, bool for ShouldRemove rows
+		wantCalled     bool
+	}{
+		{
+			name:           "Score delegates to external scorer",
+			method:         "Score",
+			externalScorer: func(*bool) Scorer { return &removingScorer{} },
+			node:           &stdxhtml.Node{Type: stdxhtml.ElementNode, Data: "div"},
+			want:           100,
+		},
+		{
+			name:   "Score nil external returns 0",
+			method: "Score",
+			node:   &stdxhtml.Node{Type: stdxhtml.ElementNode},
+			want:   0,
+		},
+		{
+			name:           "Score nil node returns 0",
+			method:         "Score",
+			externalScorer: func(*bool) Scorer { return &removingScorer{} },
+			want:           0,
+		},
+		{
+			name:           "ShouldRemove delegates to external scorer",
+			method:         "ShouldRemove",
+			externalScorer: func(called *bool) Scorer { return &removingScorer{shouldRemoveCalled: called} },
+			node:           &stdxhtml.Node{Type: stdxhtml.ElementNode, Data: "nav"},
+			want:           true,
+			wantCalled:     true,
+		},
+		{
+			name:   "ShouldRemove nil external returns false",
+			method: "ShouldRemove",
+			node:   &stdxhtml.Node{Type: stdxhtml.ElementNode},
+			want:   false,
+		},
+		{
+			name:           "ShouldRemove nil node returns false",
+			method:         "ShouldRemove",
+			externalScorer: func(*bool) Scorer { return &removingScorer{} },
+			want:           false,
+		},
+	}
 
-	t.Run("Score nil external returns 0", func(t *testing.T) {
-		t.Parallel()
-		s := &scorerAdapter{external: nil}
-		node := &stdxhtml.Node{Type: stdxhtml.ElementNode}
-		if got := s.Score(node); got != 0 {
-			t.Errorf("Score() with nil external = %d, want 0", got)
-		}
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	t.Run("Score nil node returns 0", func(t *testing.T) {
-		t.Parallel()
-		s := &scorerAdapter{external: &removingScorer{}}
-		if got := s.Score(nil); got != 0 {
-			t.Errorf("Score(nil) = %d, want 0", got)
-		}
-	})
+			var externalCalled bool
+			s := &scorerAdapter{}
+			if tt.externalScorer != nil {
+				s.external = tt.externalScorer(&externalCalled)
+			}
 
-	t.Run("ShouldRemove delegates to external scorer", func(t *testing.T) {
-		t.Parallel()
-		called := false
-		s := &scorerAdapter{external: &removingScorer{shouldRemoveCalled: &called}}
-		node := &stdxhtml.Node{Type: stdxhtml.ElementNode, Data: "nav"}
-		s.ShouldRemove(node)
-		if !called {
-			t.Error("expected external ShouldRemove to be called")
-		}
-	})
-
-	t.Run("ShouldRemove nil external returns false", func(t *testing.T) {
-		t.Parallel()
-		s := &scorerAdapter{external: nil}
-		node := &stdxhtml.Node{Type: stdxhtml.ElementNode}
-		if s.ShouldRemove(node) {
-			t.Error("ShouldRemove with nil external should return false")
-		}
-	})
-
-	t.Run("ShouldRemove nil node returns false", func(t *testing.T) {
-		t.Parallel()
-		s := &scorerAdapter{external: &removingScorer{}}
-		if s.ShouldRemove(nil) {
-			t.Error("ShouldRemove(nil) should return false")
-		}
-	})
+			var got any
+			switch tt.method {
+			case "Score":
+				got = s.Score(tt.node)
+			case "ShouldRemove":
+				got = s.ShouldRemove(tt.node)
+			default:
+				t.Fatalf("unknown method %q", tt.method)
+			}
+			if got != tt.want {
+				t.Errorf("%s() = %v, want %v", tt.method, got, tt.want)
+			}
+			if externalCalled != tt.wantCalled {
+				t.Errorf("external ShouldRemove called = %v, want %v", externalCalled, tt.wantCalled)
+			}
+		})
+	}
 }
 
 // ============================================================================

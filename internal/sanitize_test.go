@@ -12,6 +12,12 @@ import (
 func TestSanitizeHTML(t *testing.T) {
 	t.Parallel()
 
+	// Empty input takes the documented early return (the former "empty
+	// string" table row asserted the vacuous Contains(result, "")).
+	if got := SanitizeHTML(""); got != "" {
+		t.Errorf("SanitizeHTML(\"\") = %q, want empty", got)
+	}
+
 	tests := []struct {
 		name  string
 		input string
@@ -41,11 +47,6 @@ func TestSanitizeHTML(t *testing.T) {
 			input: `<div>Keep<script>js</script><style>css</style><noscript>nojs</noscript>Keep</div>`,
 			want:  []string{"Keep", "<div>"},
 			avoid: []string{"script", "style", "noscript", "js", "css", "nojs"},
-		},
-		{
-			name:  "empty string",
-			input: "",
-			want:  []string{""},
 		},
 		{
 			name:  "no tags to remove",
@@ -113,171 +114,160 @@ func BenchmarkSanitizeHTML(b *testing.B) {
 // SECURITY TESTS
 // ============================================================================
 
+// TestSanitizeHTML_PreventsJavascriptProtocol is a plain string-list loop over
+// the dangerous href/src spellings the sanitizer must strip, plus one positive
+// row proving a safe https href survives. (The former table had identical
+// if/else branch bodies gated on a shouldFail field that was dead weight.)
 func TestSanitizeHTML_PreventsJavascriptProtocol(t *testing.T) {
-	tests := []struct {
-		name       string
-		input      string
-		shouldFail bool
-	}{
-		{
-			name:       "javascript in href",
-			input:      `<a href="javascript:alert('xss')">click</a>`,
-			shouldFail: false,
-		},
-		{
-			name:       "javascript with mixed case in href",
-			input:      `<a href="JavasCript:alert('xss')">click</a>`,
-			shouldFail: false,
-		},
-		{
-			name:       "javascript with spaces in href",
-			input:      `<a href=" javascript:alert('xss')">click</a>`,
-			shouldFail: false,
-		},
-		{
-			name:       "javascript in src",
-			input:      `<img src="javascript:alert('xss')">`,
-			shouldFail: false,
-		},
-		{
-			name:       "vbscript in href",
-			input:      `<a href="vbscript:msgbox('xss')">click</a>`,
-			shouldFail: false,
-		},
-		{
-			name:       "file protocol in href",
-			input:      `<a href="file:///etc/passwd">click</a>`,
-			shouldFail: false,
-		},
-		{
-			name:       "data URL with javascript",
-			input:      `<a href="data:text/html,<script>alert('xss')</script>">click</a>`,
-			shouldFail: false,
-		},
-		{
-			name:       "valid http link",
-			input:      `<a href="https://example.com">click</a>`,
-			shouldFail: true,
-		},
-		{
-			name:       "valid relative link",
-			input:      `<a href="/path/to/page">click</a>`,
-			shouldFail: true,
-		},
-		{
-			name:       "onclick handler",
-			input:      `<a href="https://example.com" onclick="alert('xss')">click</a>`,
-			shouldFail: false,
-		},
-		{
-			name:       "onerror handler",
-			input:      `<img src="invalid.jpg" onerror="alert('xss')">`,
-			shouldFail: false,
-		},
-	}
+	t.Parallel()
 
-	for _, tt := range tests {
+	dangerous := []struct{ name, input string }{
+		{"javascript in href", `<a href="javascript:alert('xss')">click</a>`},
+		{"javascript with mixed case in href", `<a href="JavasCript:alert('xss')">click</a>`},
+		{"javascript with leading space in href", `<a href=" javascript:alert('xss')">click</a>`},
+		{"javascript in src", `<img src="javascript:alert('xss')">`},
+		{"vbscript in href", `<a href="vbscript:msgbox('xss')">click</a>`},
+		{"file protocol in href", `<a href="file:///etc/passwd">click</a>`},
+		{"data URL with javascript", `<a href="data:text/html,<script>alert('xss')</script>">click</a>`},
+		{"onclick handler", `<a href="https://example.com" onclick="alert('xss')">click</a>`},
+		{"onerror handler", `<img src="invalid.jpg" onerror="alert('xss')">`},
+	}
+	for _, tt := range dangerous {
 		t.Run(tt.name, func(t *testing.T) {
-			output := SanitizeHTML(tt.input)
-			hasJavascript := strings.Contains(strings.ToLower(output), "javascript:")
-			hasVbscript := strings.Contains(strings.ToLower(output), "vbscript:")
-			hasFile := strings.Contains(strings.ToLower(output), "file:")
-			hasOnclick := strings.Contains(strings.ToLower(output), "onclick")
-			hasOnerror := strings.Contains(strings.ToLower(output), "onerror")
-
-			hasAnyDangerous := hasJavascript || hasVbscript || hasFile || hasOnclick || hasOnerror
-
-			if tt.shouldFail {
-				if hasAnyDangerous {
-					t.Errorf("expected safe output, but found dangerous content in: %s", output)
-				}
-			} else {
-				if hasAnyDangerous {
-					t.Errorf("dangerous content should be removed, but found in: %s", output)
+			t.Parallel()
+			output := strings.ToLower(SanitizeHTML(tt.input))
+			for _, forbidden := range []string{"javascript:", "vbscript:", "file:", "onclick", "onerror"} {
+				if strings.Contains(output, forbidden) {
+					t.Errorf("dangerous content %q should be removed, but found in: %s", forbidden, output)
 				}
 			}
 		})
 	}
+
+	t.Run("safe https href survives", func(t *testing.T) {
+		t.Parallel()
+		if output := SanitizeHTML(`<a href="https://example.com">click</a>`); !strings.Contains(output, `href="https://example.com"`) {
+			t.Errorf("safe href should survive sanitization, got: %s", output)
+		}
+	})
+
+	t.Run("safe relative href survives", func(t *testing.T) {
+		t.Parallel()
+		if output := SanitizeHTML(`<a href="/path/to/page">click</a>`); !strings.Contains(output, `href="/path/to/page"`) {
+			t.Errorf("safe href should survive sanitization, got: %s", output)
+		}
+	})
 }
 
-func TestSanitizeHTML_ReturnsEmptyOnError(t *testing.T) {
-	invalidInputs := []string{
-		"<<<>>>",
-		"<div>",
-		"<a href='test'>link</a",
-	}
+// TestSanitizeHTMLErrorPathOutput pins the REAL error-path contract of
+// SanitizeHTML: the function cannot fail. html.Parse is lenient — it never
+// returns a non-nil error and always synthesizes <html><head><body> — so the
+// only empty-output paths are the empty-input early return (pinned in
+// TestSanitizeHTML) and the practically unreachable parse-error/body-missing
+// guards in SanitizeHTMLWithAudit. Malformed markup is therefore re-rendered
+// as its sanitized tree — stray markup escaped, unclosed tags auto-closed,
+// EOF-truncated end tags dropped and attribute quotes normalized — never
+// returned verbatim. (The former TestSanitizeHTML_ReturnsEmptyOnError only
+// asserted output != input.)
+func TestSanitizeHTMLErrorPathOutput(t *testing.T) {
+	t.Parallel()
 
-	for _, input := range invalidInputs {
-		t.Run(input, func(t *testing.T) {
-			output := SanitizeHTML(input)
-			if output == input {
-				t.Errorf("should not return original content on parse error, got: %s", output)
-			}
-		})
-	}
-}
-
-func TestSanitizeHTML_MalformedDataURLs(t *testing.T) {
 	tests := []struct {
 		name  string
 		input string
-		valid bool
+		want  string
 	}{
 		{
-			name:  "valid data URL",
-			input: `<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==">`,
-			valid: true,
+			// "<" not followed by a tag-open is literal text; the parse/render
+			// round-trip escapes it.
+			name:  "stray angle brackets are escaped text",
+			input: "<<<>>>",
+			want:  "&lt;&lt;&lt;&gt;&gt;&gt;",
 		},
 		{
-			name:  "data URL with control characters",
-			input: "<img src=\"data:image/png;base,\x01\x02\">",
-			valid: false,
+			// An unclosed <div> is auto-closed by the parser.
+			name:  "unclosed div is auto-closed",
+			input: "<div>",
+			want:  "<div></div>",
 		},
 		{
-			name:  "data URL with invalid base64",
-			input: `<img src="data:image/png;base64,!!!invalid!!!">`,
-			valid: true,
-		},
-		{
-			name:  "data URL with unsafe script content",
-			input: `<img src="data:text/html,<script>alert(1)</script>">`,
-			valid: false, // Now rejected due to whitelist
-		},
-		{
-			name:  "data URL with unsafe text content",
-			input: `<img src="data:text/plain,hello">`,
-			valid: false, // Now rejected due to whitelist
-		},
-		{
-			name:  "data URL with safe font content",
-			input: `<img src="data:font/woff2;base64,ABC123">`,
-			valid: true, // Font types are allowed
+			// An end tag truncated at EOF is dropped; attribute quotes are
+			// normalized by the round-trip.
+			name:  "EOF-truncated end tag dropped, quotes normalized",
+			input: "<a href='test'>link</a",
+			want:  `<a href="test">link</a>`,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			output := SanitizeHTML(tt.input)
-			if !tt.valid {
-				if strings.Contains(output, "data:") {
-					t.Errorf("malformed data URL should be removed, but found in: %s", output)
-				}
+			t.Parallel()
+			if got := SanitizeHTML(tt.input); got != tt.want {
+				t.Errorf("SanitizeHTML(%q) = %q, want %q", tt.input, got, tt.want)
 			}
 		})
 	}
 }
 
-// captureAudit is an AuditRecorder that records the reasons URLs were blocked,
-// so data-URL validation can assert both the boolean result and the audit event.
-type captureAudit struct {
-	blockedReasons []string
+// TestSanitizeHTML_MalformedDataURLs keeps only representative end-to-end rows
+// over SanitizeHTML: a whitelisted data URL survives INTO the output and the
+// rejected shapes are removed FROM it. The gate-level decisions behind these
+// rows are pinned exhaustively by TestIsValidDataURL*, TestIsValidDataURL_
+// ControlChars and TestIsValidDataURL_Structure.
+func TestSanitizeHTML_MalformedDataURLs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		input   string
+		retain  bool   // true: the data URL must survive into the sanitized output
+		wantSub string // the distinguishing substring of the data URL itself
+	}{
+		{
+			name:    "valid png data URL retained",
+			input:   `<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==">`,
+			retain:  true,
+			wantSub: "data:image/png;base64,iVBORw0KGgo",
+		},
+		{
+			// Control bytes INSIDE the payload stay rejectable: the parser receives the
+			// C0-edge-stripped form (browsers strip leading/trailing C0+space before URL
+			// parsing, so edge controls are browser-equivalent no-ops).
+			input:  "<img src=\"data:image/png;base,A\x01B\">",
+			retain: false,
+		},
+		{
+			name:   "unsafe script content removed",
+			input:  `<img src="data:text/html,<script>alert(1)</script>">`,
+			retain: false, // rejected due to the media-type whitelist
+		},
+		{
+			name:   "unsafe plain text removed",
+			input:  `<img src="data:text/plain,hello">`,
+			retain: false, // rejected due to the media-type whitelist
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			output := SanitizeHTML(tt.input)
+			if tt.retain {
+				if !strings.Contains(output, tt.wantSub) {
+					t.Errorf("valid data URL should be retained, got: %s", output)
+				}
+				return
+			}
+			if strings.Contains(output, "data:") {
+				t.Errorf("malformed data URL should be removed, but found in: %s", output)
+			}
+		})
+	}
 }
 
-func (c *captureAudit) RecordBlockedTag(string)          {}
-func (c *captureAudit) RecordBlockedAttr(string, string) {}
-func (c *captureAudit) RecordBlockedURL(_ string, reason string) {
-	c.blockedReasons = append(c.blockedReasons, reason)
-}
+// The four former audit stubs (captureAudit, urlCaptureAudit, recordingAudit,
+// p2CountingRecorder) were consolidated into the single configurable
+// auditCapture stub in testhelpers_test.go.
 
 // TestIsValidDataURL_ControlChars exercises isValidDataURLWithAudit at the only
 // layer where raw control bytes (including NUL) can be observed. Through
@@ -318,8 +308,8 @@ func TestIsValidDataURL_ControlChars(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			var audit captureAudit
-			got := isValidDataURLWithAudit(tt.url, &audit)
+			audit := &auditCapture{}
+			got := isValidDataURLWithAudit(tt.url, audit)
 			if got != tt.wantOK {
 				t.Errorf("isValidDataURLWithAudit(%q) = %v, want %v", tt.url, got, tt.wantOK)
 			}
@@ -356,8 +346,8 @@ func TestIsValidDataURL_Structure(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			var audit captureAudit
-			if got := isValidDataURLWithAudit(tt.url, &audit); got != tt.wantOK {
+			audit := &auditCapture{}
+			if got := isValidDataURLWithAudit(tt.url, audit); got != tt.wantOK {
 				t.Errorf("isValidDataURLWithAudit(%q) = %v, want %v", tt.url, got, tt.wantOK)
 			}
 		})
@@ -585,6 +575,19 @@ func TestSanitizeStyleValue(t *testing.T) {
 			want:  "",
 		},
 		{
+			// An empty-value dangerous declaration used to make the single-shot
+			// matcher report the property absent (ok=false) and fail open, while a
+			// later real declaration carried the payload.
+			name:  "empty first behavior declaration does not mask later payload",
+			input: "color: red; behavior:;behavior: url(evil.htc)",
+			want:  "",
+		},
+		{
+			name:  "important-only first moz-binding declaration does not mask later payload",
+			input: "width: 100px; -moz-binding:!important;-moz-binding: url(evil.xml#xss)",
+			want:  "",
+		},
+		{
 			name:  "javascript in style blocked",
 			input: "background: javascript:alert(1)",
 			want:  "",
@@ -727,15 +730,8 @@ func TestSanitizeDOM(t *testing.T) {
 	})
 }
 
-// mustParseHTML is a test helper that parses an HTML string into a DOM tree.
-func mustParseHTML(t *testing.T, content string) *html.Node {
-	t.Helper()
-	doc, err := html.Parse(strings.NewReader(content))
-	if err != nil {
-		t.Fatalf("failed to parse HTML: %v", err)
-	}
-	return doc
-}
+// mustParseHTML was moved to testhelpers_test.go as the package-wide shared
+// parse helper (the former scoring_test.go parseMetricsDoc duplicates it too).
 
 // mustRenderBody is a test helper that renders the body content of a DOM tree.
 // It handles both full documents (<html><head></head><body>...) and fragment bodies.
@@ -980,20 +976,6 @@ func TestFindBodyElement(t *testing.T) {
 	})
 }
 
-// urlCaptureAudit records every blocked URL verbatim so tests can assert the
-// exact value passed to the audit recorder.
-type urlCaptureAudit struct {
-	urls    []string
-	reasons []string
-}
-
-func (c *urlCaptureAudit) RecordBlockedTag(string)          {}
-func (c *urlCaptureAudit) RecordBlockedAttr(string, string) {}
-func (c *urlCaptureAudit) RecordBlockedURL(url, reason string) {
-	c.urls = append(c.urls, url)
-	c.reasons = append(c.reasons, reason)
-}
-
 // TestSanitizeSVGDataURLAuditTruncation verifies the SVG data-URL block passes
 // a truncated URL to the audit recorder. data: URLs are exempt from the
 // maxURLLength gate in isSafeURIWithAudit and this branch runs before the
@@ -1004,18 +986,18 @@ func TestSanitizeSVGDataURLAuditTruncation(t *testing.T) {
 	t.Parallel()
 
 	hugeSVG := "data:image/svg+xml," + strings.Repeat("A", 200_000)
-	var audit urlCaptureAudit
-	if isSafeURIWithAudit(hugeSVG, &audit) {
+	audit := &auditCapture{}
+	if isSafeURIWithAudit(hugeSVG, audit) {
 		t.Fatal("isSafeURIWithAudit should reject an SVG data URL")
 	}
-	if len(audit.urls) != 1 {
-		t.Fatalf("recorded %d blocked URLs, want 1", len(audit.urls))
+	if len(audit.blockedURLs) != 1 {
+		t.Fatalf("recorded %d blocked URLs, want 1", len(audit.blockedURLs))
 	}
-	if got, want := audit.urls[0], TruncateAuditURL(hugeSVG); got != want {
+	if got, want := audit.blockedURLs[0], TruncateAuditURL(hugeSVG); got != want {
 		t.Errorf("recorded URL = %d bytes, want the truncated form (%d bytes)",
 			len(got), len(want))
 	}
-	if !strings.HasSuffix(audit.urls[0], "...[truncated]") {
+	if !strings.HasSuffix(audit.blockedURLs[0], "...[truncated]") {
 		t.Error("recorded URL should carry the truncation marker")
 	}
 }
@@ -1094,6 +1076,12 @@ func TestContainsDangerousSchemeFastPathEquivalence(t *testing.T) {
 		if got != want {
 			t.Errorf("containsDangerousScheme(%q) = %v, reference = %v", uri, got, want)
 		}
+		// The exported wrapper (the root package's detected-base gate) must
+		// stay behaviorally identical to the unexported predicate — invoke it
+		// directly on the whole corpus so a copy of the policy cannot drift.
+		if exported := ContainsDangerousScheme(uri); exported != want {
+			t.Errorf("ContainsDangerousScheme(%q) = %v, reference = %v (exported wrapper drifted)", uri, exported, want)
+		}
 	}
 }
 
@@ -1116,18 +1104,6 @@ func TestIsPlainPrintableASCIIPartitions(t *testing.T) {
 // Audit-mode sanitization boundaries (from boundary_gaps_test.go)
 // ---------------------------------------------------------------------------
 
-// recordingAudit captures blocked-tag events for SanitizeHTMLWithAudit tests.
-type recordingAudit struct {
-	tags []string
-}
-
-func (r *recordingAudit) RecordBlockedTag(tag string)      { r.tags = append(r.tags, tag) }
-func (r *recordingAudit) RecordBlockedAttr(string, string) {}
-func (r *recordingAudit) RecordBlockedURL(string, string)  {}
-
-// Compile-time check that recordingAudit satisfies the recorder interface.
-var _ AuditRecorder = (*recordingAudit)(nil)
-
 // TestNoOpAuditRecorder pins that the no-op recorder accepts every call and
 // records nothing — the guarantee sanitization relies on when audit is off.
 func TestNoOpAuditRecorder(t *testing.T) {
@@ -1149,14 +1125,14 @@ func TestSanitizeHTMLWithAuditBoundaries(t *testing.T) {
 
 	t.Run("empty input returns empty", func(t *testing.T) {
 		t.Parallel()
-		if got := SanitizeHTMLWithAudit("", &recordingAudit{}); got != "" {
+		if got := SanitizeHTMLWithAudit("", &auditCapture{}); got != "" {
 			t.Errorf("SanitizeHTMLWithAudit(\"\") = %q, want empty", got)
 		}
 	})
 
 	t.Run("dangerous tags removed and reported", func(t *testing.T) {
 		t.Parallel()
-		audit := &recordingAudit{}
+		audit := &auditCapture{}
 		got := SanitizeHTMLWithAudit(
 			`<p>keep <b>this</b></p><script>alert(1)</script>`, audit)
 
@@ -1167,13 +1143,13 @@ func TestSanitizeHTMLWithAuditBoundaries(t *testing.T) {
 			t.Errorf("benign content was dropped: %q", got)
 		}
 		found := false
-		for _, tag := range audit.tags {
+		for _, tag := range audit.blockedTags {
 			if tag == "script" {
 				found = true
 			}
 		}
 		if !found {
-			t.Errorf("blocked <script> removal was not reported; got %v", audit.tags)
+			t.Errorf("blocked <script> removal was not reported; got %v", audit.blockedTags)
 		}
 	})
 
@@ -1209,31 +1185,25 @@ func TestTruncateAuditURLRuneSafe(t *testing.T) {
 	}
 }
 
-type p2CountingRecorder struct{ blockedURLs int }
-
-func (r *p2CountingRecorder) RecordBlockedTag(string)          {}
-func (r *p2CountingRecorder) RecordBlockedAttr(string, string) {}
-func (r *p2CountingRecorder) RecordBlockedURL(string, string)  { r.blockedURLs++ }
-
 // TestSrcsetAndPingSanitized pins that javascript: srcset candidates and
 // scriptable data: ping values are audited/blocked while legitimate srcset
 // lists pass through unchanged.
 func TestSrcsetAndPingSanitized(t *testing.T) {
 	t.Parallel()
-	rec := &p2CountingRecorder{}
+	rec := &auditCapture{}
 	SanitizeHTMLWithAudit(`<img src="ok.png" srcset="javascript:alert(1) 1x">`, rec)
-	if rec.blockedURLs == 0 {
+	if len(rec.blockedURLs) == 0 {
 		t.Error("javascript: srcset value was not audited/blocked")
 	}
-	rec2 := &p2CountingRecorder{}
+	rec2 := &auditCapture{}
 	SanitizeHTMLWithAudit(`<a href="ok.html" ping="data:text/html,x">y</a>`, rec2)
-	if rec2.blockedURLs == 0 {
+	if len(rec2.blockedURLs) == 0 {
 		t.Error("scriptable data: ping value was not audited/blocked")
 	}
-	rec3 := &p2CountingRecorder{}
+	rec3 := &auditCapture{}
 	out := SanitizeHTMLWithAudit(`<img src="ok.png" srcset="a.png 1x, b.png 2x">`, rec3)
-	if rec3.blockedURLs != 0 || !strings.Contains(out, `srcset="a.png 1x, b.png 2x"`) {
-		t.Errorf("legitimate srcset altered or blocked: %q (blocked=%d)", out, rec3.blockedURLs)
+	if len(rec3.blockedURLs) != 0 || !strings.Contains(out, `srcset="a.png 1x, b.png 2x"`) {
+		t.Errorf("legitimate srcset altered or blocked: %q (blocked=%d)", out, len(rec3.blockedURLs))
 	}
 }
 
@@ -1330,7 +1300,7 @@ func TestSanitizeDirectGuards(t *testing.T) {
 
 	t.Run("oversize URI blocked on the fast path", func(t *testing.T) {
 		t.Parallel()
-		audit := &recordingAudit{}
+		audit := &auditCapture{}
 		if isSafeURIWithAudit(strings.Repeat("a", maxURLLength+1), audit) {
 			t.Error("oversize plain URI accepted")
 		}
@@ -1338,7 +1308,7 @@ func TestSanitizeDirectGuards(t *testing.T) {
 
 	t.Run("oversize non-ASCII URI blocked on the full path", func(t *testing.T) {
 		t.Parallel()
-		audit := &recordingAudit{}
+		audit := &auditCapture{}
 		// Fullwidth bytes defeat the printable-ASCII fast path, forcing the
 		// normalize-then-check route; the ceiling must still reject it.
 		oversize := strings.Repeat("ａ", maxURLLength/3+10)
@@ -1366,7 +1336,7 @@ func TestSanitizeDirectGuards(t *testing.T) {
 
 	t.Run("data-URL media-type edges", func(t *testing.T) {
 		t.Parallel()
-		audit := &recordingAudit{}
+		audit := &auditCapture{}
 		if isValidDataURLWithAudit("data:text/bogus;base64,SGVsbG8=", audit) {
 			t.Error("non-whitelisted data media type accepted")
 		}

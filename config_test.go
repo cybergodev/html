@@ -16,36 +16,42 @@ import (
 	"github.com/cybergodev/html/internal"
 )
 
+// TestSecurePoolClearWiring verifies that Config.SecurePoolClear reaches the
+// process-global pool flag with upgrade-only semantics, table-driven over the
+// three wiring postures: enabling raises the flag, a later DefaultConfig
+// processor cannot downgrade a raised posture, and HighSecurityConfig enables.
+// Runs sequentially, rows in order (the flag is package-global, parallel New
+// calls would race the assertions, and row 2's precondition is row 1 having
+// raised the flag).
 func TestSecurePoolClearWiring(t *testing.T) {
 	t.Cleanup(func() { internal.SetPoolSecureClear(false) })
 
-	cfg := html.DefaultConfig()
-	cfg.SecurePoolClear = true
-	p, err := html.New(cfg)
-	if err != nil {
-		t.Fatalf("New(SecurePoolClear=true) failed: %v", err)
-	}
-	defer func() { _ = p.Close() }()
-	if !internal.PoolSecureClearEnabled() {
-		t.Fatal("New with SecurePoolClear=true did not enable pool secure clearing")
-	}
-
-	p2, err := html.New(html.DefaultConfig())
-	if err != nil {
-		t.Fatalf("New(DefaultConfig()) failed: %v", err)
-	}
-	defer func() { _ = p2.Close() }()
-	if !internal.PoolSecureClearEnabled() {
-		t.Fatal("New(DefaultConfig()) downgraded pool secure clearing; wiring must be upgrade-only")
+	tests := []struct {
+		name        string
+		cfgFactory  func() html.Config
+		wantEnabled bool
+	}{
+		{"SecurePoolClear=true enables secure clearing", func() html.Config {
+			cfg := html.DefaultConfig()
+			cfg.SecurePoolClear = true
+			return cfg
+		}, true},
+		{"DefaultConfig cannot downgrade a raised posture", html.DefaultConfig, true},
+		{"HighSecurityConfig enables secure clearing", html.HighSecurityConfig, true},
 	}
 
-	p3, err := html.New(html.HighSecurityConfig())
-	if err != nil {
-		t.Fatalf("New(HighSecurityConfig()) failed: %v", err)
-	}
-	defer func() { _ = p3.Close() }()
-	if !internal.PoolSecureClearEnabled() {
-		t.Fatal("New(HighSecurityConfig()) did not enable pool secure clearing")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := html.New(tt.cfgFactory())
+			if err != nil {
+				t.Fatalf("New(%s) failed: %v", tt.name, err)
+			}
+			defer func() { _ = p.Close() }()
+
+			if got := internal.PoolSecureClearEnabled(); got != tt.wantEnabled {
+				t.Fatalf("after New(%s): PoolSecureClearEnabled() = %v, want %v", tt.name, got, tt.wantEnabled)
+			}
+		})
 	}
 }
 

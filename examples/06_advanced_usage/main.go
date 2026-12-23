@@ -230,6 +230,7 @@ drain:
 	fmt.Printf("  MaxDepth: %d\n", secureConfig.MaxDepth)
 	fmt.Printf("  ProcessingTimeout: %v\n", secureConfig.ProcessingTimeout)
 	fmt.Printf("  SecurePoolClear: %v\n", secureConfig.SecurePoolClear)
+	fmt.Printf("  EscapeMarkdownHTMLChars: %v (escapes literal <HTML> in page text so downstream Markdown renderers cannot emit it)\n", secureConfig.EscapeMarkdownHTMLChars)
 	fmt.Printf("  Audit.Enabled: %v\n", secureConfig.Audit.Enabled)
 
 	secureProcessor, err := html.New(secureConfig)
